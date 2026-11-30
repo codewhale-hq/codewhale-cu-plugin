@@ -53,18 +53,24 @@ test('Linux production Python uses the same exact unique app-name selection for 
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const actions=path.join(dir,'actions.jsonl');
   process.env.DISPLAY='fixture';delete process.env.WAYLAND_DISPLAY;process.env.XDG_SESSION_TYPE='x11';
-  let duplicate=false, editMode="text";
+  let duplicate=false, editMode="text", focusedName="child";
   const backend=linux({exec:{have:async()=>true,run:async(cmd,args)=>{
     assert.equal(cmd,'python3','only generated Python may run in this fixture');
     assert.equal(args[0],'-c');
     const prefix=`import importlib.util, sys\nspec = importlib.util.spec_from_file_location("pyatspi", ${JSON.stringify(path.join(fixtures,'pyatspi.py'))})\nmodule = importlib.util.module_from_spec(spec)\nsys.modules["pyatspi"] = module\nspec.loader.exec_module(module)\n`;
-    const result=spawnSync('python3',['-I','-S','-B','-c',prefix+args[1],...args.slice(2)],{encoding:'utf8',env:{...process.env,CU_ATSPI_ACTIONS:actions,CU_ATSPI_DUPLICATE:duplicate?'1':'0',CU_ATSPI_EDIT_MODE:editMode}});
+    const result=spawnSync('python3',['-I','-S','-B','-c',prefix+args[1],...args.slice(2)],{encoding:'utf8',env:{...process.env,CU_ATSPI_ACTIONS:actions,CU_ATSPI_DUPLICATE:duplicate?'1':'0',CU_ATSPI_EDIT_MODE:editMode,CU_ATSPI_FOCUSED:focusedName}});
     assert.equal(result.status,0,result.stderr);
     return {code:result.status,stdout:result.stdout,stderr:result.stderr};
   }}});
   const explicit={name:'fixture'};
   const state=await backend.get_app_state({app_ref:explicit});
   assert.equal(state.name,'Fixture');assert.equal(state.elements[0].label,'Fixture');
+  assert.equal(state.elements[0].focused,false);assert.equal(state.elements[1].focused,true);
+  assert.equal(state.elements[1].enabled,true);
+  editMode='disabled';
+  const disabledState=await backend.get_app_state({app_ref:explicit});
+  assert.equal(disabledState.elements[1].enabled,false);
+  editMode='text';
   assert.equal((await backend.resolve_element({app_ref:explicit,path:[]})).element.label,'Fixture');
   await backend.perform_action({target:{app_ref:explicit,path:[],windowIndex:0},action:'click'});
   assert.deepEqual(fs.readFileSync(actions,'utf8').trim().split('\n').map(JSON.parse),[{name:'Fixture',action:'click'}]);

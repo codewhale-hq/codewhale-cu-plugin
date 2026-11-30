@@ -875,3 +875,106 @@ test("run_actions compacts nested step receipts, supports exact find, and surfac
     assert.ok(dragAmb.steps[0].receipt.candidates.every((c) => typeof c.ref === "string" && c.ref.startsWith("s-")));
   } finally { setControl(null); }
 });
+
+test("list_apps and list_windows query match Windows title and Linux wm_class/process", async () => {
+  setBackendState({
+    apps: [
+      { name: "notepad", pid: 201, title: "release-notes.txt - Notepad" },
+      { name: "code", wm_class: "code.Code", pid: 202, process: "electron", windows: 1 },
+    ],
+    windows: [
+      { id: "0x1", title: "Scratchpad", wm_class: "mousepad.Mousepad", process: "mousepad" },
+      { id: "0x2", title: "Terminal", wm_class: "xterm.XTerm", process: "xterm" },
+    ],
+  });
+  try {
+    const byWinTitle = await tool("list_apps", { query: "release-notes" });
+    assert.deepEqual(byWinTitle.apps.map((a) => a.name), ["notepad"]);
+
+    const byLinuxClass = await tool("list_apps", { query: "electron" });
+    assert.deepEqual(byLinuxClass.apps.map((a) => a.name), ["code"]);
+
+    const winByClass = await tool("list_windows", { query: "mousepad" });
+    assert.deepEqual(winByClass.windows.map((w) => w.title), ["Scratchpad"]);
+  } finally { setBackendState(null); }
+});
+
+test("open_application observe resolves Linux by name only and Windows safely via list_apps", async (t) => {
+  async function spawnPlatformServer(platform) {
+    const pState = fs.mkdtempSync(path.join(os.tmpdir(), `cu-plat-${platform}-state-`));
+    const pRec = fs.mkdtempSync(path.join(os.tmpdir(), `cu-plat-${platform}-rec-`));
+    const pCalls = path.join(pState, "calls.jsonl");
+    const pControl = pCalls + ".control.json";
+    const pBackendState = pCalls + ".state.json";
+    const child = spawn("node", [path.join(ROOT, "mcp", "server.mjs")], {
+      env: {
+        ...process.env,
+        CODEWHALE_CU_APP: "off",
+        CODEWHALE_CU_STATE_DIR: pState,
+        CODEWHALE_CU_RECORDINGS_DIR: pRec,
+        CODEWHALE_CU_TEST_BACKEND: path.join(__dirname, "fixtures", "fake-backend.mjs"),
+        FAKE_BACKEND_PLATFORM: platform,
+        FAKE_BACKEND_CALLS: pCalls,
+        FAKE_BACKEND_CONTROL: pControl,
+        FAKE_BACKEND_STATE: pBackendState,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdin.write(hostKeysLine());
+    t.after(() => { child.kill("SIGTERM"); fs.rmSync(pState, { recursive: true, force: true }); fs.rmSync(pRec, { recursive: true, force: true }); });
+    let pBuf = "";
+    const pPending = new Map();
+    let pId = 1;
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      pBuf += d;
+      let i;
+      while ((i = pBuf.indexOf("\n")) !== -1) {
+        const line = pBuf.slice(0, i).trim();
+        pBuf = pBuf.slice(i + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id && pPending.has(msg.id)) { pPending.get(msg.id)(msg); pPending.delete(msg.id); }
+      }
+    });
+    const call = (name, args) => new Promise((resolve, reject) => {
+      const id = pId++;
+      const timer = setTimeout(() => { pPending.delete(id); reject(new Error(`timeout: ${name}`)); }, 15_000);
+      pPending.set(id, (msg) => { clearTimeout(timer); resolve(JSON.parse(msg.result.content[0].text)); });
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: attestParams("tools/call", { name, arguments: args }) }) + "\n");
+    });
+    const recorded = () => fs.existsSync(pCalls)
+      ? fs.readFileSync(pCalls, "utf8").split("\n").filter(Boolean).map(JSON.parse)
+      : [];
+    return { call, recorded, pControl, pBackendState };
+  }
+
+  const lin = await spawnPlatformServer("linux");
+  fs.writeFileSync(lin.pControl, JSON.stringify({ open_without_resolved: true }));
+  const linOpen = await lin.call("open_application", { bundle_id: "mousepad", observe: true });
+  assert.equal(linOpen.ok, true);
+  assert.equal(linOpen.observation.ok, true);
+  const linObsCall = lin.recorded().filter((c) => c.method === "get_app_state").at(-1);
+  assert.deepEqual(linObsCall.args.app_ref, { name: "mousepad" });
+
+  const win = await spawnPlatformServer("win32");
+  fs.writeFileSync(win.pControl, JSON.stringify({ open_without_resolved: true }));
+  fs.writeFileSync(win.pBackendState, JSON.stringify({ apps: [{ name: "notepad", pid: 400, title: "Untitled - Notepad" }] }));
+  const winOpen = await win.call("open_application", { name: "notepad.exe", observe: true });
+  assert.equal(winOpen.ok, true);
+  assert.equal(winOpen.observation.ok, true);
+  const winObsCall = win.recorded().filter((c) => c.method === "get_app_state").at(-1);
+  assert.deepEqual(winObsCall.args.app_ref, { name: "Untitled - Notepad" });
+
+  fs.writeFileSync(win.pBackendState, JSON.stringify({
+    apps: [
+      { name: "notepad", pid: 400, title: "A - Notepad" },
+      { name: "notepad", pid: 401, title: "B - Notepad" },
+    ],
+  }));
+  const winAmbiguous = await win.call("open_application", { name: "notepad", observe: true });
+  assert.equal(winAmbiguous.ok, true);
+  assert.equal(winAmbiguous.observation, undefined);
+  assert.equal(winAmbiguous.observation_error.code, "observe_failed");
+  assert.match(winAmbiguous.observation_error.message, /Multiple windows matched/);
+});

@@ -257,3 +257,48 @@ test("win32: nested zooms crop only the latest backend-owned raster", async (t) 
   assert.deepEqual(child.points, { x: 22, y: 43, w: 10, h: 8 });
   assert.deepEqual(child.pixels, { w: 10, h: 8 });
 });
+
+test("win32: get_app_state projects HasKeyboardFocus and screenshot defaults max_dimension to 1568", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-win32-ergo-"));
+  const savedRec = process.env.CODEWHALE_CU_RECORDINGS_DIR;
+  const savedMax = process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION;
+  process.env.CODEWHALE_CU_RECORDINGS_DIR = dir;
+  delete process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION;
+  t.after(() => {
+    if (savedRec === undefined) delete process.env.CODEWHALE_CU_RECORDINGS_DIR; else process.env.CODEWHALE_CU_RECORDINGS_DIR = savedRec;
+    if (savedMax === undefined) delete process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION; else process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION = savedMax;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const scripts = [];
+  const { create } = await import("../src/backends/win32.mjs");
+  const backend = create({
+    exec: {
+      run: async (_cmd, args) => {
+        const script = decodeScript(args);
+        scripts.push(script);
+        if (script.includes("RootElement")) {
+          return { code: 0, stdout: JSON.stringify({ found: true, name: "Notepad", truncated: false, elements: [{ index: 0, path: [0], role: "Edit", label: "Editor", focused: true, enabled: true }] }), stderr: "" };
+        }
+        const output = script.match(/\$bmp\.Save\('([^']+)'/)?.[1];
+        if (output) fs.writeFileSync(output, Buffer.from("fixture"));
+        return { code: 0, stdout: JSON.stringify({ x: 0, y: 0, w: 3840, h: 2160 }), stderr: "" };
+      },
+    },
+  });
+
+  const state = await backend.get_app_state({ app_ref: { name: "Notepad" } });
+  assert.equal(state.elements[0].focused, true);
+  assert.match(scripts.at(-1), /HasKeyboardFocus/);
+  assert.match(scripts.at(-1), /focused = \$_\.focused/);
+
+  await backend.screenshot();
+  assert.match(scripts.at(-1), /\$limit = 1568\b/);
+
+  process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION = "off";
+  await backend.screenshot();
+  assert.match(scripts.at(-1), /\$limit = 0\b/);
+
+  delete process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION;
+  await backend.screenshot({ path: path.join(dir, "explicit.png") });
+  assert.match(scripts.at(-1), /\$limit = 0\b/);
+});

@@ -493,3 +493,55 @@ test("Wayland without sway or Hyprland reports input refused and never starts th
   await assert.rejects(backend.input_owner({ kind: "keyboard" }), (err) => err.code === "input_owner_unknown");
   assert.equal(started, 0);
 });
+
+function fakePng(w, h) {
+  const buf = Buffer.from(PNG_1X1);
+  buf.writeUInt32BE(w, 16);
+  buf.writeUInt32BE(h, 20);
+  return buf;
+}
+
+test("Linux default screenshot scales full-screen captures when a resizer exists and preserves pre-scale points", async (t) => {
+  x11Env(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-linux-scale-"));
+  const savedRec = process.env.CODEWHALE_CU_RECORDINGS_DIR;
+  process.env.CODEWHALE_CU_RECORDINGS_DIR = dir;
+  t.after(() => {
+    if (savedRec === undefined) delete process.env.CODEWHALE_CU_RECORDINGS_DIR;
+    else process.env.CODEWHALE_CU_RECORDINGS_DIR = savedRec;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  let haveMagick = true;
+  const desk = fakeDesktop({
+    onCommand: (cmd, args) => {
+      if (cmd === "scrot") {
+        fs.writeFileSync(args.at(-1), fakePng(3136, 1568));
+        return { code: 0, stdout: "", stderr: "", timedOut: false, signal: null };
+      }
+      if (cmd === "magick") {
+        const size = args[args.indexOf("-resize") + 1].replace("!", "");
+        const [w, h] = size.split("x").map(Number);
+        fs.writeFileSync(args.at(-1), fakePng(w, h));
+        return { code: 0, stdout: "", stderr: "", timedOut: false, signal: null };
+      }
+      return null;
+    },
+  });
+  const backend = create({ exec: { run: desk.run, have: async (cmd) => (cmd === "magick" ? haveMagick : await have(cmd)) } });
+
+  const scaled = await backend.screenshot();
+  assert.deepEqual(scaled.points, { x: 0, y: 0, w: 3136, h: 1568 });
+  assert.deepEqual(scaled.pixels, { w: 1568, h: 784 });
+  assert.equal(scaled.scale, 0.5);
+
+  const explicit = await backend.screenshot({ path: path.join(dir, "exact.png") });
+  assert.deepEqual(explicit.pixels, { w: 3136, h: 1568 });
+  assert.equal(explicit.scale, 1);
+
+  haveMagick = false;
+  const backendNoResizer = create({ exec: { run: desk.run, have: async (cmd) => (cmd === "magick" || cmd === "convert" || cmd === "ffmpeg" ? false : await have(cmd)) } });
+  const unscaled = await backendNoResizer.screenshot();
+  assert.deepEqual(unscaled.pixels, { w: 3136, h: 1568 });
+  await assert.rejects(backendNoResizer.screenshot({ max_dimension: 1200 }), /needs imagemagick/);
+});

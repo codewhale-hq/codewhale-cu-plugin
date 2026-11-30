@@ -56,7 +56,7 @@ export function create() {
   let observationControl;
 
   return {
-    platform: "fake",
+    platform: process.env.FAKE_BACKEND_PLATFORM || "fake",
     async open_application(args = {}) {
       record("open_application", args);
       const failure = liveState().open_error;
@@ -64,7 +64,7 @@ export function create() {
       boundApp = { name: args.name ?? "FakeApp", pid: args.pid ?? 4242, bundle_id: args.bundle_id ?? "com.fake.app" };
       let ctrl = null;
       try { ctrl = JSON.parse(fs.readFileSync(controlFile, "utf8")); } catch {}
-      if (ctrl?.open_without_resolved) return { launched: true, name: boundApp.name };
+      if (ctrl?.open_without_resolved) return { launched: true, name: args.name ?? args.bundle_id ?? boundApp.name };
       return { launched: true, activate: !!args.activate, resolved: boundApp, keyboard_delivery: args.activate ? "foreground-guarded" : "process", input_scope: args.activate ? "shared-desktop" : "application", shared_pointer: !!args.activate };
     },
     async list_apps() {

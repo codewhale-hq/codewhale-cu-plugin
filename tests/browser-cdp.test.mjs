@@ -52,7 +52,7 @@ function defaultScript(page) {
   };
 }
 
-function harness(t, { script, connectFailures = 0, stateDir } = {}) {
+function harness(t, { script, connectFailures = 0, stateDir, platform = process.platform } = {}) {
   const dir = stateDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "cu-browser-"));
   const recDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-browser-rec-"));
   t.after(() => { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(recDir, { recursive: true, force: true }); });
@@ -64,6 +64,7 @@ function harness(t, { script, connectFailures = 0, stateDir } = {}) {
   const launches = [];
   let connects = 0;
   const browser = createBrowser({
+    platform,
     findApp: () => "/Applications/Google Chrome.app",
     launch: async ({ profileDir }) => {
       launches.push(profileDir);
@@ -403,4 +404,30 @@ test("browser scroll, key, wait, and type clear work through CDP with validation
   const absent = await browser.wait({ selector: "#done", state: "absent", timeout: 0.5 });
   assert.equal(absent.matched, false);
   assert.equal(absent.timed_out, true);
+});
+
+test("browser type clear and key modifiers adapt cleanly to Windows and Linux", async (t) => {
+  for (const platform of ["win32", "linux"]) {
+    const page = pageState();
+    const { browser, sockets } = harness(t, { platform, script: defaultScript(page) });
+    await browser.start({});
+    const ws = sockets[0].ws;
+
+    const cleared = await browser.type({ text: "hello", selector: "#input", clear: true });
+    assert.equal(cleared.cleared, true);
+    const clearKeys = ws.sentOf("Input.dispatchKeyEvent").slice(-4).map((m) => m.params);
+    assert.equal(clearKeys[0].modifiers, 2);
+    assert.equal(clearKeys[0].key, "a");
+    assert.equal(clearKeys[2].key, "Backspace");
+
+    await browser.key({ key: "ctrl+shift+p" });
+    const chord = ws.sentOf("Input.dispatchKeyEvent").at(-2).params;
+    assert.equal(chord.modifiers, 10);
+    assert.equal(chord.key, "p");
+
+    await browser.key({ key: "win+k" });
+    const winKey = ws.sentOf("Input.dispatchKeyEvent").at(-2).params;
+    assert.equal(winKey.modifiers, 4);
+    assert.equal(winKey.key, "k");
+  }
 });

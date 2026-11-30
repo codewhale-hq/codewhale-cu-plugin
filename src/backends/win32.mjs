@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import { run, ExecError, tryJson, withSignal, throwIfAborted } from "../exec.mjs";
 import { createBrowser } from "../browser-cdp.mjs";
 import { pngSize } from "../png-size.mjs";
-import { recordingsDir, recordingsOutputPath } from "../recordings.mjs";
+import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
 
 const USER32 = `
 using System;
@@ -454,14 +454,14 @@ foreach ($t in $targets) {
     try { $acts = @($cur.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName -replace 'PatternIdentifiers\\.Pattern$','' -replace 'Pattern$','' }) } catch {}
     $value = ''; $vp = $null;
     if (-not $cur.Current.IsPassword -and $cur.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) { $value = [string]$vp.Current.Value }
-    [void]$els.Add([pscustomobject]@{ index = $els.Count; path = @($path); runtime_id = @($cur.GetRuntimeId()); window_runtime_id = $windowId; role = [string]$cur.Current.ControlType.ProgrammaticName; label = [string]$cur.Current.Name; value = $value.Substring(0, [Math]::Min(120, $value.Length)); enabled = $cur.Current.IsEnabled;
+    [void]$els.Add([pscustomobject]@{ index = $els.Count; path = @($path); runtime_id = @($cur.GetRuntimeId()); window_runtime_id = $windowId; role = [string]$cur.Current.ControlType.ProgrammaticName; label = [string]$cur.Current.Name; value = $value.Substring(0, [Math]::Min(120, $value.Length)); enabled = $cur.Current.IsEnabled; focused = $cur.Current.HasKeyboardFocus;
       position = $position; size = $size; actions = $acts });
     $kids = $cur.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition);
     for ($i = $kids.Count - 1; $i -ge 0; $i--) { $stack.Push(@($kids[$i], ($path + $i))) }
   }
   break;
 }
-$result = [pscustomobject]@{ found = $found; name = $appName; truncated = $truncated; elements = @($els | ForEach-Object { [pscustomobject]@{ index = $_.index; path = @($_.path); runtime_id = $_.runtime_id; window_runtime_id = $_.window_runtime_id; role = ($_.role -replace 'ControlType.',''); label = $_.label; value = $_.value; enabled = $_.enabled; position = $_.position; size = $_.size; actions = $_.actions } }) };
+$result = [pscustomobject]@{ found = $found; name = $appName; truncated = $truncated; elements = @($els | ForEach-Object { [pscustomobject]@{ index = $_.index; path = @($_.path); runtime_id = $_.runtime_id; window_runtime_id = $_.window_runtime_id; role = ($_.role -replace 'ControlType.',''); label = $_.label; value = $_.value; enabled = $_.enabled; focused = $_.focused; position = $_.position; size = $_.size; actions = $_.actions } }) };
 Write-Output ($result | ConvertTo-Json -Depth 6 -Compress);`, { timeoutMs: 60_000 });
       if (!j.found) throw new ExecError("application window not found in UIA tree — pass app_ref.name as the exact window title from list_windows or list_apps.title");
       return j;
@@ -476,6 +476,7 @@ Write-Output ($result | ConvertTo-Json -Depth 6 -Compress);`, { timeoutMs: 60_00
       const dir = recordingsDir();
       fs.mkdirSync(dir, { recursive: true });
       const file = path.resolve(outPath ?? path.join(dir, `shot-${crypto.randomBytes(6).toString("hex")}.png`));
+      const limit = max_dimension !== undefined ? max_dimension : (outPath ? 0 : (defaultMaxDimension() ?? 0));
       const meta = await psJson(`Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing;
 $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen;
 ${display == null ? "" : `$screens = [System.Windows.Forms.Screen]::AllScreens; if (${display} -gt $screens.Count) { throw 'display index is out of range' }; $bounds = $screens[${display - 1}].Bounds;`}
@@ -484,7 +485,7 @@ $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height);
 try {
   $g = [System.Drawing.Graphics]::FromImage($bmp);
   try { $g.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bounds.Size); } finally { $g.Dispose(); }
-  $limit = ${max_dimension ?? 0}
+  $limit = ${limit}
   $longest = [Math]::Max($bmp.Width, $bmp.Height)
   if ($limit -gt 0 -and $longest -gt $limit) {
     $factor = $limit / $longest

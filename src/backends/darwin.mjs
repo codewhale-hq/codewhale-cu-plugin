@@ -17,7 +17,7 @@ import { isStrict } from "../approval-mode.mjs";
 import { createBrowser } from "../browser-cdp.mjs";
 import { chromiumPointer } from "./darwin-chromium.mjs";
 import { liveMarker, isPromptProcess } from "../native-prompt.mjs";
-import { recordingsDir, recordingsOutputPath } from "../recordings.mjs";
+import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
 
 /** Base64 expands 3 bytes to 4, padded to a multiple of 4. */
 const encodedSize = (bytes) => Math.ceil(bytes / 3) * 4;
@@ -92,13 +92,6 @@ async function fitRasterToBudget(file) {
     if (target >= longest) return;
     await runOk("sips", ["-Z", String(target), file], { timeoutMs: 20_000 });
   }
-}
-
-function defaultMaxDimension(value = process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION) {
-  if (value === undefined || value === "") return 1568;
-  if (/^(0|off|false|no)$/i.test(String(value).trim())) return undefined;
-  const n = Number(value);
-  return Number.isInteger(n) && n >= 256 && n <= 8192 ? n : 1568;
 }
 
 async function fitRasterToDimension(file, maxDimension) {

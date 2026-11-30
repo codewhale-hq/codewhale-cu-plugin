@@ -789,7 +789,7 @@ export function createBrowser({
       if (typeof key !== "string" || !key.trim()) throw badArgs("browser key requires key");
       const raw = key.trim();
       const parts = raw === "+" ? ["+"] : raw.split("+").map((p) => p.trim()).filter(Boolean);
-      const MOD = { alt: 1, opt: 1, option: 1, ctrl: 2, control: 2, cmd: 4, command: 4, meta: 4, shift: 8 };
+      const MOD = { alt: 1, opt: 1, option: 1, ctrl: 2, control: 2, cmd: 4, command: 4, meta: 4, win: 4, super: 4, shift: 8 };
       const NAMED = {
         escape: { key: "Escape", code: "Escape", vk: 27 },
         esc: { key: "Escape", code: "Escape", vk: 27 },

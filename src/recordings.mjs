@@ -17,6 +17,13 @@ export function captureRetentionDays(env = process.env) {
   return Number.isFinite(days) && (days === 0 || days >= 1) ? days : 0;
 }
 
+export function defaultMaxDimension(value = process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION) {
+  if (value === undefined || value === "") return 1568;
+  if (/^(0|off|false|no)$/i.test(String(value).trim())) return undefined;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 256 && n <= 8192 ? n : 1568;
+}
+
 const realFolder = (folder) => { try { return fs.lstatSync(folder).isDirectory(); } catch { return false; } };
 
 export function pruneCaptures(dir, { days = captureRetentionDays(), now = Date.now() } = {}) {

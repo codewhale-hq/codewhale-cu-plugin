@@ -588,7 +588,10 @@ function rememberState(computer, app_ref, result) {
   return id;
 }
 
-const INTERACTIVE_ROLE_RE = /^(AX(Button|TextField|TextArea|SecureTextField|SearchField|ComboBox|CheckBox|RadioButton|PopUpButton|MenuButton|MenuItem|MenuBarItem|Link|Tab|Slider|Incrementor|Stepper|DisclosureTriangle|SegmentedControl|Switch|ColorWell|DateField|OutlineRow|Row)|Button|Edit|CheckBox|RadioButton|ComboBox|MenuItem|TabItem|Hyperlink|Slider|Spinner|ListItem|TreeItem|DataItem|TextInput|Toggle|Radio|Select|push button|toggle button|check box|radio button|text|password text|entry|combo box|menu item|check menu item|radio menu item|page tab|link|slider|spin button)$/i;
+const KNOWN_PLATFORMS = new Set(["darwin", "win32", "linux", "harmonyos"]);
+const computerPlatform = (computer, b) => (KNOWN_PLATFORMS.has(b?.platform) ? b.platform : null) ?? computer.platform ?? computer.platformHint ?? (computer.transport === "local" ? process.platform : computer.transport === "hdc" ? "harmonyos" : "linux");
+
+const INTERACTIVE_ROLE_RE = /^(AX(Button|TextField|TextArea|SecureTextField|SearchField|ComboBox|CheckBox|RadioButton|PopUpButton|MenuButton|MenuItem|MenuBarItem|Link|Tab|Slider|Incrementor|Stepper|DisclosureTriangle|SegmentedControl|Switch|ColorWell|DateField|OutlineRow|Row)|Button|Edit|CheckBox|RadioButton|ComboBox|MenuItem|Menu|MenuBar|TabItem|Tab|Hyperlink|Slider|Spinner|SplitButton|ListItem|TreeItem|Tree|DataItem|Document|TextInput|Toggle|Radio|Select|push button|toggle button|check box|radio button|text|password text|entry|combo box|menu item|check menu item|radio menu item|menu|menu bar|page tab|link|slider|spin button|spinbutton|scroll bar|table cell|list item|tree item)$/i;
 
 function filterElements(elements, { detail, query, role, limit, offset, compact, interactive, exact }) {
   const full = detail === "full";
@@ -1886,6 +1889,7 @@ async function callTool(params, bindWhen = null) {
     // be steered into a shell — fail here first to save the hop.
     if (name === "app_script" && computer.transport !== "local") throw remoteScriptRefusal(computer);
     let data;
+    let resolvedBackend = null;
     const ex = localExecutor ?? (computer.transport === "ssh" || computer.transport === "docker" ? await executorFor(computer, binding) : null);
     if (ex?.kind === "app") binding.usedApp = true;
     // Zoom needs the bound parent raster up front (server-side check too, not
@@ -1986,6 +1990,7 @@ async function callTool(params, bindWhen = null) {
       }
     } else {
       const backend = await getBackend(computer, binding);
+      resolvedBackend = backend;
       if (typeof backend[backendMethod] !== "function") {
         throw new ServerError("unsupported_on_backend", `"${name}" is not implemented on the ${computer.platform ?? computer.transport} backend`);
       }
@@ -2065,15 +2070,48 @@ async function callTool(params, bindWhen = null) {
 
     if (name === "open_application" && openObserveArgs) {
       try {
-        const obsArgs = !data?.resolved && openObserveArgs.app_ref === undefined
-          ? { ...openObserveArgs, app_ref: Object.fromEntries([["pid", args.pid], ["bundle_id", args.bundle_id], ["name", args.name]].filter(([, v]) => v != null)) }
-          : openObserveArgs;
-        const obsRes = await callTool({ name: "get_app_state", arguments: obsArgs });
-        const obs = JSON.parse(obsRes.content[0].text);
-        if (obsRes.isError || obs.ok === false) {
-          data.observation_error = obs.error ?? { code: "observe_failed", message: "Post-open observation failed" };
-        } else {
-          data.observation = obs;
+        const plat = computerPlatform(computer, resolvedBackend);
+        let obsArgs = openObserveArgs;
+        let skipObserve = false;
+        if (!data?.resolved && openObserveArgs.app_ref === undefined) {
+          if (plat === "harmonyos") {
+            obsArgs = openObserveArgs;
+          } else if (plat === "linux") {
+            const targetName = data?.name ?? args.name ?? args.bundle_id;
+            obsArgs = targetName ? { ...openObserveArgs, app_ref: { name: targetName } } : openObserveArgs;
+          } else if (plat === "win32") {
+            const target = String(data?.name ?? args.name ?? args.bundle_id ?? "");
+            const needle = target.replace(/\.exe$/i, "").toLowerCase();
+            let matches = [];
+            if (!GRANT || GRANT.has("list_apps")) {
+              const appsRes = await callTool({ name: "list_apps", arguments: { computer: computer.id } });
+              const appsBody = JSON.parse(appsRes.content[0].text);
+              const apps = !appsRes.isError && appsBody.ok !== false && Array.isArray(appsBody.apps) ? appsBody.apps : [];
+              matches = apps.filter((a) => typeof a.title === "string" && a.title.trim() && String(a.name ?? "").replace(/\.exe$/i, "").toLowerCase() === needle);
+            }
+            if (matches.length === 1) {
+              obsArgs = { ...openObserveArgs, app_ref: { name: matches[0].title } };
+            } else {
+              skipObserve = true;
+              data.observation_error = {
+                code: "observe_failed",
+                message: matches.length > 1
+                  ? `Multiple windows matched "${target}"; call list_apps and pass app_ref: { name: "<exact window title>" } to get_app_state.`
+                  : `No window title for "${target}" is ready yet on Windows; wait briefly or call list_apps and pass app_ref: { name: "<exact window title>" } to get_app_state.`,
+              };
+            }
+          } else {
+            obsArgs = { ...openObserveArgs, app_ref: Object.fromEntries([["pid", args.pid], ["bundle_id", args.bundle_id], ["name", args.name]].filter(([, v]) => v != null)) };
+          }
+        }
+        if (!skipObserve) {
+          const obsRes = await callTool({ name: "get_app_state", arguments: obsArgs });
+          const obs = JSON.parse(obsRes.content[0].text);
+          if (obsRes.isError || obs.ok === false) {
+            data.observation_error = obs.error ?? { code: "observe_failed", message: "Post-open observation failed" };
+          } else {
+            data.observation = obs;
+          }
         }
       } catch (err) {
         data.observation_error = { code: err.code ?? "observe_failed", message: err.message ?? String(err) };
@@ -2084,7 +2122,7 @@ async function callTool(params, bindWhen = null) {
       let apps = data.apps;
       if (args.query != null && args.query.trim()) {
         const q = args.query.trim().toLowerCase();
-        apps = apps.filter((a) => String(a.name ?? "").toLowerCase().includes(q) || String(a.bundle_id ?? "").toLowerCase().includes(q));
+        apps = apps.filter((a) => [a.name, a.bundle_id, a.title, a.wm_class, a.process].some((v) => String(v ?? "").toLowerCase().includes(q)));
       }
       const matched = apps.length;
       if (args.limit != null) apps = apps.slice(0, args.limit);
@@ -2098,7 +2136,7 @@ async function callTool(params, bindWhen = null) {
       const key = Array.isArray(data?.windows) ? "windows" : Array.isArray(data?.items) ? "items" : null;
       if (key) {
         const q = args.query.trim().toLowerCase();
-        const filtered = data[key].filter((w) => String(w.title ?? "").toLowerCase().includes(q) || String(w.name ?? "").toLowerCase().includes(q));
+        const filtered = data[key].filter((w) => [w.title, w.name, w.wm_class, w.process].some((v) => String(v ?? "").toLowerCase().includes(q)));
         data[key] = filtered;
         data.matched = filtered.length;
         data.returned = filtered.length;

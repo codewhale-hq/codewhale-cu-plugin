@@ -5,6 +5,8 @@ import os
 
 STATE_ENABLED = 1
 STATE_EDITABLE = 2
+STATE_FOCUSED = 3
+STATE_SENSITIVE = 4
 
 
 class Node:
@@ -27,7 +29,11 @@ class Node:
         return self
 
     def contains(self, state):
-        return self.mode != ("disabled" if state == STATE_ENABLED else "readonly")
+        if state == STATE_FOCUSED:
+            return self.name == os.environ.get("CU_ATSPI_FOCUSED", "")
+        if state in (STATE_ENABLED, STATE_SENSITIVE):
+            return self.mode != "disabled"
+        return self.mode != "readonly"
 
     def queryEditableText(self):
         if self.mode == "numeric":

@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { run as nativeRun, ExecError, tryJson, have as nativeHave, withSignal, throwIfAborted, wait } from "../exec.mjs";
 import { pngSize } from "../png-size.mjs";
 import { createBrowser } from "../browser-cdp.mjs";
-import { recordingsDir, recordingsOutputPath } from "../recordings.mjs";
+import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
 import { createWayland } from "./linux-wayland.mjs";
 import { windowClientPid } from "../x11-res.mjs";
 
@@ -402,13 +402,20 @@ export function create({ exec } = {}) {
   }
 
   /** Capture a PNG to `file`, optionally cropped to region [x,y,w,h] points. */
-  async function scaleRaster(file, maxDimension) {
+  async function scaleRaster(file, maxDimension, { optional = false } = {}) {
     if (maxDimension === undefined) return;
     if (!Number.isInteger(maxDimension) || maxDimension < 256 || maxDimension > 8192) {
       throw Object.assign(new ExecError("max_dimension must be an integer between 256 and 8192"), { code: "bad_args" });
     }
+    if (!tools.magick && !tools.convert && !tools.ffmpeg) {
+      if (optional) return;
+      throw new ExecError("max_dimension needs imagemagick (magick or convert) or ffmpeg on this desktop");
+    }
     const dims = pngSize(file);
-    if (!dims) throw new ExecError("the capture is not a PNG, so max_dimension cannot be applied");
+    if (!dims) {
+      if (optional) return;
+      throw new ExecError("the capture is not a PNG, so max_dimension cannot be applied");
+    }
     const longest = Math.max(dims.w, dims.h);
     if (longest <= maxDimension) return;
     const factor = maxDimension / longest;
@@ -419,7 +426,6 @@ export function create({ exec } = {}) {
     if (tools.magick) r = await run("magick", [file, "-resize", `${w}x${h}!`, temporary], { timeoutMs: 20_000 });
     else if (tools.convert) r = await run("convert", [file, "-resize", `${w}x${h}!`, temporary], { timeoutMs: 20_000 });
     else if (tools.ffmpeg) r = await run("ffmpeg", ["-y", "-loglevel", "error", "-i", file, "-vf", `scale=${w}:${h}`, temporary], { timeoutMs: 20_000 });
-    else throw new ExecError("max_dimension needs imagemagick (magick or convert) or ffmpeg on this desktop");
     if (r.code !== 0 || !fs.existsSync(temporary)) throw new ExecError(`scaling the capture failed: ${r.stderr.trim().slice(0, 300)}`, r);
     fs.renameSync(temporary, file);
   }
@@ -598,8 +604,18 @@ def info(e, path):
         a = e.queryAction()
         acts = [a.getName(i) for i in range(a.nActions)]
     except Exception: pass
+    focused = False
+    enabled = True
+    try:
+        st = e.getState()
+        if hasattr(pyatspi, "STATE_FOCUSED"):
+            focused = bool(st.contains(pyatspi.STATE_FOCUSED))
+        if hasattr(pyatspi, "STATE_ENABLED") or hasattr(pyatspi, "STATE_SENSITIVE"):
+            enabled = bool((hasattr(pyatspi, "STATE_ENABLED") and st.contains(pyatspi.STATE_ENABLED)) or (hasattr(pyatspi, "STATE_SENSITIVE") and st.contains(pyatspi.STATE_SENSITIVE)))
+    except Exception: pass
     els.append({"index": len(els), "path": path, "role": e.getRoleName() if e.getRoleName() else None,
                 "label": e.name or None, "value": txt,
+                "focused": focused, "enabled": enabled,
                 "position": {"x": ext.x, "y": ext.y} if ext else None,
                 "size": {"w": ext.width, "h": ext.height} if ext else None,
                 "actions": acts})
@@ -893,9 +909,11 @@ except Exception as e:
         occludedBy = frame.occludedBy;
       }
       await takeShot(file, shotRegion);
-      await scaleRaster(file, args.max_dimension);
+      const origDims = pngSize(file);
+      const effectiveMaxDim = args.max_dimension !== undefined ? args.max_dimension : (outPath ? undefined : defaultMaxDimension());
+      await scaleRaster(file, effectiveMaxDim, { optional: args.max_dimension === undefined });
       const dims = pngSize(file);
-      const points = shotRegion ? { x: shotRegion[0], y: shotRegion[1], w: shotRegion[2], h: shotRegion[3] } : dims ? { x: 0, y: 0, w: dims.w, h: dims.h } : null;
+      const points = shotRegion ? { x: shotRegion[0], y: shotRegion[1], w: shotRegion[2], h: shotRegion[3] } : origDims ? { x: 0, y: 0, w: origDims.w, h: origDims.h } : null;
       lastRaster = {
         file,
         bytes: fs.statSync(file).size,

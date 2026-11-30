@@ -37,7 +37,7 @@ Prefer `run_actions` for 1–8 known related `{tool,arguments}` steps (`args` is
 - Filter an already returned `elements` array in host code; use `get_app_state {query,role}` for a fresh narrow view.
 - Default summary/compact views omit empty layout groups and report `omitted_containers`. Full views and explicit query/role searches retain them. Original indices and target identities stay in the cache.
 - `wait_for {query|role, exact?, state, timeout?}` — poll until UI appears/disappears.
-- `screenshot {app_ref?|region?|display?, max_dimension?}` — raster geometry and `raster_id` for visual work (macOS JPEG defaults `max_dimension` to `1568`).
+- `screenshot {app_ref?|region?|display?, max_dimension?}` — raster geometry and `raster_id` for visual work (default captures scale `max_dimension` to `1568` on macOS/Windows/Linux).
 - `zoom {region, raster_id}` — crop that parent; returns a new child `raster_id`.
 - `get_value {target}` — read an element's value.
 - `cursor_position` — hardware pointer.
