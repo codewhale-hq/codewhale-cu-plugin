@@ -56,7 +56,7 @@ const backendCache = new Map();
 const ROUTE_INSPECTION_TOOLS = new Set([
   "request_access", "list_displays", "list_apps", "list_windows", "get_app_state", "screenshot",
   "cursor_position", "read_clipboard", "recording_list", "recording_status",
-  "find_elements", "get_value", "wait_for",
+  "find_elements", "get_value", "wait_for", "browser_snapshot", "browser_wait",
   // A script does not act through the observation state this gate protects,
   // so it must not be held up waiting for a screenshot it never reads.
   "app_script",
@@ -588,13 +588,15 @@ function rememberState(computer, app_ref, result) {
   return id;
 }
 
-function filterElements(elements, { detail, query, role, limit, offset, compact }) {
+const INTERACTIVE_ROLE_RE = /^(AX(Button|TextField|TextArea|SecureTextField|SearchField|ComboBox|CheckBox|RadioButton|PopUpButton|MenuButton|MenuItem|MenuBarItem|Link|Tab|Slider|Incrementor|Stepper|DisclosureTriangle|SegmentedControl|Switch|ColorWell|DateField|OutlineRow|Row)|Button|Edit|CheckBox|RadioButton|ComboBox|MenuItem|TabItem|Hyperlink|Slider|Spinner|ListItem|TreeItem|DataItem|TextInput|Toggle|Radio|Select|push button|toggle button|check box|radio button|text|password text|entry|combo box|menu item|check menu item|radio menu item|page tab|link|slider|spin button)$/i;
+
+function filterElements(elements, { detail, query, role, limit, offset, compact, interactive, exact }) {
   const full = detail === "full";
   let rows = (elements ?? []).map(({ native_ref, ...el }, i) => ({ ...el, index: el.index ?? i }));
   let omittedContainers = 0;
   if (!full) {
     rows = rows.filter((el) => el.windowIndex !== -1 || !Array.isArray(el.path) || el.path.length <= 1);
-    if (!query && !role) {
+    if (!query && !role && !interactive) {
       const before = rows.length;
       rows = rows.filter(el => !(["AXGroup", "AXSplitGroup"].includes(el.role) &&
         ![el.label, el.title, el.description].some(value => String(value ?? "").trim()) &&
@@ -602,10 +604,23 @@ function filterElements(elements, { detail, query, role, limit, offset, compact 
       omittedContainers = before - rows.length;
     }
   }
+  if (interactive) {
+    rows = rows.filter((el) => el.focused === true || (Array.isArray(el.actions) && el.actions.length > 0) || INTERACTIVE_ROLE_RE.test(String(el.role ?? "")));
+  }
   if (role) rows = rows.filter((el) => el.role === role);
   if (query) {
-    const q = String(query).toLowerCase();
-    rows = rows.filter((el) => [el.label, el.value, el.role, el.subrole].some((v) => String(v ?? "").toLowerCase().includes(q)));
+    if (exact) {
+      const q = String(query).trim().toLowerCase();
+      rows = rows.filter((el) => [el.label, el.title, el.value].some((v) => v != null && String(v).trim().toLowerCase() === q));
+    } else {
+      const q = String(query).toLowerCase();
+      rows = rows.filter((el) => [el.label, el.value, el.role, el.subrole].some((v) => String(v ?? "").toLowerCase().includes(q)));
+    }
+  }
+  const roleCounts = {};
+  for (const el of rows) {
+    const r = String(el.role || "unknown");
+    roleCounts[r] = (roleCounts[r] ?? 0) + 1;
   }
   const matched = rows.length;
   const start = Math.max(0, Number(offset) || 0);
@@ -615,13 +630,23 @@ function filterElements(elements, { detail, query, role, limit, offset, compact 
     if (full) return el;
     const { path, windowIndex, ...rest } = el;
     if (!compact) return rest;
-    const label = rest.label != null ? String(rest.label).slice(0, 80) : rest.label;
-    const value = rest.value != null && String(rest.value).length > 200 ? String(rest.value).slice(0, 200) : rest.value;
-    return { index: rest.index, role: rest.role, label, value, focused: rest.focused, enabled: rest.enabled, actions: rest.actions,
-      ...(rest.label != null && String(rest.label).length > 80 ? { label_truncated: true } : {}),
-      ...(rest.value != null && String(rest.value).length > 200 ? { value_truncated: true } : {}) };
+    const row = { index: rest.index, role: rest.role };
+    if (rest.label != null && String(rest.label) !== "") {
+      const s = String(rest.label);
+      row.label = s.slice(0, 80);
+      if (s.length > 80) row.label_truncated = true;
+    }
+    if (rest.value != null && String(rest.value) !== "") {
+      const s = String(rest.value);
+      row.value = s.slice(0, 200);
+      if (s.length > 200) row.value_truncated = true;
+    }
+    if (rest.focused === true) row.focused = true;
+    if (rest.enabled === false) row.enabled = false;
+    if (Array.isArray(rest.actions) && rest.actions.length > 0) row.actions = rest.actions;
+    return row;
   });
-  return { elements: view, matched, offset: start, returned: view.length, truncated: start + view.length < matched,
+  return { elements: view, matched, offset: start, returned: view.length, truncated: start + view.length < matched, roleCounts,
     ...(omittedContainers ? { omitted_containers: omittedContainers } : {}) };
 }
 
@@ -685,11 +710,14 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
     detail: args.detail === "full" ? "full" : "summary", query: args.query,
     role: args.role, limit: args.limit, offset: args.offset,
     compact: args.detail === "compact" || args.compact === true,
+    interactive: args.interactive === true, exact: args.exact === true,
   });
-  const ephemeral = args.ephemeral === true || (bindWhen && (result.found === false || !bindWhen({ matched: filtered.matched, tree_truncated: result.truncated === true })));
+  const { roleCounts, ...filteredPublic } = filtered;
+  const ephemeral = args.ephemeral === true || (bindWhen && (result.found === false || !bindWhen({ matched: filteredPublic.matched, tree_truncated: result.truncated === true })));
   const compact = args.detail === "compact" || args.compact === true;
   const detail = args.detail === "full" ? "full" : compact ? "compact" : "summary";
   const options = { detail, window_id: args.window_id ?? null, query: args.query ?? null, role: args.role ?? null,
+    interactive: args.interactive === true, exact: args.exact === true,
     limit: args.limit ?? null, offset: args.offset ?? 0, include_ocr: args.include_ocr === true };
   const identity = { name: result.name, pid: result.pid, bundle_id: result.bundle_id, found: result.found };
   const baseId = args.since === "latest" ? [...appStates].reverse().find(([, state]) => state.computerId === computer.id &&
@@ -699,9 +727,9 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   const state_id = ephemeral ? null : rememberState(computer, app_ref, result);
   const data = {
     ...result,
-    ...filtered,
+    ...filteredPublic,
     state_id,
-    elements: filtered.elements.map(element => ({ ...element, ...(state_id ? { ref: `${state_id}:${element.index}` } : {}) })),
+    elements: filteredPublic.elements.map(element => ({ ...element, ...(state_id ? { ref: `${state_id}:${element.index}` } : {}) })),
     detail,
     tree_truncated: result.truncated === true,
     note: ephemeral
@@ -711,13 +739,42 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   if (compact && data.ocr && args.include_ocr !== true) delete data.ocr;
   // Diffs compare the same bounded view, never replace the complete records
   // used for target revalidation, and never carry raster/OCR coordinates.
-  const view = fitStatePayload(data, STATE_CHAR_BUDGET);
+  let view = fitStatePayload(data, STATE_CHAR_BUDGET);
+  if (view.truncated === true && Object.keys(roleCounts).length) {
+    view = { ...view, role_counts: Object.fromEntries(Object.entries(roleCounts).sort((a, b) => b[1] - a[1]).slice(0, 12)) };
+  }
+  let focusedSummary = null;
+  if (!ephemeral && state_id) {
+    const raw = result.elements ?? [];
+    const fi = raw.findIndex((el) => el?.focused === true);
+    if (fi !== -1) {
+      const focusedEl = raw[fi];
+      const idx = focusedEl.index ?? fi;
+      if (!view.elements.some((e) => e.index === idx)) {
+        const lbl = focusedEl.label != null ? String(focusedEl.label).slice(0, 80) : "";
+        const val = focusedEl.value != null ? String(focusedEl.value).slice(0, 80) : "";
+        focusedSummary = {
+          ref: `${state_id}:${idx}`,
+          role: focusedEl.role,
+          ...(lbl ? { label: lbl } : {}),
+          ...(val ? { value: val } : {}),
+        };
+      }
+    }
+  }
+  if (focusedSummary && !args.since) view = { ...view, focused_element: focusedSummary };
+  if (JSON.stringify(view).length > STATE_CHAR_BUDGET && view.elements.length > 4) {
+    view = fitStatePayload(view, STATE_CHAR_BUDGET);
+    if (view.truncated === true && !view.role_counts && Object.keys(roleCounts).length) {
+      view = { ...view, role_counts: Object.fromEntries(Object.entries(roleCounts).sort((a, b) => b[1] - a[1]).slice(0, 12)) };
+    }
+  }
   if (!ephemeral) Object.assign(appStates.get(state_id), { view: { elements: view.elements.map(({ ref, ...element }) => element), options, identity, truncated: view.truncated, treeTruncated: result.truncated === true } });
   if (!args.since || ephemeral) return view;
   const previous = baseline?.view;
   if (!previous || !isDeepStrictEqual(previous.options, options) || !isDeepStrictEqual(previous.identity, identity) ||
       previous.truncated || view.truncated || previous.treeTruncated || result.truncated === true || args.include_ocr) {
-    return { ...view, delta: false, resync_required: true, note: "Full observation: the baseline expired, changed scope, or was incomplete. Use this state_id for the next since read." };
+    return { ...view, ...(focusedSummary ? { focused_element: focusedSummary } : {}), delta: false, resync_required: true, note: "Full observation: the baseline expired, changed scope, or was incomplete. Use this state_id for the next since read." };
   }
   const old = new Map(previous.elements.map((el) => [el.index, el]));
   const current = new Set(view.elements.map((el) => el.index));
@@ -731,16 +788,16 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
 function batchFinds(find, name, args, computer, index) {
   if (find === undefined) return {};
   if (!find || typeof find !== "object" || Array.isArray(find)) throw new ServerError("bad_args", `step ${index} find must be a selector or target-field map`);
-  const fields = Object.hasOwn(find, "query") || Object.hasOwn(find, "role") ? { target: find } : find;
+  const fields = Object.hasOwn(find, "query") || Object.hasOwn(find, "role") || Object.hasOwn(find, "exact") || Object.hasOwn(find, "interactive") ? { target: find } : find;
   if (!Object.keys(fields).length) throw new ServerError("bad_args", `step ${index} find is empty`);
   let scope;
   for (const [field, selector] of Object.entries(fields)) {
     if (!["target", "from_target", "to"].includes(field) || !TOOLS.find(tool => tool.name === name)?.inputSchema.properties[field] || args[field] !== undefined)
       throw new ServerError("bad_args", `step ${index} find cannot replace or supply ${field}`);
-    if (!selector || typeof selector !== "object" || Array.isArray(selector) || Object.keys(selector).some(key => !["query", "role", "app_ref", "window_id"].includes(key)) ||
+    if (!selector || typeof selector !== "object" || Array.isArray(selector) || Object.keys(selector).some(key => !["query", "role", "exact", "interactive", "app_ref", "window_id"].includes(key)) ||
         (selector.query !== undefined && (typeof selector.query !== "string" || !selector.query.trim())) ||
         (selector.role !== undefined && (typeof selector.role !== "string" || !selector.role.trim())) || (!selector.query && !selector.role))
-      throw new ServerError("bad_args", `step ${index} find needs a nonempty query and/or exact role, with optional app_ref/window_id`);
+      throw new ServerError("bad_args", `step ${index} find needs a nonempty query and/or exact role, with optional exact/interactive/app_ref/window_id`);
     validateToolArgs(computer, "get_app_state", selector);
     const current = { app_ref: selector.app_ref, window_id: selector.window_id };
     if (scope && !isDeepStrictEqual(scope, current)) throw new ServerError("bad_args", `step ${index} named targets must share an app/window scope`);
@@ -778,15 +835,45 @@ function batchSteps(args, computer) {
 
 const batchInputSent = (body) => body?.action_sent === true || body?.steps?.some((step) => batchInputSent(step.receipt ?? step)) === true;
 
+function compactStepReceipt(body) {
+  if (!body || typeof body !== "object") return body;
+  const out = { ...body };
+  delete out.computer;
+  delete out.ts;
+  if (out.switched === false) delete out.switched;
+  return out;
+}
+
+function parseObserveOption(computer, option, { defaultSince = false, checkGrant = false } = {}) {
+  if (option !== true && (!option || typeof option !== "object" || Array.isArray(option))) {
+    throw new ServerError("bad_args", "observe must be true, false or get_app_state arguments");
+  }
+  if (option !== true && option.computer !== undefined && option.computer !== computer.id) {
+    throw new ServerError("bad_args", "observation cannot switch computers");
+  }
+  if (checkGrant && GRANT && !GRANT.has("get_app_state")) {
+    throw new ServerError("not_granted", `"get_app_state" is outside this session's capability grant (${GRANT.size} tools). The host narrowed this session deliberately; do not look for a workaround.`);
+  }
+  const obs = {
+    detail: "compact",
+    limit: 20,
+    ...(defaultSince ? { since: "latest" } : {}),
+    ...(option === true ? {} : option),
+    computer: computer.id,
+  };
+  if (Object.keys(obs).some((key) => !Object.hasOwn(TOOLS.find((tool) => tool.name === "get_app_state").inputSchema.properties, key))) {
+    throw new ServerError("bad_args", "observe accepts get_app_state arguments only");
+  }
+  validateToolArgs(computer, "get_app_state", obs);
+  return obs;
+}
+
 async function runActions(computer, args, switched) {
   let steps, observe = null;
   try {
     steps = batchSteps(args, computer);
     if (args.observe !== undefined && args.observe !== false) {
-      if (args.observe !== true && (!args.observe || typeof args.observe !== "object" || Array.isArray(args.observe))) throw new ServerError("bad_args", "observe must be true, false or get_app_state arguments");
-      if (args.observe.computer !== undefined && args.observe.computer !== computer.id) throw new ServerError("bad_args", "final observation cannot switch computers inside a batch");
-      observe = { detail: "compact", limit: 20, since: "latest", ...(args.observe === true ? {} : args.observe), computer: computer.id };
-      if (Object.keys(observe).some((key) => !Object.hasOwn(TOOLS.find((tool) => tool.name === "get_app_state").inputSchema.properties, key))) throw new ServerError("bad_args", "observe accepts get_app_state arguments only");
+      observe = parseObserveOption(computer, args.observe, { defaultSince: true });
       await prepareArgs(computer, "get_app_state", observe, null, {});
     }
   } catch (error) {
@@ -809,12 +896,17 @@ async function runActions(computer, args, switched) {
         const selector = finds[0][1];
         const multiple = finds.length > 1;
         const lookup = multiple ? { app_ref: selector.app_ref, window_id: selector.window_id } : selector;
-        const found = await callTool({ name: "get_app_state", arguments: { ...lookup, detail: multiple ? "full" : "compact", limit: 2, computer: computer.id } });
+        const found = await callTool({ name: "get_app_state", arguments: { ...lookup, detail: multiple ? "full" : "compact", limit: 5, computer: computer.id } });
         const state = JSON.parse(found.content[0].text);
         if (found.isError || state.ok === false) body = state;
         else for (const [field, query] of finds) {
           const cached = appStates.get(state.state_id);
-          const matches = multiple && cached ? filterElements(cached.elements, { ...query, detail: "full", limit: 2 }) : state;
+          const matches = multiple && cached
+            ? (() => {
+                const f = filterElements(cached.elements, { ...query, detail: "full", limit: 5 });
+                return { ...f, elements: f.elements.map((el) => ({ ...el, ref: `${state.state_id}:${el.index}` })) };
+              })()
+            : state;
           if (!cached || cached.computerId !== computer.id || (matches.matched <= 1 && (state.tree_truncated || (!multiple && state.truncated)))) {
             body = fail(computer, "observation_incomplete", "Named lookup cannot prove uniqueness in an incomplete observation. Narrow the app/window or observe and select a target explicitly.", { target_field: field, candidates: matches.elements, matched: matches.matched });
           } else if (matches.matched !== 1 || matches.returned !== 1) {
@@ -834,7 +926,7 @@ async function runActions(computer, args, switched) {
       isError = true;
     }
     const failed = isError || body.ok === false || (step.tool === "wait_for" && body.matched !== true);
-    results.push({ tool: step.tool, ok: !failed, receipt: body });
+    results.push({ tool: step.tool, ok: !failed, receipt: compactStepReceipt(body) });
     if (failed) return { content: [{ type: "text", text: JSON.stringify(fail(computer, body.error?.code ?? "condition_not_met", body.error?.message ?? "Batch wait condition was not met", { ...summary(), stopped_at: i })) }], isError: true };
   }
   let observation;
@@ -859,6 +951,7 @@ function validateWaitArgs(args) {
   if (query == null && role == null) throw new ServerError("bad_args", "wait_for needs a query and/or role to watch for");
   if (query != null && typeof query !== "string") throw new ServerError("bad_args", "query must be a string");
   if (role != null && typeof role !== "string") throw new ServerError("bad_args", "role must be a string");
+  if (args.exact != null && typeof args.exact !== "boolean") throw new ServerError("bad_args", "exact must be true or false");
   const state = args.state ?? "present";
   if (state !== "present" && state !== "absent") throw new ServerError("bad_args", 'state must be "present" or "absent"');
   const timeoutSec = Number(args.timeout ?? 10);
@@ -867,16 +960,16 @@ function validateWaitArgs(args) {
   if (!Number.isInteger(intervalMs) || intervalMs < 100 || intervalMs > 5000) throw new ServerError("bad_args", "interval must be an integer 100..5000 ms");
   const limit = args.limit ?? 20;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new ServerError("bad_args", "limit must be an integer 1..100");
-  return { query, role, state, timeoutSec, intervalMs, limit };
+  return { query, role, exact: args.exact === true, state, timeoutSec, intervalMs, limit };
 }
 
 async function waitFor(computer, args, switched) {
-  const { query, role, state, timeoutSec, intervalMs, limit } = validateWaitArgs(args);
+  const { query, role, exact, state, timeoutSec, intervalMs, limit } = validateWaitArgs(args);
   const FATAL = new Set(["cancelled", "control_stopped", "computer_route_changed", "app_upgrade_required"]);
   const missingApp = (body) => body?.found === false || /application not found/.test(body?.error?.message ?? "");
   const satisfies = (body) => state === "absent" ? body.matched === 0 && !body.tree_truncated : body.matched > 0;
   const observe = (ephemeral, bindWhen = null) => callTool({ name: "get_app_state", arguments: {
-    app_ref: args.app_ref, window_id: args.window_id, query, role,
+    app_ref: args.app_ref, window_id: args.window_id, query, role, ...(exact ? { exact: true } : {}),
     limit, detail: "compact", ephemeral, computer: computer.id,
   }}, bindWhen);
   const started = Date.now();
@@ -1724,6 +1817,11 @@ async function callTool(params, bindWhen = null) {
       const refusal = launchRefusal(args, computer.platform ?? computer.platformHint ?? (computer.transport === "local" ? process.platform : computer.transport === "hdc" ? "harmonyos" : "linux"), { remote: computer.transport !== "local" });
       if (refusal) throw new ServerError(refusal.code, refusal.message);
     }
+    let openObserveArgs = null;
+    if (name === "open_application" && args.observe !== undefined && args.observe !== false) {
+      openObserveArgs = parseObserveOption(computer, args.observe, { defaultSince: false, checkGrant: true });
+      await prepareArgs(computer, "get_app_state", openObserveArgs, null, {});
+    }
     let gateResult;
     const localExecutor = computer.transport === "local" ? await executorFor(computer, binding) : null;
     const helperOwnsConsent = computer.owned !== true && localExecutor?.kind === "app" && Number(localExecutor.app?.hostTrustProtocol) >= 1;
@@ -1747,8 +1845,9 @@ async function callTool(params, bindWhen = null) {
         if (st.computerId && st.computerId !== computer.id) {
           throw new ServerError("state_wrong_computer", `state_id "${args.state_id}" belongs to computer "${st.computerId}", not "${computer.id}"`);
         }
-        const filtered = filterElements(st.elements, {
+        const { roleCounts: _rc, ...filtered } = filterElements(st.elements, {
           detail: "summary", query: args.query, role: args.role,
+          interactive: args.interactive === true, exact: args.exact === true,
           limit: args.limit ?? 20, offset: args.offset ?? 0, compact: true,
         });
         return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: "find_elements", switched, state_id: args.state_id, ...filtered, elements: filtered.elements.map(element => ({ ...element, ref: `${args.state_id}:${element.index}` })), note: "Use returned refs as targets." })) }] };
@@ -1964,6 +2063,48 @@ async function callTool(params, bindWhen = null) {
       }
     }
 
+    if (name === "open_application" && openObserveArgs) {
+      try {
+        const obsArgs = !data?.resolved && openObserveArgs.app_ref === undefined
+          ? { ...openObserveArgs, app_ref: Object.fromEntries([["pid", args.pid], ["bundle_id", args.bundle_id], ["name", args.name]].filter(([, v]) => v != null)) }
+          : openObserveArgs;
+        const obsRes = await callTool({ name: "get_app_state", arguments: obsArgs });
+        const obs = JSON.parse(obsRes.content[0].text);
+        if (obsRes.isError || obs.ok === false) {
+          data.observation_error = obs.error ?? { code: "observe_failed", message: "Post-open observation failed" };
+        } else {
+          data.observation = obs;
+        }
+      } catch (err) {
+        data.observation_error = { code: err.code ?? "observe_failed", message: err.message ?? String(err) };
+      }
+    }
+
+    if (name === "list_apps" && (args.query != null || args.limit != null) && Array.isArray(data?.apps)) {
+      let apps = data.apps;
+      if (args.query != null && args.query.trim()) {
+        const q = args.query.trim().toLowerCase();
+        apps = apps.filter((a) => String(a.name ?? "").toLowerCase().includes(q) || String(a.bundle_id ?? "").toLowerCase().includes(q));
+      }
+      const matched = apps.length;
+      if (args.limit != null) apps = apps.slice(0, args.limit);
+      data.apps = apps;
+      data.matched = matched;
+      data.returned = apps.length;
+      data.truncated = apps.length < matched;
+    }
+
+    if (name === "list_windows" && args.query != null && args.query.trim()) {
+      const key = Array.isArray(data?.windows) ? "windows" : Array.isArray(data?.items) ? "items" : null;
+      if (key) {
+        const q = args.query.trim().toLowerCase();
+        const filtered = data[key].filter((w) => String(w.title ?? "").toLowerCase().includes(q) || String(w.name ?? "").toLowerCase().includes(q));
+        data[key] = filtered;
+        data.matched = filtered.length;
+        data.returned = filtered.length;
+      }
+    }
+
     if (name === "get_app_state" && args.include_ocr) {
       data.ocr ??= { status: "unavailable", reason: "Text recognition is not available on this backend", blocks: [] };
       if (data.ocr.raster) {
@@ -2024,6 +2165,7 @@ async function callTool(params, bindWhen = null) {
     if (imageBlock) content.push(imageBlock);
     if ((name === "screenshot" && (data?.file || data?.path) && data?.pixels?.w > 0 && data?.pixels?.h > 0) ||
         (name === "browser_screenshot" && !!data?.file) ||
+        (name === "browser_snapshot" && data?.url !== undefined) ||
         (name === "get_app_state" && data?.found !== false && Array.isArray(data?.elements))) {
       binding.needsObservation = false;
     }
@@ -2070,12 +2212,24 @@ function validateToolArgs(computer, name, out) {
     if (baseline && baseline.computerId !== computer.id) throw new ServerError("state_wrong_computer", "since belongs to another computer — observe this computer first");
     if (out.detail != null && !["summary", "compact", "full"].includes(out.detail)) throw new ServerError("bad_args", "detail must be summary, compact or full");
     if (out.include_ocr != null && typeof out.include_ocr !== "boolean") throw new ServerError("bad_args", "include_ocr must be true or false");
+    if (out.interactive != null && typeof out.interactive !== "boolean") throw new ServerError("bad_args", "interactive must be true or false");
+    if (out.exact != null && typeof out.exact !== "boolean") throw new ServerError("bad_args", "exact must be true or false");
     if (out.window_id != null && (!Number.isSafeInteger(out.window_id) || out.window_id < 0)) throw new ServerError("bad_args", "window_id must be a non-negative window index from list_windows");
     if (out.limit != null && (!Number.isSafeInteger(out.limit) || out.limit < 1 || out.limit > 200)) throw new ServerError("bad_args", "limit must be an integer 1..200");
     if (out.offset != null && (!Number.isSafeInteger(out.offset) || out.offset < 0)) throw new ServerError("bad_args", "offset must be a non-negative integer");
     if (out.query != null && typeof out.query !== "string") throw new ServerError("bad_args", "query must be a string");
     if (out.role != null && typeof out.role !== "string") throw new ServerError("bad_args", "role must be a string");
     if (out.ocr_region != null && (!Array.isArray(out.ocr_region) || out.ocr_region.length !== 4)) throw new ServerError("bad_args", "ocr_region must be [x, y, w, h] in screen points");
+  }
+  if (name === "list_apps") {
+    if (out.query != null && typeof out.query !== "string") throw new ServerError("bad_args", "query must be a string");
+    if (out.limit != null && (!Number.isSafeInteger(out.limit) || out.limit < 1 || out.limit > 200)) throw new ServerError("bad_args", "limit must be an integer 1..200");
+  }
+  if (name === "list_windows" && out.query != null && typeof out.query !== "string") {
+    throw new ServerError("bad_args", "query must be a string");
+  }
+  if (name === "open_application" && out.observe !== undefined && out.observe !== false) {
+    parseObserveOption(computer, out.observe, { defaultSince: false, checkGrant: true });
   }
   if (name === "type" && out.delivery !== undefined && !["auto", "events"].includes(out.delivery)) throw new ServerError("bad_args", "delivery must be auto or events");
   if (name === "select_text" && (!Array.isArray(out.text_range) || out.text_range.length !== 2 || !out.text_range.every(value => Number.isSafeInteger(value) && value >= 0))) {
@@ -2138,7 +2292,12 @@ async function prepareArgs(computer, name, args, resolve, sink) {
   if (name === "get_app_state") {
     out.compact = out.detail === "compact";
     out.detail = out.detail === "full" ? "full" : "summary";
+    delete out.interactive;
+    delete out.exact;
   }
+  if (name === "list_apps") { delete out.query; delete out.limit; }
+  if (name === "list_windows") delete out.query;
+  if (name === "open_application") delete out.observe;
   return out;
 }
 

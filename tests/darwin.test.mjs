@@ -1296,3 +1296,52 @@ int main(void){ @autoreleasepool { NSApplication *a=NSApplication.sharedApplicat
     assert.deepEqual(after,frame,`frame ${JSON.stringify(frame)} -> ${JSON.stringify(after)}`);
   }
 });
+
+test('macOS default JPEG screenshot caps max_dimension at 1568 while explicit .png or env override stays unscaled', {skip:process.platform!=='darwin'}, async t=>{
+  if (spawnSync('sips', ['--version'], { stdio: 'ignore' }).error) { t.skip('sips unavailable'); return; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-maxdim-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const oldRec = process.env.CODEWHALE_CU_RECORDINGS_DIR;
+  process.env.CODEWHALE_CU_RECORDINGS_DIR = dir;
+  t.after(() => { if (oldRec === undefined) delete process.env.CODEWHALE_CU_RECORDINGS_DIR; else process.env.CODEWHALE_CU_RECORDINGS_DIR = oldRec; });
+  const oldBudget = process.env.CODEWHALE_CU_MAX_IMAGE_BYTES;
+  process.env.CODEWHALE_CU_MAX_IMAGE_BYTES = '50000000';
+  t.after(() => { if (oldBudget === undefined) delete process.env.CODEWHALE_CU_MAX_IMAGE_BYTES; else process.env.CODEWHALE_CU_MAX_IMAGE_BYTES = oldBudget; });
+
+  const seedPng = path.join(dir, 'seed.png');
+  fs.writeFileSync(seedPng, noisePng(2000, 1000));
+  const seedJpg = path.join(dir, 'seed.jpg');
+  spawnSync('sips', ['-s', 'format', 'jpeg', seedPng, '--out', seedJpg], { stdio: 'ignore' });
+  if (!fs.existsSync(seedJpg)) { t.skip('sips jpeg conversion unavailable'); return; }
+
+  const displays = [{ index: 1, id: 3, main: true, points: { x: 0, y: 0, w: 1000, h: 500 }, scale: 2 }];
+  const bundle = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-maxdim-bundle-'));
+  const oldBundle = process.env.CODEWHALE_CU_APP_BUNDLE;
+  t.after(() => { if (oldBundle === undefined) delete process.env.CODEWHALE_CU_APP_BUNDLE; else process.env.CODEWHALE_CU_APP_BUNDLE = oldBundle; fs.rmSync(bundle, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(bundle, 'Contents', 'MacOS'), { recursive: true });
+  fs.writeFileSync(path.join(bundle, 'Contents', 'MacOS', 'accessibility'), '');
+  process.env.CODEWHALE_CU_APP_BUNDLE = bundle;
+
+  const backend = create({ exec: leaseExecutor(async (cmd, args) => {
+    if (cmd === 'screencapture') {
+      const out = args.at(-1);
+      fs.copyFileSync(/\.png$/i.test(out) ? seedPng : seedJpg, out);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    const request = JSON.parse(args[0]);
+    return { code: 0, stderr: '', stdout: JSON.stringify(request.tool === 'displays' ? displays : { action_sent: true }) };
+  }) });
+
+  const jpgShot = await backend.screenshot({ display: 1 });
+  assert.equal(Math.max(jpgShot.pixels.w, jpgShot.pixels.h), 1568);
+  assert.ok(Math.abs(jpgShot.scale - jpgShot.pixels.w / jpgShot.points.w) < 1e-9);
+
+  const pngShot = await backend.screenshot({ display: 1, path: path.join(dir, 'exact.png') });
+  assert.deepEqual(pngShot.pixels, { w: 2000, h: 1000 });
+
+  const oldDefault = process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION;
+  process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION = 'off';
+  t.after(() => { if (oldDefault === undefined) delete process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION; else process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION = oldDefault; });
+  const unscaled = await backend.screenshot({ display: 1 });
+  assert.deepEqual(unscaled.pixels, { w: 2000, h: 1000 });
+});

@@ -19,9 +19,9 @@ Read packaged details via `resources/read` (Codewhale: `read_mcp_resource`), nev
 
 ## Choose the target
 
-- **Apps on this Mac:** bind input with `open_application {activate:false}` and observe in one batch. Reading `app_ref` alone does not bind input.
+- **Apps on this Mac:** bind with `open_application {activate:false, observe:true}` (or `run_actions`). Reading `app_ref` alone does not bind input.
 - **My Chrome:** use Chromewhale's `page_*` tools, never desktop clicks on the user's browser.
-- **Isolated browser or desktop:** `browser {action:"start"}`, or `computer {action:"spawn", id, transport:"docker"}` (needs host authorization).
+- **Isolated browser or desktop:** `browser {action:"start"}` (`snapshot` reads DOM without pixels), or `computer {action:"spawn", id, transport:"docker"}` (needs host auth).
 
 Prefer files/shell/connectors over UI. Never drive a terminal window. Read operating details before `app_script`.
 
@@ -29,7 +29,7 @@ Prefer files/shell/connectors over UI. Never drive a terminal window. Read opera
 
 Codewhale `execute_tools`: `const r=await tools.call(name,args); return r.truncated ?? r.content;`. Keep loops/branches in code. For up to 8 known steps use `run_actions` with `observe:true` for fresh verification/diff. Every call keeps guards. `find:{query,role}` resolves one target; drags use `find:{from_target:{query,role},to:{query,role}}` from one fresh view. Role separates controls from text. New UI decisions/approval end the batch; never replay sent input.
 
-- `get_app_state` returns opaque `ref` strings; pass `ref` as `target`. Narrow with query/role/limit or `since`. Stale targets refuse.
+- `get_app_state` returns opaque `ref` strings; pass `ref` as `target`. Narrow with `query`, `exact`, `role`, `interactive`, `limit`, or `since`. Stale targets refuse.
 - `set_value` replaces; `type` inserts. `select_text` needs a range. Save via window-targeted `key` (`cmd+s` on Mac), then verify saved bytes at checkpoints.
 - Call `screenshot`/`zoom` when the tree cannot answer. Carry `raster_id` in every coordinate; `raster_stale` means observe again, never drop the ID to retry. A pin detects capture replacement, not a changed UI.
 

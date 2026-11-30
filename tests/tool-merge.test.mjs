@@ -91,12 +91,19 @@ test("parseGrant expands read-only and merged names into wire sets", () => {
 test("browser actions expand to their wire tools; misuse fails as bad_args naming browser", () => {
   assert.deepEqual(resolveTool("browser", { action: "status" }), { name: "browser_status", args: {} });
   assert.deepEqual(resolveTool("browser", { action: "navigate", url: "https://a.test" }), { name: "browser_navigate", args: { url: "https://a.test" } });
+  assert.deepEqual(resolveTool("browser", { action: "snapshot", query: "Save", limit: 10, include_text: false }), { name: "browser_snapshot", args: { query: "Save", limit: 10, include_text: false } });
   assert.deepEqual(resolveTool("browser", { action: "click", selector: "#x" }), { name: "browser_click", args: { selector: "#x" } });
   assert.throws(() => resolveTool("browser", { action: "click", selector: "#x", point: { x: 1, y: 2 } }), (e) => e.code === "bad_args" && /not both/.test(e.message));
-  assert.deepEqual(resolveTool("browser", { action: "type", text: "hi", enter: true }), { name: "browser_type", args: { text: "hi", enter: true } });
+  assert.deepEqual(resolveTool("browser", { action: "type", text: "hi", enter: true, clear: true }), { name: "browser_type", args: { text: "hi", enter: true, clear: true } });
+  assert.deepEqual(resolveTool("browser", { action: "key", key: "Escape" }), { name: "browser_key", args: { key: "Escape" } });
+  assert.deepEqual(resolveTool("browser", { action: "scroll", direction: "down", amount: 5 }), { name: "browser_scroll", args: { direction: "down", amount: 5 } });
+  assert.deepEqual(resolveTool("browser", { action: "wait", selector: "#done", state: "present", timeout: 5 }), { name: "browser_wait", args: { selector: "#done", state: "present", timeout: 5 } });
   assert.throws(() => resolveTool("browser", { action: "navigate" }), (e) => e.code === "bad_args" && /requires url/.test(e.message));
   assert.throws(() => resolveTool("browser", { action: "click" }), (e) => e.code === "bad_args" && /needs selector/.test(e.message));
   assert.throws(() => resolveTool("browser", { action: "type" }), (e) => e.code === "bad_args" && /requires text/.test(e.message));
+  assert.throws(() => resolveTool("browser", { action: "key" }), (e) => e.code === "bad_args" && /requires key/.test(e.message));
+  assert.throws(() => resolveTool("browser", { action: "scroll", direction: "diagonal" }), (e) => e.code === "bad_args" && /direction/.test(e.message));
+  assert.throws(() => resolveTool("browser", { action: "wait" }), (e) => e.code === "bad_args" && /requires selector or query/.test(e.message));
   assert.throws(() => resolveTool("browser", { action: "fly" }), (e) => e.code === "bad_args" && /browser action must be start, status, navigate/.test(e.message));
 });
 
@@ -104,7 +111,8 @@ test("the advertised list is the merged surface; aliases are not listed", () => 
   const advertised = TOOLS.filter((t) => t.hidden !== true).map((t) => t.name);
   const hidden = TOOLS.filter((t) => t.hidden === true).map((t) => t.name);
   assert.equal(advertised.length, 37, `advertised surface is ${advertised.length}`);
-  assert.equal(hidden.length, 37, `hidden aliases are ${hidden.length}`);
+  assert.equal(hidden.length, 41, `hidden aliases are ${hidden.length}`);
+  assert.ok(JSON.stringify(TOOLS.filter((t) => t.hidden !== true)).length <= 32_000, "advertised schemas fit <= 32KB budget");
   for (const merged of ["click", "pointer", "drag", "clipboard", "recording", "computer", "browser", "trajectory", "consent"]) assert.ok(advertised.includes(merged), merged);
   for (const straight of ["list_sessions", "kill_app", "set_window_frame"]) assert.ok(advertised.includes(straight), straight);
   for (const gone of ["left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move",
@@ -112,7 +120,7 @@ test("the advertised list is the merged surface; aliases are not listed", () => 
     "recording_start", "recording_stop", "recording_status", "recording_list",
     "computer_list", "computer_switch", "computer_register", "computer_spawn", "computer_remove", "hold_key",
     "consent_status", "consent_allow", "consent_deny", "consent_revoke",
-    "browser_start", "browser_status", "browser_navigate", "browser_click", "browser_type", "browser_screenshot", "browser_stop",
+    "browser_start", "browser_status", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_wait", "browser_screenshot", "browser_stop",
     "trajectory_start", "trajectory_stop", "trajectory_status", "trajectory_replay"]) {
     assert.ok(!advertised.includes(gone), `${gone} must not be advertised`);
     assert.ok(TOOL_NAMES.has(gone), `${gone} must stay callable as an alias`);

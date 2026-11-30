@@ -3,12 +3,12 @@
 // switches the active computer first (switch-by-use is the default model).
 const computerParam = {
   type: "string",
-  description: "Computer id to act on. Defaults to the active computer. Providing a different registered id switches to it first (sticky).",
+  description: "Computer id (sticky).",
 };
 
 const strategyParam = {
   enum: ["auto", "a11y", "event", "app"],
-  description: "macOS auto (default): element targets press that exact revalidated element and fail closed, with no coordinate fallback; coordinate targets hit-test the point for an accessibility press, including focus of a field that is not AXPressable. a11y: require an accessibility press or focus and fail closed otherwise. app: if accessibility cannot act, send the click as a window-routed event to the bound app's window. event: skip the accessibility hit-test and send the window-routed click directly. On macOS the user's cursor is never moved; raw pointer input needs activate:true because the window route briefly makes the app key. Other platforms use raw events. action_sent confirms dispatch, not the effect; observe again before deciding another action.",
+  description: "macOS click mode: auto (default), a11y, app (window fallback), or event.",
 };
 
 export const ELEMENT_REF_PATTERN = "^(s-[0-9a-f]{16}-[1-9][0-9]*):(0|[1-9][0-9]*)$";
@@ -24,7 +24,7 @@ const elementTargetSchema = {
   type: "string",
   pattern: ELEMENT_REF_PATTERN,
   maxLength: 128,
-  description: "Copy an element's ref from get_app_state or wait_for. It pins that exact observation and computer; do not construct refs or reuse them after a stale refusal.",
+  description: "Element ref.",
 };
 
 const targetSchema = {
@@ -32,14 +32,14 @@ const targetSchema = {
     elementTargetSchema,
     {
       type: "object",
-      description: "Pixel coordinates in the latest returned raster (screenshot or zoom) for this computer.",
+      description: "Raster px (or screen pts).",
       required: ["type", "x", "y"],
       properties: {
         type: { const: "coordinate" },
         x: { type: "integer" },
         y: { type: "integer" },
-        raster_id: { type: "string", minLength: 1, maxLength: 128, description: "Identity from the screenshot, zoom or OCR raster used to choose this point. A newer capture invalidates it; stale or other-computer identities refuse before input. Omit only for legacy latest-raster behavior; cannot be used with space:screen." },
-        space: { enum: ["raster", "screen"], description: "raster (default): pixels in the latest screenshot/OCR/zoom. screen: absolute screen points; do not convert them yourself." },
+        raster_id: { type: "string", minLength: 1, maxLength: 128, description: "Capture id." },
+        space: { enum: ["raster", "screen"] },
       },
       additionalProperties: false,
     },
@@ -48,16 +48,17 @@ const targetSchema = {
 
 const batchSelector = { type: "object", properties: {
   query: { type: "string", minLength: 1 }, role: { type: "string", minLength: 1 },
+  exact: { type: "boolean" }, interactive: { type: "boolean" },
   app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
   window_id: { type: "integer", minimum: 0 },
 }, additionalProperties: false };
 
 export const TOOLS = [
-  { name: "preview", description: "macOS: show or hide the nonactivating app preview with the drawn agent cursor. Off by default; enable only when the user asks to watch. The person can close it directly; it also hides when the session is idle or ends. Set enabled:false to stop watching.", inputSchema: { type: "object", properties: { enabled: { type: "boolean" }, computer: computerParam }, additionalProperties: false } },
+  { name: "preview", description: "macOS: show or hide the nonactivating app preview panel (off by default; enable only when asked).", inputSchema: { type: "object", properties: { enabled: { type: "boolean" }, computer: computerParam }, additionalProperties: false } },
   // ---- computers (switching is a default) ----
   {
-    name: "computer", description: "The computer registry. action list | switch | register | spawn | remove. switch/register/spawn/remove take `id`; register also takes transport (local|ssh|hdc) plus host/port/user/knownHosts/target/installAgent; spawn takes transport (docker) plus optional image/label and creates a task-owned disposable desktop that remove or session end destroys. Prefer a spawned computer for work that does not need the user's own session. Every other tool also accepts `computer` to switch stickily on use.",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["list", "switch", "register", "spawn", "remove"] }, id: { type: "string", description: "Short id for the registered computer (letters, digits, dot, dash)" }, transport: { enum: ["local", "ssh", "hdc", "docker"] }, label: { type: "string" }, image: { type: "string", description: "spawn/docker: image to run (default the plugin's Linux desktop image)" }, host: { type: "string", description: "ssh: hostname" }, port: { type: "integer", description: "ssh: port (default 22)" }, user: { type: "string", description: "ssh: user" }, knownHosts: { type: "string", description: "ssh: absolute path to the existing trusted host-key file" }, target: { type: "string", description: "hdc: target key (omit for the only connected device)" }, installAgent: { type: "boolean", description: "ssh: push the remote agent before first use (default true)" } }, additionalProperties: false },
+    name: "computer", description: "Manage registered computers: list | switch | register (local|ssh|hdc) | spawn (disposable docker desktop) | remove. Prefer spawned for isolated tasks.",
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["list", "switch", "register", "spawn", "remove"] }, id: { type: "string", description: "Short id (letters, digits, dot, dash)." }, transport: { enum: ["local", "ssh", "hdc", "docker"] }, label: { type: "string" }, image: { type: "string", description: "spawn/docker image (default: bundled Linux desktop)." }, host: { type: "string" }, port: { type: "integer" }, user: { type: "string" }, knownHosts: { type: "string", description: "ssh: path to trusted host-key file." }, target: { type: "string", description: "hdc: device key (omit if only one)." }, installAgent: { type: "boolean", description: "ssh: push agent on first use (default true)." } }, additionalProperties: false },
   },
   {
     name: "computer_list",
@@ -111,17 +112,17 @@ export const TOOLS = [
   },
   {
     name: "consent",
-    description: "Per-app consent on the local computer. On macOS the default standard approval mode admits every app the user has not denied, so you normally never need this: status reports the mode and any denials, deny/revoke narrow access, and allow records nothing (it returns recorded:false) unless the user has denied that app, which only they can lift. In strict approval mode (CODEWHALE_CU_APPROVAL=strict, and on other platforms) any call that targets an app refuses consent_required until the user decides; record their answer here. action status | allow | deny | revoke. A deny always wins and only the user lifts it. app is a name or bundle id (or pid:/number for a pid); scope 'foreground' is an optional computer-wide override. Decisions apply to this session; remember:true persists them when the host signs the ledger.",
+    description: "Per-app consent: status | allow | deny | revoke. macOS standard mode admits non-denied apps automatically. Pass confirm after explicit user approval.",
     inputSchema: {
       type: "object",
       required: ["action"],
       properties: {
         action: { enum: ["status", "allow", "deny", "revoke"] },
-        app: { type: "string", description: "App identity: name ('Safari'), bundle id ('com.apple.Safari'), or pid ('pid:1234')" },
+        app: { type: "string", description: "Name, bundle_id, or pid:<n>." },
         name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" },
-        scope: { enum: ["app", "foreground"], description: "app (default): consent to use one application. foreground: consent to foreground control and key focus (darwin activate:true)" },
-        remember: { type: "boolean", description: "Persist the decision across sessions (default: this session only)" },
-        confirm: { type: "string", description: "allow only: the token from a confirmation_required refusal. Record it only after the user approved that exact action (pay, buy, send, transfer, delete) in their own words; it admits one identical call." },
+        scope: { enum: ["app", "foreground"] },
+        remember: { type: "boolean" },
+        confirm: { type: "string", description: "Token from confirmation_required." },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -150,7 +151,7 @@ export const TOOLS = [
   // ---- observe & resolve ----
   {
     name: "request_access",
-    description: "Probe permissions and capabilities of a computer (accessibility, screen capture, recording, missing tools). Call once when readiness is unknown or a permission failure is explicitly named.",
+    description: "Probe permissions and capabilities of a computer.",
     inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
   },
   {
@@ -160,17 +161,17 @@ export const TOOLS = [
   },
   {
     name: "switch_display",
-    description: "Set which display subsequent screenshots/recordings capture on this computer.",
+    description: "Set active display index for screenshots/recordings.",
     inputSchema: { type: "object", required: ["index"], properties: { index: { type: "integer", minimum: 1 }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "list_apps",
-    description: "List running applications (name, pid, bundle id, frontmost). Defaults to regular user-facing apps; pass all:true to include background agents and helpers (menu-bar extras, XPC services, CLI processes); pass installed:true for the installed catalog of openable apps (running or not, with a running flag) — that scan takes a moment.",
-    inputSchema: { type: "object", properties: { all: { type: "boolean", description: "Include accessory/background processes, not just regular apps. Use when looking for a menu-bar or helper process; keep the default for picking an app to control." }, installed: { type: "boolean", description: "List installed apps (openable, running or not) from the standard Applications folders instead of running processes." }, computer: computerParam }, additionalProperties: false },
+    description: "List running user-facing apps (supports query/limit; all:true includes helpers; installed:true scans Applications).",
+    inputSchema: { type: "object", properties: { all: { type: "boolean" }, installed: { type: "boolean" }, query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 200 }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "list_windows",
-    description: "List application windows. On macOS, app_ref selects the app; omission follows the app selected by open_application, or the frontmost app before a selection, which needs the same user approval as naming it. On Linux (X11), app_ref.name selects the app by exact name. Other platforms list all windows and reject app_ref selectors.",
+    description: "List windows with window_id indices (defaults to bound or frontmost app on macOS; supports query).",
     inputSchema: {
       type: "object",
       properties: {
@@ -181,6 +182,7 @@ export const TOOLS = [
           },
           additionalProperties: false,
         },
+        query: { type: "string" },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -188,18 +190,19 @@ export const TOOLS = [
   },
   {
     name: "wait_for",
-    description: "Poll this computer's accessibility state until elements matching query/role appear (state:\"present\", default) or until none remain (state:\"absent\"). Returns the matched elements bound to a fresh state_id, ready to target. Prefer this over a get_app_state/wait loop after actions that load, animate or dismiss UI.",
+    description: "Poll accessibility state until query/role matches appear (present) or disappear (absent). Returns matched elements with fresh refs.",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Case-insensitive substring over label, value and role. At least one of query/role is required." },
-        role: { type: "string", description: "Exact accessibility role, e.g. AXButton, AXTextField." },
-        state: { enum: ["present", "absent"], default: "present", description: "present: wait until a match exists. absent: wait until no match remains (dialogs dismissed, loading finished)." },
-        timeout: { type: "number", minimum: 0.5, maximum: 60, description: "Seconds to poll before giving up; default 10." },
-        interval: { type: "integer", minimum: 100, maximum: 5000, description: "Milliseconds between observations; default 400." },
-        limit: { type: "integer", minimum: 1, maximum: 100, description: "Max matched elements to return; default 20." },
-        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false, description: "Same selector rules as get_app_state; omission follows the app selected by open_application." },
-        window_id: { type: "integer", description: "macOS only: zero-based window index within the app." },
+        query: { type: "string" },
+        role: { type: "string" },
+        exact: { type: "boolean" },
+        state: { enum: ["present", "absent"], default: "present" },
+        timeout: { type: "number", minimum: 0.5, maximum: 60 },
+        interval: { type: "integer", minimum: 100, maximum: 5000 },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
+        window_id: { type: "integer" },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -207,20 +210,22 @@ export const TOOLS = [
   },
   {
     name: "get_app_state",
-    description: "Read an application's text, controls, actions and layout. Bind with open_application before input; app_ref here only scopes this read. Summary keeps controls and top-level menus; full adds nested menus/tree structure. Pass the observed element's ref as target. Refresh after UI changes; missing content is unknown. Request a screenshot only when the tree cannot answer.",
+    description: "Read app controls, text, actions, and refs. Prefer query/role/interactive/limit/since over unfiltered dumps.",
     inputSchema: {
       type: "object",
       properties: {
-        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false, description: "macOS accepts PID, name and bundle identity. Linux accepts only a unique exact AT-SPI app name. Windows accepts only a unique exact window title in name (from list_windows.title). HarmonyOS rejects explicit app selectors." },
-        window_id: { type: "integer", description: "macOS only: zero-based window index within the app. Other platforms reject this selector." },
-        detail: { enum: ["summary", "compact", "full"], default: "summary", description: "Summary is the concise default (controls, values, actions, layout). compact keeps the same indices and marks shortened fields with label_truncated/value_truncated; get_value reads full text. full includes nested menus and tree paths." },
-        since: { type: "string", minLength: 1, maxLength: 128, description: "Return changed element rows since a state_id or latest, keeping a complete fresh target cache. Same app and untruncated query/role/detail view required; otherwise returns a full observation with resync_required:true. removed_indices left that view. Does not pin pixels or prove the UI stayed unchanged." },
-        query: { type: "string", description: "Case-insensitive substring over label, value and role. Use this instead of downloading the whole tree." },
-        role: { type: "string", description: "Exact accessibility role filter, e.g. AXButton, AXTextField." },
-        limit: { type: "integer", minimum: 1, maximum: 200, description: "Max elements to return after filtering. Prefer this over a second unfiltered dump." },
-        offset: { type: "integer", minimum: 0, description: "Skip this many matching elements (pagination)." },
-        include_ocr: { type: "boolean", default: false, description: "On macOS, also recognize visible text locally from the selected app window. Requires Screen Recording permission. Returns text, confidence and raster coordinate targets for UI that accessibility cannot read; no vision model is required. Do not combine with compact unless you need the blocks." },
-        ocr_region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x, y, w, h] in screen points. When include_ocr is true, recognize only this rect instead of the whole window." },
+        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
+        window_id: { type: "integer" },
+        detail: { enum: ["summary", "compact", "full"], default: "summary" },
+        since: { type: "string", minLength: 1, maxLength: 128, description: "Diff against a state_id or 'latest'." },
+        query: { type: "string" },
+        exact: { type: "boolean" },
+        role: { type: "string" },
+        interactive: { type: "boolean", description: "Only actionable/editable/focused controls." },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        offset: { type: "integer", minimum: 0 },
+        include_ocr: { type: "boolean", default: false },
+        ocr_region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x,y,w,h] screen pts." },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -228,15 +233,15 @@ export const TOOLS = [
   },
   {
     name: "screenshot",
-    description: "Capture the screen (all or one display, optional region) as PNG/JPEG. The receipt carries raster geometry and raster_id; repeat that identity in later coordinate targets so a newer screenshot cannot remap their pixels.",
+    description: "Capture app window, display, or region. Returns raster_id and geometry.",
     inputSchema: {
       type: "object",
       properties: {
-        app_ref: { type: "object", properties: { name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" } }, description: "macOS: capture this app window even when it is in the background. Linux (X11): capture the app's window frame by exact name; the receipt names windows stacked above it." },
-        display: { type: ["integer", "string"], description: "Display index or 'all'" },
-        region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x, y, w, h] in global screen points (x and y may be negative on displays left of or above the main one)" },
-        max_dimension: { type: "integer", minimum: 256, maximum: 8192, description: "Longest side of the returned raster in pixels. Set it to the vision budget of the model reading the image (for example 1568) so the picture you see is exactly the raster that coordinate targets and zoom regions use. The receipt's pixels and scale describe the image actually returned." },
-        path: { type: "string", description: "Optional absolute .png/.jpg/.jpeg path inside the recordings directory. Omit to use a generated name there." },
+        app_ref: { type: "object", properties: { name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" } } },
+        display: { type: ["integer", "string"] },
+        region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x,y,w,h] screen pts." },
+        max_dimension: { type: "integer", minimum: 256, maximum: 8192, description: "Max longest edge px (macOS JPEG defaults to 1568)." },
+        path: { type: "string" },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -244,14 +249,14 @@ export const TOOLS = [
   },
   {
     name: "zoom",
-    description: "Close-up crop of the latest screenshot. Choose points from the returned child raster only.",
+    description: "Crop latest screenshot; returns child raster_id.",
     inputSchema: {
       type: "object",
       required: ["region"],
       properties: {
-        raster_id: { type: "string", minLength: 1, maxLength: 128, description: "Identity of the parent screenshot being cropped. Refuses if a newer raster replaced it. The result returns a fresh raster_id for child-image coordinates." },
-        region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x, y, w, h] in last-raster pixels" },
-        path: { type: "string", description: "Optional absolute .png/.jpg/.jpeg path inside the recordings directory. Omit to use a generated name there." },
+        raster_id: { type: "string", minLength: 1, maxLength: 128 },
+        region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x,y,w,h] raster px." },
+        path: { type: "string" },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -264,28 +269,37 @@ export const TOOLS = [
   },
   {
     name: "list_sessions",
-    description: "List the live computer sessions on this machine: bound target, delivery mode, current action, idle age, whether a session holds a pointer or the input claim on its app (`writing`), and its owner process ids (`owner.host_pid` is the MCP host; `self` marks yours). Read-only and content-free (no task text is ever recorded). Use it to see who else — another model or agent — is driving the computer before you act.",
+    description: "List live computer sessions on this machine (bound targets, modes, held pointers/writers, owner PIDs; content-free).",
     inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
   },
   {
     name: "kill_app",
-    description: "Quit a running application by exact name, bundle_id or pid. Refuses when several running applications match (pass pid) and never terminates the Computer Use helper itself. force:true force-quits an unresponsive app — unsaved work is discarded.",
-    inputSchema: { type: "object", properties: { name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" }, force: { type: "boolean", description: "force-quit when the graceful quit does not complete" }, computer: computerParam }, additionalProperties: false },
+    description: "Quit a running app by exact name, bundle_id, or pid (force:true force-quits). Refuses ambiguous matches and the helper.",
+    inputSchema: { type: "object", properties: { name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" }, force: { type: "boolean" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "browser",
-    description: "Drive a Chromium-family browser over the DevTools protocol — exact element addressing instead of pixel clicking, in a self-owned profile (the user's own browser is never touched). Actions: start {url?} | status | navigate {url} | click {selector | point} | type {text, selector?, enter?} | screenshot {full?} | stop. Elements are CSS selectors; coordinates are page-viewport pixels from screenshot (never screen points). One tab per session; the last session out closes the browser.",
+    description: "Self-owned Chromium via CDP (user's browser untouched): start | status | navigate | snapshot | click | type | key | scroll | wait | screenshot | stop.",
     inputSchema: {
       type: "object", required: ["action"],
       properties: {
-        action: { enum: ["start", "status", "navigate", "click", "type", "screenshot", "stop"] },
-        url: { type: "string", description: "http(s):// or about:blank (start, navigate)" },
-        tab: { type: "string", description: "attach mode only (start): a tab id from status to work in — a person's tab is used only when named" },
-        selector: { type: "string", description: "CSS selector (click, or type focus)" },
-        point: { type: "object", properties: { x: { type: "number" }, y: { type: "number" } }, required: ["x", "y"], additionalProperties: false, description: "page-viewport pixels — the browser screenshot space, never screen points" },
-        text: { type: "string", description: "text to insert (type)" },
-        enter: { type: "boolean", description: "press Enter after typing" },
-        full: { type: "boolean", description: "capture the full page, not just the viewport" },
+        action: { enum: ["start", "status", "navigate", "snapshot", "click", "type", "key", "scroll", "wait", "screenshot", "stop"] },
+        url: { type: "string" },
+        tab: { type: "string" },
+        selector: { type: "string" },
+        point: { type: "object", properties: { x: { type: "number" }, y: { type: "number" } }, required: ["x", "y"], additionalProperties: false, description: "Page-viewport px." },
+        text: { type: "string" },
+        enter: { type: "boolean" },
+        clear: { type: "boolean" },
+        key: { type: "string" },
+        direction: { enum: ["up", "down", "left", "right"] },
+        amount: { type: "integer", minimum: 1, maximum: 50 },
+        query: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        include_text: { type: "boolean" },
+        state: { enum: ["present", "absent"] },
+        timeout: { type: "number", minimum: 0.5, maximum: 30 },
+        full: { type: "boolean" },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -293,43 +307,63 @@ export const TOOLS = [
   },
   {
     name: "browser_start",
-    description: "Launch or reuse the self-owned Chromium profile and open this session's tab. The user's own browser is never touched. On a Codewhale Computer (attach mode) it attaches to the computer's shared browser instead; `tab` picks one of its tabs.",
-    inputSchema: { type: "object", properties: { url: { type: "string", description: "optional http(s) URL to open" }, tab: { type: "string", description: "attach mode: tab id from browser_status" }, computer: computerParam }, additionalProperties: false },
+    description: "Launch or reuse the self-owned Chromium profile and open this session's tab.",
+    inputSchema: { type: "object", properties: { url: { type: "string" }, tab: { type: "string" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "browser_status",
-    description: "Read the browser session: running, tabs, and the active tab's url/title.",
+    description: "Read the browser session: running, tabs, and active tab.",
     inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
   },
   {
     name: "browser_navigate",
-    description: "Navigate this session's tab to an http(s) or about:blank URL and wait for load.",
+    description: "Navigate this session's tab to an http(s) or about:blank URL.",
     inputSchema: { type: "object", required: ["url"], properties: { url: { type: "string" }, computer: computerParam }, additionalProperties: false },
   },
   {
+    name: "browser_snapshot",
+    description: "Read interactive page elements with unique CSS selectors and visible text.",
+    inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 100 }, include_text: { type: "boolean" }, computer: computerParam }, additionalProperties: false },
+  },
+  {
     name: "browser_click",
-    description: "Click in the page: a CSS selector's box center, or a page-viewport point.",
+    description: "Click a CSS selector or page-viewport point.",
     inputSchema: { type: "object", properties: { selector: { type: "string" }, point: { type: "object", properties: { x: { type: "number" }, y: { type: "number" } }, required: ["x", "y"], additionalProperties: false }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "browser_type",
-    description: "Insert text into the page (optionally focusing a CSS selector first); enter:true presses Enter.",
-    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, selector: { type: "string" }, enter: { type: "boolean" }, computer: computerParam }, additionalProperties: false },
+    description: "Insert text (optional selector focus, clear, and Enter).",
+    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, selector: { type: "string" }, enter: { type: "boolean" }, clear: { type: "boolean" }, computer: computerParam }, additionalProperties: false },
+  },
+  {
+    name: "browser_key",
+    description: "Press a key or chord in the active browser tab.",
+    inputSchema: { type: "object", required: ["key"], properties: { key: { type: "string" }, computer: computerParam }, additionalProperties: false },
+  },
+  {
+    name: "browser_scroll",
+    description: "Scroll the page or a selector by mouseWheel.",
+    inputSchema: { type: "object", properties: { direction: { enum: ["up", "down", "left", "right"] }, amount: { type: "integer", minimum: 1, maximum: 50 }, selector: { type: "string" }, computer: computerParam }, additionalProperties: false },
+  },
+  {
+    name: "browser_wait",
+    description: "Wait until a CSS selector or text is present or absent.",
+    inputSchema: { type: "object", properties: { selector: { type: "string" }, query: { type: "string" }, state: { enum: ["present", "absent"] }, timeout: { type: "number", minimum: 0.5, maximum: 30 }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "browser_screenshot",
-    description: "Capture the page (viewport, or the full page with full:true) as a PNG in the recordings dir.",
+    description: "Capture the page viewport (or full page) as PNG.",
     inputSchema: { type: "object", properties: { full: { type: "boolean" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "browser_stop",
-    description: "Close this session's tab; the shared browser closes when no tabs remain.",
+    description: "Close this session's tab (or detach in attach mode).",
     inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
   },
   {
     name: "trajectory",
-    description: "Record this session's tool calls to a local JSONL. Actions: start | stop | status (file, turns, recent files) | replay {id?, dry_run?} — replay re-enters the normal tool pipeline and stops at the first refusal. Review dry_run's not_replayable indices: saved observation pins, redacted text and consent decisions cannot replay. Permissions, grants and the kill switch still apply. Off unless started; entered text (typed text, set values, clipboard writes) is redacted. Files are owner-only and stay in this machine's recordings dir.",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["start", "stop", "status", "replay"] }, id: { type: "string", description: "traj-*.jsonl name from status; defaults to the most recent" }, dry_run: { type: "boolean", description: "list what replay would do without executing anything" }, computer: computerParam }, additionalProperties: false },
+    description: "Record tool calls to local owner-only JSONL (entered text redacted): start | stop | status | replay {id?, dry_run?}. Review dry_run before replay.",
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["start", "stop", "status", "replay"] }, id: { type: "string" }, dry_run: { type: "boolean" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "trajectory_start",
@@ -353,18 +387,19 @@ export const TOOLS = [
   },
   {
     name: "set_window_frame",
-    description: "Move or resize one window by exact geometry and read the result back. frame is in screen points, the same space list_windows reports: {x,y,w,h}. window_id is the zero-based window index from list_windows. Some windows refuse (fullscreen, tiled); the receipt carries the app's own before/after readback and `verified`.",
-    inputSchema: { type: "object", required: ["window_id", "frame"], properties: { app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false, description: "defaults to the bound app, or the frontmost app when none is bound (it needs the same user approval)" }, window_id: { type: "integer", minimum: 0, description: "zero-based window index from list_windows" }, frame: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, w: { type: "number" }, h: { type: "number" } }, required: ["x", "y", "w", "h"], additionalProperties: false }, computer: computerParam }, additionalProperties: false },
+    description: "Move or resize window `window_id` to {x,y,w,h} screen points; returns before/after readback and `verified`.",
+    inputSchema: { type: "object", required: ["window_id", "frame"], properties: { app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false }, window_id: { type: "integer", minimum: 0 }, frame: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, w: { type: "number" }, h: { type: "number" } }, required: ["x", "y", "w", "h"], additionalProperties: false }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "open_application",
-    description: "Bind an application for subsequent input, launching it if needed. Start app work by binding and observing in one batch. Reading app_ref alone does not bind input. Copy user names exactly; on macOS prefer bundle_id or an exact PID.",
+    description: "Bind an app for input (launching if needed). Pass observe:true (or get_app_state args) to bind and observe in one call.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string" }, bundle_id: { type: "string" }, url: { type: "string", description: "Absolute URL to open in the app; use file:/// for a document (file:///C:/... on Windows). macOS also accepts an absolute path; a remote computer opens only http, https, mailto and file URLs; schemes that run code are refused." },
-        pid: { type: "integer", description: "Bind to this exact process. Use when two processes share a bundle id (list_apps shows both); it takes precedence over name and bundle_id and never launches anything." },
-        activate: { type: "boolean", description: "Bring to foreground; defaults to false — background is the default on every platform. On macOS false keeps the user's app in front: accessibility actions, keys and pointer gestures are posted to the app's process and never touch it (strict approval mode refuses raw pointer gestures); on Windows it launches the app minimized; on Linux it restores the previously focused window after launch. True explicitly brings this app forward; no extra approval is needed. A recorded foreground denial still blocks it. Pointer input still goes to the app's window, never the user's cursor; yield to the user's activity. Neither mode is an isolated computer." },
+        name: { type: "string" }, bundle_id: { type: "string" }, url: { type: "string", description: "URL or file:/// (local absolute path on macOS)." },
+        pid: { type: "integer", description: "Exact PID (overrides name/bundle_id; never launches)." },
+        activate: { type: "boolean", description: "Bring to foreground (default false = background)." },
+        observe: { oneOf: [{ type: "boolean" }, { type: "object" }], description: "Observe app after binding (true = compact limit 20, or get_app_state args)." },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -372,11 +407,11 @@ export const TOOLS = [
   },
   // ---- pointer ----
   {
-    name: "click", description: "Click a target: `button` left/right/middle (left default) and `clicks` 1..3 (left only). Element targets press that exact accessibility element; coordinate targets need a fresh raster. The per-action names (left_click, double_click, right_click, middle_click, triple_click) stay callable as aliases.",
+    name: "click", description: "Click element ref or raster coordinate: button left/right/middle, clicks 1..3 (left only).",
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, button: { enum: ["left", "right", "middle"], default: "left" }, clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 }, strategy: strategyParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "pointer", description: "Raw pointer primitives: action \"move\" (hover without clicking), \"down\" (press and hold), \"up\" (release; target optional — releases at the last point). On macOS these drive the Codewhale pointer, never the user\'s cursor: move is a window-routed hover, and down/move/up buffer a drag that reaches the window on up. Standard mode posts each gesture to the app's process without touching the user's front app; strict mode needs activate:true.",
+    name: "pointer", description: "Raw pointer primitives: move (hover), down, or up (target optional on up). Background-safe on macOS standard mode; strict mode needs activate:true.",
     inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["move", "down", "up"] }, target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -404,7 +439,7 @@ export const TOOLS = [
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "left_click_drag", description: "Press at from_target, move in steps, release at to. On macOS the drag is posted to the app's process and the user's app keeps the front; strict approval mode requires activate:true instead. The user's cursor is never moved.",
+    name: "left_click_drag", description: "Drag from from_target to to (background-safe on macOS standard mode).",
     inputSchema: { type: "object", required: ["from_target", "to"], properties: { from_target: targetSchema, to: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -412,36 +447,36 @@ export const TOOLS = [
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "left_mouse_up", description: "Release the left button pressed by left_mouse_down. An optional target releases at that point instead of where the button went down.",
+    name: "left_mouse_up", description: "Release the left button pressed by left_mouse_down.",
     inputSchema: { type: "object", properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "scroll", description: "Scroll up/down/left/right at a target. macOS background mode uses accessibility scrollbars; amount counts native increments or 5% normalized steps, named in the receipt. It refuses wheel-event fallbacks that take focus. Other raw routes use lines/notches. Prefer an observed scroll-area element.",
+    name: "scroll", description: "Scroll up/down/left/right at a target (prefer an observed scroll-area element).",
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, direction: { enum: ["up", "down", "left", "right"] }, amount: { type: "integer", minimum: 1, maximum: 100 }, computer: computerParam }, additionalProperties: false },
   },
   // ---- text & keyboard ----
   {
-    name: "type", description: "Insert Unicode text at the current selection; this does not replace the whole value. On Linux, keystrokes are refused while a menu item is open (send key escape first) and when an element target's window is not the active one. Newlines in `text` are Return/Enter key presses, not literal characters — never put \\n in a composer by hoping it will send. Focus the field first (click, focus, or set_value), or pass an element `target` to focus it in the same call. On macOS the receipt carries `verified:true` only when the focused control's value actually reflects the typed text; unverified readback requires fresh observation. Multiline/press_enter results preserve text_verified instead of hiding it behind the final Return.",
-    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, delivery: { enum: ["auto", "events"], description: "macOS: auto uses window-routed events in standard mode; strict mode may use accessibility insertion. events explicitly requires the exact window's event route and a current helper. Never replay unknown input." }, press_enter: { type: "boolean", description: "After typing, press Return/Enter once. Prefer this to putting a newline in `text` when you want to send." }, target: { ...elementTargetSchema, description: "Element ref from get_app_state; its control is accessibility-focused before typing." }, computer: computerParam }, additionalProperties: false },
+    name: "type", description: "Insert Unicode text at selection (use set_value to replace). Newlines send Return; prefer press_enter:true to send. Pass an element target to focus first.",
+    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, delivery: { enum: ["auto", "events"], description: "auto (default) or macOS window-routed events." }, press_enter: { type: "boolean", description: "Press Return after typing." }, target: { ...elementTargetSchema, description: "Element ref to focus before typing." }, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "key", description: "Press a named key or chord. Examples: return, enter, backspace, tab, escape, cmd+c (macOS), ctrl+c (Linux/Windows). This is the key-press tool; type() cannot send modifiers or Return by itself except via newlines/press_enter. macOS posts modified or window-targeted keys to the background app's process after confirming its key window (key_window_unconfirmed otherwise; strict approval mode refuses them); symbols such as * or ? use shift chords. For document commands such as Save, target the observed window ref so that exact window becomes key without foreground activation. Use a control ref when the key needs that control's focus. Repeat with `repeat`. Pass an element `target` to accessibility-focus it first. `duration` holds the key instead of tapping (hold_key semantics) and cannot be combined with repeat or target.",
-    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, repeat: { type: "integer", minimum: 1, maximum: 100 }, duration: { type: "number", minimum: 0.05, maximum: 30, description: "Hold the key for this many seconds instead of tapping." }, target: { ...elementTargetSchema, description: "Element ref from get_app_state; its control is accessibility-focused before the key." }, computer: computerParam }, additionalProperties: false },
+    name: "key", description: "Press a key or chord (e.g. return, escape, tab, cmd+c on Mac, ctrl+c on Linux/Win). Target a window ref for doc commands (Save) or control ref for focus; `duration` holds instead of tapping.",
+    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, repeat: { type: "integer", minimum: 1, maximum: 100 }, duration: { type: "number", minimum: 0.05, maximum: 30, description: "Hold seconds (incompatible with repeat/target)." }, target: { ...elementTargetSchema, description: "Element/window ref to target." }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "hold_key", description: "Hold a key for `duration` seconds (0.05..30).",
     inputSchema: { type: "object", required: ["text", "duration"], properties: { text: { type: "string" }, duration: { type: "number", minimum: 0.05, maximum: 30 }, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "set_value", description: "Replace the entire editable control value and verify readback. Prefer this for filling or replacing text; type inserts at the selection. An unverified value stops the batch with value_not_verified. Readback verifies the control, not saved files. Web-area replacement requires foreground control and refuses in background mode. Prefer browser control for web fields. Element targets only.",
+    name: "set_value", description: "Replace an element's full value and verify readback (stops on value_not_verified). Element targets only; use browser for web fields.",
     inputSchema: { type: "object", required: ["target", "value"], properties: { target: elementTargetSchema, value: { type: "string" }, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "focus", description: "Focus an observed element through the accessibility layer (background-safe). Prefer this before type() on composers that ignore AXPress.",
+    name: "focus", description: "Focus an observed element through accessibility.",
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "get_value", description: "Read the live accessibility value of an observed element (text fields, sliders). Prefer this over dumping the whole tree.",
+    name: "get_value", description: "Read the live accessibility value of an element.",
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -460,7 +495,7 @@ export const TOOLS = [
     },
   },
   {
-    name: "run_actions", description: "Prefer one batch for 1..8 known related actions. Once a target is known, group its edit, document command and verification. Verified setters already include value readback. observe:true supplies the final read; do not add a duplicate final get_app_state step. Captures keep file/raster receipts; call capture tools directly for images. Each step is {tool,arguments,find?}; args aliases arguments. arguments uses that tool's schema; common fields are typed below. target is the returned element ref string, never an index or selector. Step-level find:{query,role,app_ref?,window_id?} resolves target; find:{from_target:{query,role},to:{query,role}} resolves both drag ends from one fresh observation. For macOS document Save, use key with text:'cmd+s' and the observed window ref. Every step keeps consent, stop and target guards. Ambiguous/stale targets and failed wait_for conditions stop the batch. observe:true adds a compact final state/diff for the same view, or pass get_app_state arguments. Inspect completed_steps/action_sent before retrying; sent input must not be replayed.",
+    name: "run_actions", description: "Batch 1..8 related steps with optional final observe:true state/diff. Step `find` resolves unique element refs fresh; drag uses {from_target,to}. Stops on failure; inspect completed_steps/action_sent before retrying.",
     inputSchema: {
       type: "object",
       required: ["steps"],
@@ -475,32 +510,32 @@ export const TOOLS = [
             properties: {
               tool: { type: "string" },
               arguments: { type: "object" },
-              args: { type: "object", description: "Alias for arguments; use only one." },
-              find: { oneOf: [batchSelector, { type: "object", minProperties: 1, properties: { target: batchSelector, from_target: batchSelector, to: batchSelector }, additionalProperties: false }], description: "Fresh unique selectors for target, or {from_target:{query,role},to:{query,role}} for a drag. Fields share app_ref/window_id scope and cannot replace explicit arguments. Both drag targets resolve from one fresh observation; use role to disambiguate labels from their text children." },
+              args: { type: "object", description: "Alias for arguments." },
+              find: { oneOf: [batchSelector, { type: "object", minProperties: 1, properties: { target: batchSelector, from_target: batchSelector, to: batchSelector }, additionalProperties: false }], description: "Fresh unique selector(s) for target or {from_target,to}." },
             },
             additionalProperties: false,
           },
         },
-        observe: { oneOf: [{ type: "boolean" }, { type: "object" }], description: "Optional final get_app_state read. true uses compact detail and limit 20; an object supplies its arguments. A final read failure does not undo completed actions." },
+        observe: { oneOf: [{ type: "boolean" }, { type: "object" }], description: "Final get_app_state read (true = compact diff limit 20, or args)." },
         computer: computerParam,
       },
       additionalProperties: false,
     },
   },
   {
-    name: "select_text", description: "Select an explicit [start, length] in an element ref. [0,0] places the caret at the start. For whole-value replacement use set_value.",
+    name: "select_text", description: "Select [start, length] in an element ref ([0,0] places caret at start).",
     inputSchema: { type: "object", required: ["target", "text_range"], properties: { target: elementTargetSchema, text_range: { type: "array", items: { type: "integer" }, minItems: 2, maxItems: 2 }, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "perform_action", description: "Invoke a named accessibility action on an element (e.g. AXPress on macOS, Invoke on Windows/UIA, click on harmony). Only actions the element advertises. Element targets only.",
+    name: "perform_action", description: "Invoke an advertised accessibility action on an element ref (e.g. AXPress, Invoke).",
     inputSchema: { type: "object", required: ["target", "action"], properties: { target: elementTargetSchema, action: { type: "string" }, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "invoke_menu", description: "macOS: invoke an application menu item by title path (e.g. [\"File\",\"New\"]). Runs through parent-scoped accessibility at any menu depth; failure closes the menu (Escape goes only to the target process if needed). Use for app-level and menu-only commands such as New. Document commands such as Save or Close depend on the app's key window and can be disabled or no-op in the background. Use key with an observed document target for Save, or the observed close button for Close; never retry a disabled menu unchanged. Acts on the app bound with open_application. Verify the effect (list_windows / get_app_state) before reporting success.",
+    name: "invoke_menu", description: "macOS: invoke an app menu item by exact title path (e.g. [\"File\",\"New\"]). For Save use key cmd+s on a window ref; for Close use the window close button.",
     inputSchema: {
       type: "object", required: ["path"],
       properties: {
-        path: { type: "array", minItems: 1, items: { type: "string", minLength: 1 }, description: "Menu titles at any depth, scoped to each parent; failed paths close the open menu. From the menu bar inward, e.g. [\"File\",\"Close Window\"]. Exact titles as shown, including an ellipsis when the app shows one. Application menus (the second menu bar group named after the app) work too." },
+        path: { type: "array", minItems: 1, items: { type: "string", minLength: 1 }, description: "Exact menu titles from menu bar inward." },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -508,7 +543,7 @@ export const TOOLS = [
   },
   // ---- clipboard / runtime ----
   {
-    name: "clipboard", description: "Read or write the system clipboard as UTF-8 text: action \"read\" or \"write\" (write requires text). This is the user's real clipboard — restore it when a round-trip is needed.",
+    name: "clipboard", description: "Read or write the system clipboard as UTF-8 text (user's real clipboard).",
     inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["read", "write"] }, text: { type: "string" }, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -521,8 +556,8 @@ export const TOOLS = [
   },
   // ---- recording ----
   {
-    name: "recording", description: "Screen recordings: action start | stop | status | list. `start` accepts display/fps/region/app_ref/window_id/durationSec/intervalMs; stop/status take the recording `id`; list reports what exists. Darwin records through ScreenCaptureKit; other platforms state their own limits in the receipt.",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["start", "stop", "status", "list"] }, id: { type: "string", description: "Recording id for stop/status" }, display: { type: "integer" }, fps: { type: "number" }, region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4 }, app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false }, window_id: { type: "integer" }, durationSec: { type: "number" }, intervalMs: { type: "integer" }, computer: computerParam }, additionalProperties: false },
+    name: "recording", description: "Screen recordings: start | stop | status | list (macOS ScreenCaptureKit; stop/status require id).",
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["start", "stop", "status", "list"] }, id: { type: "string" }, display: { type: "integer" }, fps: { type: "number" }, region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4 }, app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false }, window_id: { type: "integer" }, durationSec: { type: "number" }, intervalMs: { type: "integer" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "recording_start",
@@ -560,13 +595,13 @@ export const TOOLS = [
   // ---- programmatic interface ----
   {
     name: "app_script",
-    description: "macOS, local computer only: run an AppleScript or JXA (JavaScript for Automation) script through osascript — the programmatic interface inside apps that have a scripting dictionary (Finder, Mail, Safari, Calendar, Notes, Reminders, Music, System Events and most native apps). Prefer this over clicking when the app exposes one: deterministic, returns values, needs no Accessibility grant and never touches the pointer. The receipt carries stdout as `result`; a non-zero exit fails `script_error` with stderr, a user-declined consent fails `automation_denied` (the fix is System Settings → Privacy & Security → Automation, not a retry). Refused on ssh/hdc computers (`unsupported_on_transport`) — the remote channel stays computer-use only, never a shell. Not a shell locally either: shell escapes (do shell script, doShellScript), the ObjC bridge, dynamic code and terminal apps fail `script_refused`, and every app the script names needs the user's consent like any other target.",
+    description: "macOS local only: run AppleScript or JXA via osascript for scriptable apps (returns stdout as `result`). Shell escapes, ObjC bridge, dynamic code, and terminals refuse `script_refused`; named apps require user consent.",
     inputSchema: {
       type: "object", required: ["script"],
       properties: {
-        script: { type: "string", minLength: 1, description: "Script source. For app arguments use `on run argv` in JXA or read them inside the script; keep scripts single-purpose." },
-        language: { enum: ["applescript", "javascript"], description: "applescript (default) or javascript for JXA" },
-        timeout: { type: "number", minimum: 1, maximum: 120, description: "Seconds before the script is killed; default 30." },
+        script: { type: "string", minLength: 1 },
+        language: { enum: ["applescript", "javascript"] },
+        timeout: { type: "number", minimum: 1, maximum: 120, description: "Seconds (default 30)." },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -606,7 +641,7 @@ export const ELEMENT_ONLY_TARGET = new Set(["set_value", "select_text", "perform
 /** Tools that never touch a computer (available even after kill switch). */
 export const READ_ONLY_TOOLS = new Set([
   "computer_list", "stop_computer_control", "wait", "request_access", "recording_list", "recording_status",
-  "find_elements", "get_value", "list_sessions", "browser_status", "trajectory_status", "trajectory_start", "trajectory_stop",
+  "find_elements", "get_value", "list_sessions", "browser_status", "browser_snapshot", "browser_wait", "trajectory_status", "trajectory_start", "trajectory_stop",
   "consent_status",
 ]);
 
@@ -614,7 +649,7 @@ export const READ_ONLY_TOOLS = new Set([
 export const REMOTE_TOOLS = new Set([
   "preview", "probe", "list_displays", "switch_display", "list_apps", "list_sessions", "list_windows",
   "open_application", "kill_app", "set_window_frame", "get_app_state", "resolve_element", "screenshot", "zoom",
-  "browser_start", "browser_status", "browser_navigate", "browser_click", "browser_type", "browser_screenshot", "browser_stop",
+  "browser_start", "browser_status", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_wait", "browser_screenshot", "browser_stop",
   "left_click", "double_click", "triple_click", "right_click", "middle_click",
   "mouse_move", "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll",
   "type", "key", "hold_key", "set_value", "focus", "get_value", "select_text", "perform_action", "invoke_menu",
@@ -648,7 +683,7 @@ export const MERGED_EXPANSION = {
   computer: ["computer_list", "computer_switch", "computer_register", "computer_spawn", "computer_remove"],
   consent: ["consent_status", "consent_allow", "consent_deny", "consent_revoke"],
   key: ["key", "hold_key"],
-  browser: ["browser_start", "browser_status", "browser_navigate", "browser_click", "browser_type", "browser_screenshot", "browser_stop"],
+  browser: ["browser_start", "browser_status", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_wait", "browser_screenshot", "browser_stop"],
   trajectory: ["trajectory_start", "trajectory_stop", "trajectory_status", "trajectory_replay"],
 };
 
@@ -734,12 +769,16 @@ const TOOL_ANNOTATIONS = {
   trajectory_stop: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   trajectory_replay: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   browser_status: READ_ONLY_ANNOTATION,
+  browser_snapshot: READ_ONLY_ANNOTATION,
+  browser_wait: READ_ONLY_ANNOTATION,
   browser_screenshot: READ_ONLY_ANNOTATION,
   browser_start: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   browser_stop: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   browser_navigate: INPUT_ANNOTATION,
   browser_click: INPUT_ANNOTATION,
   browser_type: INPUT_ANNOTATION,
+  browser_key: INPUT_ANNOTATION,
+  browser_scroll: INPUT_ANNOTATION,
   clipboard: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   recording: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   computer: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
@@ -784,7 +823,7 @@ const HIDDEN_FROM_LIST = new Set([
   "computer_list", "computer_switch", "computer_register", "computer_spawn", "computer_remove",
   "consent_status", "consent_allow", "consent_deny", "consent_revoke",
   "hold_key",
-  "browser_start", "browser_status", "browser_navigate", "browser_click", "browser_type", "browser_screenshot", "browser_stop",
+  "browser_start", "browser_status", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_wait", "browser_screenshot", "browser_stop",
   "trajectory_start", "trajectory_stop", "trajectory_status", "trajectory_replay",
 ]);
 for (const tool of TOOLS) {
@@ -889,6 +928,8 @@ export function resolveTool(name, args = {}) {
         case "navigate":
           if (typeof rest.url !== "string" || !rest.url.trim()) throw bad('browser action "navigate" requires url');
           return { name: "browser_navigate", args: rest };
+        case "snapshot":
+          return { name: "browser_snapshot", args: rest };
         case "click": {
           const hasSelector = typeof rest.selector === "string" && rest.selector.trim();
           const hasPoint = rest.point != null && Number.isFinite(rest.point?.x) && Number.isFinite(rest.point?.y);
@@ -901,10 +942,22 @@ export function resolveTool(name, args = {}) {
         case "type":
           if (typeof rest.text !== "string" || !rest.text.length) throw bad('browser action "type" requires text');
           return { name: "browser_type", args: rest };
+        case "key":
+          if (typeof rest.key !== "string" || !rest.key.trim()) throw bad('browser action "key" requires key');
+          return { name: "browser_key", args: rest };
+        case "scroll":
+          if (rest.direction != null && !["up", "down", "left", "right"].includes(rest.direction)) throw bad('browser action "scroll" direction must be up, down, left or right');
+          return { name: "browser_scroll", args: rest };
+        case "wait": {
+          const hasSel = typeof rest.selector === "string" && rest.selector.trim();
+          const hasQ = typeof rest.query === "string" && rest.query.trim();
+          if (!hasSel && !hasQ) throw bad('browser action "wait" requires selector or query');
+          return { name: "browser_wait", args: rest };
+        }
         case "screenshot": return { name: "browser_screenshot", args: rest };
         case "stop": return { name: "browser_stop", args: rest };
         default:
-          throw bad(`browser action must be start, status, navigate, click, type, screenshot or stop (got ${JSON.stringify(args.action)})`);
+          throw bad(`browser action must be start, status, navigate, snapshot, click, type, key, scroll, wait, screenshot or stop (got ${JSON.stringify(args.action)})`);
       }
     }
     case "trajectory": {

@@ -686,8 +686,12 @@ except Exception as e:
     browser_start: browser.start,
     browser_status: browser.status,
     browser_navigate: browser.navigate,
+    browser_snapshot: browser.snapshot,
     browser_click: browser.click,
     browser_type: browser.type,
+    browser_key: browser.key,
+    browser_scroll: browser.scroll,
+    browser_wait: browser.wait,
     browser_screenshot: browser.screenshot,
     browser_stop: browser.stop,
     closeSession: async () => {

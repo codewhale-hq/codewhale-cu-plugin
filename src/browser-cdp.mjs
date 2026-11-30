@@ -584,14 +584,22 @@ export function createBrowser({
       };
     },
 
-    async type({ text, selector, enter } = {}) {
+    async type({ text, selector, enter, clear } = {}) {
       requireRunning();
       if (typeof text !== "string" || !text.length) throw badArgs("browser type needs text");
+      if (clear !== undefined && typeof clear !== "boolean") throw badArgs("browser type clear must be a boolean");
       let focused = null;
       if (selector != null) {
         const nodeId = await resolveNode(selector);
         await state.channel.send("DOM.focus", { nodeId }, state.sessionId);
         focused = selector;
+      }
+      if (clear === true) {
+        const mod = platform === "darwin" ? 4 : 2;
+        await state.channel.send("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: mod, commands: ["selectAll"] }, state.sessionId);
+        await state.channel.send("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: mod }, state.sessionId);
+        await state.channel.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, state.sessionId);
+        await state.channel.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, state.sessionId);
       }
       await state.channel.send("Input.insertText", { text }, state.sessionId);
       if (enter) {
@@ -600,10 +608,277 @@ export function createBrowser({
         }
       }
       return {
-        action_sent: true, chars: text.length, ...(focused ? { selector: focused } : {}), ...(enter ? { entered: true } : {}),
+        action_sent: true, chars: text.length, ...(focused ? { selector: focused } : {}), ...(clear === true ? { cleared: true } : {}), ...(enter ? { entered: true } : {}),
         verified: false, verification_required: "screenshot or status",
         note: focused ? "text was inserted into the selector's element" : "text was inserted at the page's current focus",
       };
+    },
+
+    async snapshot({ query, limit, include_text } = {}) {
+      requireRunning();
+      if (query !== undefined && typeof query !== "string") throw badArgs("browser snapshot query must be a string");
+      if (include_text !== undefined && typeof include_text !== "boolean") throw badArgs("browser snapshot include_text must be a boolean");
+      const cap = limit === undefined ? 40 : limit;
+      if (!Number.isInteger(cap) || cap < 1 || cap > 100) throw badArgs("browser snapshot limit must be an integer 1..100");
+      const wantText = include_text !== false && !query;
+      const expr = `((q, cap, wantText) => {
+        const clean = (s, max) => {
+          const t = String(s ?? "").replace(/\\s+/g, " ").trim();
+          return max && t.length > max ? t.slice(0, max) : t;
+        };
+        const attrEsc = (v) => String(v).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"');
+        const unique = (sel) => { try { return document.querySelectorAll(sel).length === 1; } catch { return false; } };
+        const cssFor = (el) => {
+          if (el.id) {
+            const s = "#" + CSS.escape(el.id);
+            if (unique(s)) return s;
+          }
+          const testid = el.getAttribute("data-testid");
+          if (testid) {
+            const s = '[data-testid="' + attrEsc(testid) + '"]';
+            if (unique(s)) return s;
+          }
+          const tag = el.tagName.toLowerCase();
+          const name = el.getAttribute("name");
+          if (name) {
+            const s = tag + '[name="' + attrEsc(name) + '"]';
+            if (unique(s)) return s;
+          }
+          const aria = el.getAttribute("aria-label");
+          if (aria) {
+            const s = tag + '[aria-label="' + attrEsc(aria) + '"]';
+            if (unique(s)) return s;
+          }
+          const parts = [];
+          let cur = el;
+          while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+            if (cur.id) {
+              const idSel = "#" + CSS.escape(cur.id);
+              if (unique(idSel)) { parts.unshift(idSel); break; }
+            }
+            const t = cur.tagName.toLowerCase();
+            let idx = 1, sib = cur.previousElementSibling;
+            while (sib) { if (sib.tagName === cur.tagName) idx++; sib = sib.previousElementSibling; }
+            parts.unshift(t + ":nth-of-type(" + idx + ")");
+            const candidate = parts.join(" > ");
+            if (unique(candidate)) return candidate;
+            cur = cur.parentElement;
+          }
+          return parts.join(" > ") || tag;
+        };
+        const isVisible = (el) => {
+          const st = getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden") return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const labelFor = (el) => {
+          let lbl = el.getAttribute("aria-label");
+          if (!lbl && el.labels && el.labels.length) lbl = el.labels[0].innerText;
+          if (!lbl && el.id) {
+            const assoc = document.querySelector('label[for="' + attrEsc(el.id) + '"]');
+            if (assoc) lbl = assoc.innerText;
+          }
+          if (!lbl) lbl = el.getAttribute("placeholder") || el.getAttribute("title") || el.innerText || el.getAttribute("alt") || "";
+          return clean(lbl, 80);
+        };
+        const selectorList = 'a[href], button, input, textarea, select, summary, [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="switch"], [contenteditable="true"]';
+        const seen = new Set();
+        const rows = [];
+        for (const el of document.querySelectorAll(selectorList)) {
+          if (seen.has(el) || !isVisible(el)) continue;
+          seen.add(el);
+          const tag = el.tagName.toLowerCase();
+          const role = el.getAttribute("role") || (tag === "input" && el.type ? el.type : "");
+          const label = labelFor(el);
+          let value = "";
+          if (tag === "input" || tag === "textarea" || tag === "select") {
+            value = (tag === "input" && el.type === "password") ? "[redacted]" : String(el.value ?? "").slice(0, 120);
+          }
+          const href = tag === "a" ? String(el.getAttribute("href") || el.href || "").slice(0, 200) : "";
+          const selector = cssFor(el);
+          const item = { selector, tag };
+          if (role) item.role = role;
+          if (label) item.label = label;
+          if (value) item.value = value;
+          if (href) item.href = href;
+          if (el.disabled === true || el.getAttribute("aria-disabled") === "true") item.disabled = true;
+          if (el.checked === true || el.getAttribute("aria-checked") === "true") item.checked = true;
+          if (el === document.activeElement) item.focused = true;
+          rows.push(item);
+        }
+        const needle = q ? q.toLowerCase() : "";
+        const filtered = needle ? rows.filter((r) => [r.label, r.value, r.href, r.role, r.tag, r.selector].some((v) => String(v ?? "").toLowerCase().includes(needle))) : rows;
+        const elements = filtered.slice(0, cap);
+        const out = {
+          url: location.href,
+          title: document.title || "",
+          viewport: {
+            w: window.innerWidth, h: window.innerHeight,
+            scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
+            scrollW: document.documentElement?.scrollWidth ?? window.innerWidth,
+            scrollH: document.documentElement?.scrollHeight ?? window.innerHeight,
+          },
+          elements,
+          matched: filtered.length,
+          returned: elements.length,
+          truncated: filtered.length > elements.length,
+        };
+        if (wantText) {
+          const rawText = clean(document.body?.innerText ?? "");
+          if (rawText) {
+            out.text = rawText.slice(0, 2500);
+            if (rawText.length > 2500) out.text_truncated = true;
+          }
+        }
+        return out;
+      })(${JSON.stringify(query ?? null)}, ${cap}, ${wantText})`;
+      const res = await state.channel.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: false }, state.sessionId);
+      if (res.exceptionDetails) {
+        throw Object.assign(new ExecError(`browser snapshot failed: ${res.exceptionDetails.text ?? "evaluation error"}`), { code: "cdp_error" });
+      }
+      const snap = res.result?.value ?? {};
+      const info = await targetInfo(state.targetId).catch(() => null);
+      return {
+        url: info?.url || snap.url || "",
+        title: info?.title || snap.title || "",
+        viewport: snap.viewport ?? { w: 0, h: 0 },
+        elements: snap.elements ?? [],
+        matched: snap.matched ?? 0,
+        returned: snap.returned ?? 0,
+        truncated: snap.truncated === true,
+        ...(snap.text ? { text: snap.text, ...(snap.text_truncated ? { text_truncated: true } : {}) } : {}),
+      };
+    },
+
+    async scroll({ direction = "down", amount = 3, selector } = {}) {
+      requireRunning();
+      if (!["up", "down", "left", "right"].includes(direction)) throw badArgs('browser scroll direction must be "up", "down", "left" or "right"');
+      if (!Number.isInteger(amount) || amount < 1 || amount > 50) throw badArgs("browser scroll amount must be an integer 1..50");
+      const vp = await viewport();
+      let where;
+      if (selector != null) {
+        const nodeId = await resolveNode(selector);
+        await state.channel.send("DOM.scrollIntoViewIfNeeded", { nodeId }, state.sessionId);
+        const { model } = await state.channel.send("DOM.getBoxModel", { nodeId }, state.sessionId);
+        const quad = model.content;
+        where = { x: Math.round((quad[0] + quad[2] + quad[4] + quad[6]) / 4), y: Math.round((quad[1] + quad[3] + quad[5] + quad[7]) / 4) };
+      } else {
+        where = { x: Math.round((vp.w || 800) / 2), y: Math.round((vp.h || 600) / 2) };
+      }
+      const px = amount * 120;
+      const deltaX = direction === "left" ? -px : direction === "right" ? px : 0;
+      const deltaY = direction === "up" ? -px : direction === "down" ? px : 0;
+      await state.channel.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: where.x, y: where.y, deltaX, deltaY }, state.sessionId);
+      const after = await viewport();
+      return {
+        action_sent: true, direction, amount, ...(selector != null ? { selector } : {}),
+        viewport: { w: after.w, h: after.h },
+        scroll: {
+          x: Math.round(after.metrics?.cssVisualViewport?.pageX ?? 0),
+          y: Math.round(after.metrics?.cssVisualViewport?.pageY ?? 0),
+          w: Math.round(after.metrics?.contentSize?.width ?? after.w),
+          h: Math.round(after.metrics?.contentSize?.height ?? after.h),
+        },
+        pointer_moved: false,
+      };
+    },
+
+    async key({ key } = {}) {
+      requireRunning();
+      if (typeof key !== "string" || !key.trim()) throw badArgs("browser key requires key");
+      const raw = key.trim();
+      const parts = raw === "+" ? ["+"] : raw.split("+").map((p) => p.trim()).filter(Boolean);
+      const MOD = { alt: 1, opt: 1, option: 1, ctrl: 2, control: 2, cmd: 4, command: 4, meta: 4, shift: 8 };
+      const NAMED = {
+        escape: { key: "Escape", code: "Escape", vk: 27 },
+        esc: { key: "Escape", code: "Escape", vk: 27 },
+        enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
+        return: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
+        tab: { key: "Tab", code: "Tab", vk: 9 },
+        backspace: { key: "Backspace", code: "Backspace", vk: 8 },
+        delete: { key: "Delete", code: "Delete", vk: 46 },
+        space: { key: " ", code: "Space", vk: 32, text: " " },
+        arrowup: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+        up: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+        arrowdown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+        down: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+        arrowleft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+        left: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+        arrowright: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+        right: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+        home: { key: "Home", code: "Home", vk: 36 },
+        end: { key: "End", code: "End", vk: 35 },
+        pageup: { key: "PageUp", code: "PageUp", vk: 33 },
+        pagedown: { key: "PageDown", code: "PageDown", vk: 34 },
+      };
+      for (let i = 1; i <= 12; i++) NAMED[`f${i}`] = { key: `F${i}`, code: `F${i}`, vk: 111 + i };
+      let modifiers = 0;
+      let spec = null;
+      for (const p of parts) {
+        const lower = p.toLowerCase();
+        if (MOD[lower] != null && parts.length > 1) { modifiers |= MOD[lower]; continue; }
+        if (spec) throw badArgs(`browser key accepts one key per call (got ${JSON.stringify(key)})`);
+        if (NAMED[lower]) spec = NAMED[lower];
+        else if (p.length === 1 && p.charCodeAt(0) >= 32) {
+          const code = /^[a-z]$/i.test(p) ? `Key${p.toUpperCase()}` : /^[0-9]$/.test(p) ? `Digit${p}` : "";
+          const vk = /^[a-z0-9]$/i.test(p) ? p.toUpperCase().charCodeAt(0) : 0;
+          spec = { key: p, ...(code ? { code } : {}), vk, text: p };
+        } else {
+          throw badArgs(`unknown browser key ${JSON.stringify(p)}`);
+        }
+      }
+      if (!spec) throw badArgs(`browser key needs a non-modifier key (got ${JSON.stringify(key)})`);
+      const base = {
+        key: spec.key,
+        ...(spec.code ? { code: spec.code } : {}),
+        windowsVirtualKeyCode: spec.vk,
+        nativeVirtualKeyCode: spec.vk,
+        ...(modifiers ? { modifiers } : {}),
+      };
+      await state.channel.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        ...base,
+        ...(spec.text && (!modifiers || spec.key === "Enter") ? { text: spec.text } : {}),
+      }, state.sessionId);
+      await state.channel.send("Input.dispatchKeyEvent", { type: "keyUp", ...base }, state.sessionId);
+      return { action_sent: true, key: raw, pointer_moved: false, verified: false, verification_required: "snapshot or screenshot" };
+    },
+
+    async wait({ selector, query, state: want = "present", timeout = 10 } = {}) {
+      requireRunning();
+      if (selector != null && (typeof selector !== "string" || !selector.trim())) throw badArgs("browser wait selector must be a non-empty string");
+      if (query != null && (typeof query !== "string" || !query.trim())) throw badArgs("browser wait query must be a non-empty string");
+      if (!selector && !query) throw badArgs("browser wait needs selector and/or query");
+      if (want !== "present" && want !== "absent") throw badArgs('browser wait state must be "present" or "absent"');
+      if (!Number.isFinite(timeout) || timeout < 0.5 || timeout > 30) throw badArgs("browser wait timeout must be 0.5..30 seconds");
+      const started = Date.now();
+      const deadline = started + timeout * 1000;
+      const expr = `((sel, q) => ({
+        hasSelector: !sel || Boolean(document.querySelector(sel)),
+        hasQuery: !q || (document.body?.innerText || "").toLowerCase().includes(q.toLowerCase()),
+        url: location.href,
+        title: document.title || "",
+      }))(${JSON.stringify(selector ?? null)}, ${JSON.stringify(query ?? null)})`;
+      let polls = 0;
+      let last = { url: "", title: "" };
+      for (;;) {
+        if (currentSignal()?.aborted) throw Object.assign(new ExecError("computer request cancelled"), { code: "cancelled" });
+        const res = await state.channel.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: false }, state.sessionId);
+        polls++;
+        if (res.exceptionDetails) {
+          throw Object.assign(new ExecError(`browser wait failed: ${res.exceptionDetails.text ?? "evaluation error"}`), { code: "cdp_error" });
+        }
+        const v = res.result?.value ?? {};
+        last = { url: v.url ?? "", title: v.title ?? "" };
+        const found = Boolean(v.hasSelector) && Boolean(v.hasQuery);
+        if (want === "present" ? found : !found) {
+          return { matched: true, state: want, polls, elapsed_ms: Date.now() - started, url: last.url, title: last.title };
+        }
+        if (Date.now() >= deadline) break;
+        await sleep(Math.min(250, Math.max(1, deadline - Date.now())));
+      }
+      return { matched: false, timed_out: true, state: want, polls, elapsed_ms: Date.now() - started, url: last.url, title: last.title };
     },
 
     async screenshot({ full } = {}) {

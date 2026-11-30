@@ -73,6 +73,12 @@ export function create() {
       if (Array.isArray(listed)) return { apps: listed };
       return { apps: [{ name: boundApp?.name ?? "FakeApp", pid: boundApp?.pid ?? 4242, bundle_id: "com.fake.app", frontmost: true }] };
     },
+    async list_windows(args = {}) {
+      record("list_windows", args);
+      const listed = liveState().windows;
+      if (Array.isArray(listed)) return { windows: listed };
+      return { windows: [{ index: 0, title: "Main Window" }, { index: 1, title: "Settings" }] };
+    },
     async left_mouse_down(args = {}) { record("left_mouse_down", args); return { action_sent: true, at: { x: args.target?.x, y: args.target?.y } }; },
     async left_mouse_up(args = {}) { record("left_mouse_up", args); return { action_sent: true }; },
     async screenshot(args = {}) {

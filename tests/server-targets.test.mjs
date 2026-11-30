@@ -17,6 +17,7 @@ const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-tgt-state-"));
 const recDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-tgt-rec-"));
 const callsFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "cu-tgt-")), "calls.jsonl");
 const controlFile = callsFile + ".control.json";
+const stateFile = callsFile + ".state.json";
 
 let server;
 let buf = "";
@@ -59,6 +60,11 @@ function setControl(obj) {
   else fs.writeFileSync(controlFile, JSON.stringify(obj));
 }
 
+function setBackendState(obj) {
+  if (obj == null) fs.rmSync(stateFile, { force: true });
+  else fs.writeFileSync(stateFile, JSON.stringify(obj));
+}
+
 before(async () => {
   server = spawn("node", [path.join(ROOT, "mcp", "server.mjs")], {
     env: {
@@ -69,6 +75,7 @@ before(async () => {
       CODEWHALE_CU_TEST_BACKEND: path.join(__dirname, "fixtures", "fake-backend.mjs"),
       FAKE_BACKEND_CALLS: callsFile,
       FAKE_BACKEND_CONTROL: controlFile,
+      FAKE_BACKEND_STATE: stateFile,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -677,4 +684,194 @@ test("notifications/cancelled drops the in-flight response but not the server", 
   assert.equal(winner.got, false, "cancelled request must not produce a response");
   const ping = await rpc("ping", {});
   assert.deepEqual(ping.result, {});
+});
+
+test("compact omits empty defaults while preserving focused/disabled; interactive and exact filter cleanly", async () => {
+  setControl({
+    observation: {
+      elements: [
+        { index: 0, path: [0], windowIndex: 0, role: "AXWindow", label: "Doc", focused: false, enabled: true, actions: [] },
+        { index: 1, path: [0, 0], windowIndex: 0, role: "AXStaticText", label: "Heading", value: "", focused: false, enabled: true, actions: [] },
+        { index: 2, path: [0, 1], windowIndex: 0, role: "AXButton", label: "Save", enabled: false, actions: ["AXPress"] },
+        { index: 3, path: [0, 2], windowIndex: 0, role: "AXButton", label: "Save As...", enabled: true, actions: ["AXPress"] },
+        { index: 4, path: [0, 3], windowIndex: 0, role: "AXTextField", value: "hello", focused: true, enabled: true, actions: [] },
+      ],
+    },
+  });
+  try {
+    const compact = await tool("get_app_state", { detail: "compact" });
+    assert.equal(compact.ok, true);
+    const win = compact.elements.find((e) => e.index === 0);
+    assert.equal("focused" in win, false);
+    assert.equal("enabled" in win, false);
+    assert.equal("actions" in win, false);
+    assert.equal("value" in win, false);
+    const save = compact.elements.find((e) => e.index === 2);
+    assert.equal(save.enabled, false);
+    assert.deepEqual(save.actions, ["AXPress"]);
+    const field = compact.elements.find((e) => e.index === 4);
+    assert.equal(field.focused, true);
+    assert.equal(field.value, "hello");
+
+    const inter = await tool("get_app_state", { detail: "compact", interactive: true });
+    assert.deepEqual(inter.elements.map((e) => e.index), [2, 3, 4]);
+
+    const exact = await tool("get_app_state", { detail: "compact", query: "Save", exact: true });
+    assert.deepEqual(exact.elements.map((e) => e.index), [2]);
+
+    const waited = await tool("wait_for", { query: "Save", exact: true, timeout: 1 });
+    assert.equal(waited.matched, true);
+    assert.equal(waited.matched_count, 1);
+    assert.equal(waited.elements[0].label, "Save");
+  } finally { setControl(null); }
+});
+
+test("truncated observations include role_counts and off-page focused_element", async () => {
+  const many = Array.from({ length: 12 }, (_, i) => ({
+    index: i, path: [0, i], windowIndex: 0, role: i % 2 === 0 ? "AXStaticText" : "AXButton",
+    label: `Item ${i}`, focused: i === 9, enabled: true, actions: i % 2 ? ["AXPress"] : [],
+  }));
+  setControl({ observation: { elements: many } });
+  try {
+    const paged = await tool("get_app_state", { detail: "compact", limit: 3 });
+    assert.equal(paged.truncated, true);
+    assert.deepEqual(paged.role_counts, { AXStaticText: 6, AXButton: 6 });
+    assert.deepEqual(paged.focused_element, { ref: `${paged.state_id}:9`, role: "AXButton", label: "Item 9" });
+  } finally { setControl(null); }
+});
+
+test("list_apps and list_windows support query and limit filtering", async () => {
+  setBackendState({
+    apps: [
+      { name: "Safari", pid: 101, bundle_id: "com.apple.Safari", frontmost: false },
+      { name: "Notes", pid: 102, bundle_id: "com.apple.Notes", frontmost: true },
+      { name: "TextEdit", pid: 103, bundle_id: "com.apple.TextEdit", frontmost: false },
+    ],
+    windows: [
+      { index: 0, title: "Inbox - Mail" },
+      { index: 1, title: "Settings" },
+      { index: 2, title: "Draft - Mail" },
+    ],
+  });
+  try {
+    const apps = await tool("list_apps", { query: "apple.", limit: 2 });
+    assert.equal(apps.ok, true);
+    assert.equal(apps.matched, 3);
+    assert.equal(apps.returned, 2);
+    assert.equal(apps.truncated, true);
+    assert.deepEqual(apps.apps.map((a) => a.name), ["Safari", "Notes"]);
+
+    const wins = await tool("list_windows", { query: "mail" });
+    assert.equal(wins.ok, true);
+    assert.equal(wins.matched, 2);
+    assert.deepEqual(wins.windows.map((w) => w.title), ["Inbox - Mail", "Draft - Mail"]);
+  } finally { setBackendState(null); }
+});
+
+test("open_application observe runs post-bind observation and validates upfront", async () => {
+  const beforeOpens = calls("open_application").length;
+  const bad = await tool("open_application", { name: "FakeApp", observe: "nope" });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error.code, "bad_args");
+  assert.equal(calls("open_application").length, beforeOpens, "invalid observe refuses before launching");
+
+  const opened = await tool("open_application", { name: "FakeApp", observe: true });
+  assert.equal(opened.ok, true, JSON.stringify(opened.error));
+  assert.equal(opened.observation.ok, true);
+  assert.equal(opened.observation.detail, "compact");
+  assert.ok(opened.observation.state_id);
+
+  const filtered = await tool("open_application", { name: "FakeApp", observe: { interactive: true, limit: 5 } });
+  assert.equal(filtered.ok, true);
+  assert.ok(filtered.observation.elements.every((e) => e.index !== 0));
+});
+
+test("open_application observe refuses not_granted before launching when get_app_state is ungranted", async (t) => {
+  const gState = fs.mkdtempSync(path.join(os.tmpdir(), "cu-open-obs-grant-"));
+  const gRec = fs.mkdtempSync(path.join(os.tmpdir(), "cu-open-obs-rec-"));
+  const gCalls = path.join(gState, "calls.jsonl");
+  const child = spawn("node", [path.join(ROOT, "mcp", "server.mjs")], {
+    env: {
+      ...process.env,
+      CODEWHALE_CU_APP: "off",
+      CODEWHALE_CU_STATE_DIR: gState,
+      CODEWHALE_CU_RECORDINGS_DIR: gRec,
+      CODEWHALE_CU_GRANT: "open_application",
+      CODEWHALE_CU_TEST_BACKEND: path.join(__dirname, "fixtures", "fake-backend.mjs"),
+      FAKE_BACKEND_CALLS: gCalls,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  child.stdin.write(hostKeysLine());
+  t.after(() => { child.kill("SIGTERM"); fs.rmSync(gState, { recursive: true, force: true }); fs.rmSync(gRec, { recursive: true, force: true }); });
+  let gBuf = "";
+  const gPending = new Map();
+  let gId = 1;
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (d) => {
+    gBuf += d;
+    let i;
+    while ((i = gBuf.indexOf("\n")) !== -1) {
+      const line = gBuf.slice(0, i).trim();
+      gBuf = gBuf.slice(i + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && gPending.has(msg.id)) { gPending.get(msg.id)(msg); gPending.delete(msg.id); }
+    }
+  });
+  const gCall = (name, args) => new Promise((resolve, reject) => {
+    const id = gId++;
+    const timer = setTimeout(() => { gPending.delete(id); reject(new Error(`timeout: ${name}`)); }, 15_000);
+    gPending.set(id, (msg) => { clearTimeout(timer); resolve(JSON.parse(msg.result.content[0].text)); });
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: attestParams("tools/call", { name, arguments: args }) }) + "\n");
+  });
+  const refused = await gCall("open_application", { name: "FakeApp", observe: true });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error.code, "not_granted");
+  assert.equal(fs.existsSync(gCalls), false, "open_application must not run when observe is ungranted");
+});
+
+test("run_actions compacts nested step receipts, supports exact find, and surfaces up to 5 ref candidates", async () => {
+  const batch = await tool("run_actions", {
+    steps: [
+      { tool: "type", args: { text: "ok" } },
+      { tool: "click", find: { query: "OK", exact: true } },
+    ],
+  });
+  assert.equal(batch.ok, true, JSON.stringify(batch.error));
+  for (const s of batch.steps) {
+    assert.equal("computer" in s.receipt, false);
+    assert.equal("ts" in s.receipt, false);
+    assert.equal("switched" in s.receipt, false);
+  }
+
+  setControl({
+    observation: {
+      elements: [
+        { index: 0, path: [0, 0], windowIndex: 0, role: "AXButton", label: "Item 1" },
+        { index: 1, path: [0, 1], windowIndex: 0, role: "AXButton", label: "Item 2" },
+        { index: 2, path: [0, 2], windowIndex: 0, role: "AXButton", label: "Item 3" },
+        { index: 3, path: [0, 3], windowIndex: 0, role: "AXButton", label: "Item 4" },
+        { index: 4, path: [0, 4], windowIndex: 0, role: "AXButton", label: "Item 5" },
+        { index: 5, path: [0, 5], windowIndex: 0, role: "AXButton", label: "Item 6" },
+      ],
+    },
+  });
+  try {
+    const amb = await tool("run_actions", { steps: [{ tool: "click", find: { query: "Item" } }] });
+    assert.equal(amb.ok, false);
+    assert.equal(amb.error.code, "element_ambiguous");
+    const stepReceipt = amb.steps[0].receipt;
+    assert.equal(stepReceipt.matched, 6);
+    assert.equal(stepReceipt.candidates.length, 5);
+    assert.ok(stepReceipt.candidates.every((c) => typeof c.ref === "string" && c.ref.startsWith("s-")));
+
+    const dragAmb = await tool("run_actions", {
+      steps: [{ tool: "drag", find: { from_target: { query: "Item" }, to: { query: "Item 6", exact: true } } }],
+    });
+    assert.equal(dragAmb.ok, false);
+    assert.equal(dragAmb.error.code, "element_ambiguous");
+    assert.equal(dragAmb.steps[0].receipt.candidates.length, 5);
+    assert.ok(dragAmb.steps[0].receipt.candidates.every((c) => typeof c.ref === "string" && c.ref.startsWith("s-")));
+  } finally { setControl(null); }
 });

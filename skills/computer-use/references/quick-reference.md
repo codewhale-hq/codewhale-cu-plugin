@@ -30,15 +30,14 @@ Prefer `run_actions` for 1–8 known related `{tool,arguments}` steps (`args` is
 
 ## Observe
 - `request_access` — permissions + capabilities; use for setup diagnostics or unknown readiness.
-- `list_apps {all?, installed?}` — running apps by default; `all:true` includes helpers and `installed:true` lists launchable apps, including those not running.
-- `list_windows {app_ref?}` — windows with indices for `window_id`.
-- `get_app_state {app_ref?, query?, role?, limit?, detail?, since?}` — elements +
-  `state_id` and a `ref` per element. `since` takes an earlier state ID or `"latest"`; same complete
-  view returns changed rows and `removed_indices`, otherwise a full baseline.
+- `list_apps {all?, installed?, query?, limit?}` — running apps by default; `all:true` includes helpers, `installed:true` lists launchable apps, and `query`/`limit` filter by name/bundle_id.
+- `list_windows {app_ref?, query?}` — windows with indices for `window_id`, optionally filtered by title.
+- `get_app_state {app_ref?, query?, exact?, role?, interactive?, limit?, detail?, since?}` — elements +
+  `state_id` and a `ref` per element. `interactive:true` keeps actionable/editable/focused controls; `exact:true` matches `query` exactly. Truncated trees include `role_counts` and `focused_element` (if off-page). `since` takes an earlier state ID or `"latest"` for diffs, otherwise a full baseline.
 - Filter an already returned `elements` array in host code; use `get_app_state {query,role}` for a fresh narrow view.
 - Default summary/compact views omit empty layout groups and report `omitted_containers`. Full views and explicit query/role searches retain them. Original indices and target identities stay in the cache.
-- `wait_for {query|role, state, timeout?}` — poll until UI appears/disappears.
-- `screenshot {app_ref?|region?|display?}` — raster geometry and `raster_id` for visual work.
+- `wait_for {query|role, exact?, state, timeout?}` — poll until UI appears/disappears.
+- `screenshot {app_ref?|region?|display?, max_dimension?}` — raster geometry and `raster_id` for visual work (macOS JPEG defaults `max_dimension` to `1568`).
 - `zoom {region, raster_id}` — crop that parent; returns a new child `raster_id`.
 - `get_value {target}` — read an element's value.
 - `cursor_position` — hardware pointer.
@@ -81,7 +80,7 @@ a raster ID. Browser viewport points use the browser's separate contract.
   Exact-script human approval and app exclusions still apply after host trust.
 
 ## Apps & computers
-- `open_application {name|bundle_id|pid, activate?}` — bind the input target; `app_not_found` when the selector resolves nowhere.
+- `open_application {name|bundle_id|pid, activate?, observe?}` — bind the input target (`observe:true` or `get_app_state` args observes immediately in one round-trip); `app_not_found` when the selector resolves nowhere.
 - `list_apps {installed:true}` — the installed catalog (openable apps, running or not, one subdirectory deep) instead of the running list.
 - `kill_app {name|bundle_id|pid, force?}` — quit an app; refuses an ambiguous name match (pass pid); never the helper itself. Linux: closes the window first; `still_running` means the app refused to quit; `force:true` sends SIGKILL and discards unsaved work.
 - `set_window_frame {app_ref?, window_id, frame:{x,y,w,h}}` — move/resize one window; readbacks report what the app actually did (`verified`, `ax_errors`).
@@ -96,8 +95,12 @@ a raster ID. Browser viewport points use the browser's separate contract.
 ## Browser (CDP)
 - `browser {action:"start", url?}` — self-owned Chromium profile + this session's tab; the user's own browser is never touched.
 - `browser {action:"navigate", url}` — http(s) or about:blank; waits for load (`verified`).
+- `browser {action:"snapshot", query?, limit?, include_text?}` — read visible interactive elements (with unique CSS selectors, labels, values, `href`s) and page text without taking a screenshot.
 - `browser {action:"click", selector | point}` — CSS selector's box center, or page-viewport pixels from a browser screenshot.
-- `browser {action:"type", text, selector?, enter?}` — inserts text (unicode), optional focus selector and Enter.
+- `browser {action:"type", text, selector?, enter?, clear?}` — inserts text (unicode), optional focus selector, `clear:true` to replace existing text, and Enter.
+- `browser {action:"key", key}` — press a key or chord (e.g. `Escape`, `Enter`, `Tab`, `cmd+a`).
+- `browser {action:"scroll", direction?, amount?, selector?}` — scroll the page or a selector via mouseWheel.
+- `browser {action:"wait", selector?, query?, state?, timeout?}` — wait until a selector or text is present or absent.
 - `browser {action:"screenshot", full?}` — page PNG (inline image); viewport is the click-point space.
 - `browser {action:"status"}` · `browser {action:"stop"}` — tabs/active tab; close this session's tab (last one out closes the browser).
 

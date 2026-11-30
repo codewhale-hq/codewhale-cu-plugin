@@ -287,3 +287,120 @@ test("an unanswered CDP command times out as outcome-unknown and stop still fini
   assert.equal(sockets[0].ws.sentOf("Target.closeTarget").length, 1);
   assert.equal((await browser.status()).running, false);
 });
+
+test("browser snapshot reads elements, redacts passwords, honors query/limit/include_text", async (t) => {
+  const evals = [];
+  const page = pageState();
+  page.url = "https://example.com/";
+  const fakeElements = [
+    { selector: "#email", tag: "input", role: "email", label: "Email", value: "a@b.com" },
+    { selector: "#pw", tag: "input", role: "password", label: "Password", value: "[redacted]" },
+    { selector: "a.docs", tag: "a", label: "Docs", href: "https://example.com/docs" },
+    { selector: "#go", tag: "button", label: "Submit", focused: true },
+  ];
+  const script = {
+    ...defaultScript(page),
+    "Runtime.evaluate": (p) => {
+      evals.push(p);
+      const tail = p.expression.slice(p.expression.lastIndexOf("})(") + 3, -1);
+      const [q, cap, wantText] = JSON.parse(`[${tail}]`);
+      const needle = q ? q.toLowerCase() : "";
+      const filtered = needle ? fakeElements.filter((e) => [e.label, e.value, e.href, e.role, e.tag, e.selector].some((v) => String(v ?? "").toLowerCase().includes(needle))) : fakeElements;
+      const elements = filtered.slice(0, cap);
+      return {
+        result: {
+          value: {
+            url: "https://example.com/",
+            title: "Example",
+            viewport: { w: 800, h: 600, scrollX: 0, scrollY: 0, scrollW: 800, scrollH: 1200 },
+            elements,
+            matched: filtered.length,
+            returned: elements.length,
+            truncated: filtered.length > elements.length,
+            ...(wantText ? { text: "Welcome to Example" } : {}),
+          },
+        },
+      };
+    },
+  };
+  const { browser } = harness(t, { script });
+  await browser.start({});
+  const full = await browser.snapshot({});
+  assert.equal(full.url, "https://example.com/");
+  assert.equal(full.elements.length, 4);
+  assert.equal(full.elements[1].value, "[redacted]");
+  assert.equal(full.elements[2].href, "https://example.com/docs");
+  assert.equal(full.text, "Welcome to Example");
+  assert.equal(evals[0].returnByValue, true);
+  assert.equal(evals[0].awaitPromise, false);
+
+  const narrowed = await browser.snapshot({ query: "submit", limit: 1 });
+  assert.equal(narrowed.matched, 1);
+  assert.equal(narrowed.elements[0].selector, "#go");
+  assert.equal(narrowed.text, undefined);
+
+  const noText = await browser.snapshot({ limit: 2, include_text: false });
+  assert.equal(noText.returned, 2);
+  assert.equal(noText.truncated, true);
+  assert.equal(noText.text, undefined);
+
+  await assert.rejects(browser.snapshot({ limit: 0 }), (e) => e.code === "bad_args");
+});
+
+test("browser scroll, key, wait, and type clear work through CDP with validation", async (t) => {
+  let pollCount = 0;
+  const page = pageState();
+  const script = {
+    ...defaultScript(page),
+    "Page.getLayoutMetrics": () => ({
+      cssLayoutViewport: { clientWidth: 800, clientHeight: 600 },
+      cssVisualViewport: { scale: 1, pageX: 0, pageY: 360 },
+      contentSize: { width: 800, height: 2400 },
+    }),
+    "Runtime.evaluate": () => {
+      pollCount++;
+      return {
+        result: {
+          value: { hasSelector: pollCount >= 2, hasQuery: pollCount >= 2, url: "https://example.com/", title: "Ready" },
+        },
+      };
+    },
+  };
+  const { browser, sockets } = harness(t, { script });
+  await browser.start({});
+  const ws = sockets[0].ws;
+
+  const scrolled = await browser.scroll({ direction: "down", amount: 3 });
+  assert.equal(scrolled.action_sent, true);
+  assert.equal(scrolled.scroll.y, 360);
+  const wheel = ws.sentOf("Input.dispatchMouseEvent").find((m) => m.params.type === "mouseWheel");
+  assert.deepEqual({ x: wheel.params.x, y: wheel.params.y, deltaX: wheel.params.deltaX, deltaY: wheel.params.deltaY }, { x: 400, y: 300, deltaX: 0, deltaY: 360 });
+
+  await browser.scroll({ direction: "up", amount: 1, selector: "#box" });
+  const selWheel = ws.sentOf("Input.dispatchMouseEvent").filter((m) => m.params.type === "mouseWheel").at(-1);
+  assert.deepEqual({ x: selWheel.params.x, y: selWheel.params.y, deltaY: selWheel.params.deltaY }, { x: 20, y: 30, deltaY: -120 });
+  await assert.rejects(browser.scroll({ direction: "sideways" }), (e) => e.code === "bad_args");
+
+  const keyed = await browser.key({ key: "cmd+a" });
+  assert.equal(keyed.action_sent, true);
+  const keyEvents = ws.sentOf("Input.dispatchKeyEvent").slice(-2).map((m) => m.params);
+  assert.deepEqual(keyEvents.map((k) => k.type), ["keyDown", "keyUp"]);
+  assert.equal(keyEvents[0].modifiers, 4);
+  assert.equal(keyEvents[0].key, "a");
+  await assert.rejects(browser.key({ key: "cmd" }), (e) => e.code === "bad_args");
+
+  const cleared = await browser.type({ text: "new", selector: "#input", clear: true });
+  assert.equal(cleared.cleared, true);
+  const clearKeys = ws.sentOf("Input.dispatchKeyEvent").slice(-4).map((m) => m.params);
+  assert.equal(clearKeys[0].key, "a");
+  assert.deepEqual(clearKeys[0].commands, ["selectAll"]);
+  assert.equal(clearKeys[2].key, "Backspace");
+
+  const waited = await browser.wait({ selector: "#done", query: "ready", timeout: 2 });
+  assert.equal(waited.matched, true);
+  assert.equal(waited.polls, 2);
+
+  const absent = await browser.wait({ selector: "#done", state: "absent", timeout: 0.5 });
+  assert.equal(absent.matched, false);
+  assert.equal(absent.timed_out, true);
+});

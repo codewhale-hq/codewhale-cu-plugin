@@ -94,6 +94,13 @@ async function fitRasterToBudget(file) {
   }
 }
 
+function defaultMaxDimension(value = process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION) {
+  if (value === undefined || value === "") return 1568;
+  if (/^(0|off|false|no)$/i.test(String(value).trim())) return undefined;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 256 && n <= 8192 ? n : 1568;
+}
+
 async function fitRasterToDimension(file, maxDimension) {
   if (maxDimension === undefined) return;
   const { w, h } = imagePixels(file);
@@ -723,7 +730,8 @@ export function create({ exec }) {
       if (r.code !== 0) throw new ExecError(`screencapture exited ${r.code}: ${r.stderr.trim().slice(0, 300)}`, r);
     }
     await fitRasterToBudget(file);
-    await fitRasterToDimension(file, max_dimension);
+    const dim = max_dimension !== undefined ? max_dimension : (/\.png$/i.test(file) ? undefined : defaultMaxDimension());
+    await fitRasterToDimension(file, dim);
     const stat = fs.statSync(file);
     displays ??= await displayInfo();
     const holds = (x) => x.points && region[0] + region[2] / 2 >= x.points.x && region[0] + region[2] / 2 < x.points.x + x.points.w
@@ -1388,8 +1396,12 @@ export function create({ exec }) {
     browser_start: browser.start,
     browser_status: browser.status,
     browser_navigate: browser.navigate,
+    browser_snapshot: browser.snapshot,
     browser_click: browser.click,
     browser_type: browser.type,
+    browser_key: browser.key,
+    browser_scroll: browser.scroll,
+    browser_wait: browser.wait,
     browser_screenshot: browser.screenshot,
     browser_stop: browser.stop,
     // A held drag is buffered, not held on any real button: nothing to release.
