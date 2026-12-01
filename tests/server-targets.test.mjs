@@ -950,6 +950,9 @@ test("open_application observe resolves Linux by name only and Windows safely vi
   }
 
   const lin = await spawnPlatformServer("linux");
+  await lin.call("initialize", { protocolVersion: "2025-06-18" });
+  assert.equal((await lin.call("consent", { action: "allow", bundle_id: "mousepad" })).ok, true);
+  assert.equal((await lin.call("consent", { action: "allow", name: "mousepad" })).ok, true);
   fs.writeFileSync(lin.pControl, JSON.stringify({ open_without_resolved: true }));
   const linOpen = await lin.call("open_application", { bundle_id: "mousepad", observe: true });
   assert.equal(linOpen.ok, true);
@@ -958,6 +961,10 @@ test("open_application observe resolves Linux by name only and Windows safely vi
   assert.deepEqual(linObsCall.args.app_ref, { name: "mousepad" });
 
   const win = await spawnPlatformServer("win32");
+  await win.call("initialize", { protocolVersion: "2025-06-18" });
+  for (const name of ["notepad.exe", "notepad", "Untitled - Notepad"]) {
+    assert.equal((await win.call("consent", { action: "allow", name })).ok, true);
+  }
   fs.writeFileSync(win.pControl, JSON.stringify({ open_without_resolved: true }));
   fs.writeFileSync(win.pBackendState, JSON.stringify({ apps: [{ name: "notepad", pid: 400, title: "Untitled - Notepad" }] }));
   const winOpen = await win.call("open_application", { name: "notepad.exe", observe: true });
