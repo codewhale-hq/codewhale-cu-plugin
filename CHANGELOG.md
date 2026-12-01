@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.16.4 — 2026-11-30
 
 - **Model ergonomics, context efficiency, and richer browser CDP actions.**
   - Tightened `tools/list` schema descriptions while keeping the 37-tool advertised surface and adding 4 hidden browser wire aliases (`browser_snapshot`, `browser_scroll`, `browser_key`, `browser_wait`), cutting advertised schema JSON from ~54 KB to ~30 KB (~44% fewer upfront tokens).
@@ -9,11 +9,6 @@
   - Defaulted `screenshot` captures to `max_dimension: 1568` across macOS (JPEG), Windows, and Linux (configurable via `CODEWHALE_CU_DEFAULT_MAX_DIMENSION`; Linux skips auto-scaling when no resizer binary is installed, and explicit caller `path` stays unscaled unless `max_dimension` is passed; Linux scaled full-screen `points`/`scale` now keep pre-scale display geometry).
   - Extended Windows UIA (`HasKeyboardFocus`) and Linux AT-SPI (`focused` / `enabled`) state fields, broadened `list_apps`/`list_windows` `query` matching across Windows `title` and Linux `wm_class`/`process`, added `win`/`super` modifiers in `browser {action:"key"}`, and made `open_application {observe:true}` resolve safely on Windows and Linux without inventing unsupported selectors.
 - **A missing helper is reported as needing repair instead of connected (CW-8266).** When the registered Computer Use helper app is gone from its registered path and no helper is answering on the local socket, `initialize` carries `serverInfo.health` (`status`, `code`, `reason`, `repair`) and leads its instructions within the 4096-byte budget with the repair step for this Mac while noting remote computers are unaffected, and every `app_missing` or `app_setup_required` refusal repeats that step as `repair`. For a desktop-managed helper the step is Settings, Connectors, This Mac, "Set up Computer Use on this Mac".
-
-## 0.16.4 — 2026-11-16
-
-Release candidate; publication and its evidence are recorded in the [qualification record](docs/RELEASE_CHECKLIST.md) once published.
-
 - **Hardened `app_script` script policy parsing.** Comment, string, template, regular-expression, destructured/chained bracket, identifier-alias and CR continuation forms that previously obscured target apps or denied APIs in AppleScript and JXA are now parsed consistently or refused before reaching `osascript`.
 - **The helper's `hello` reply now reports macOS Accessibility and Screen Recording grants.** On macOS, `hello` includes `app.grants` with `accessibility` and `screen_recording` booleans read directly from the helper's own OS grant state without triggering a screen capture or permission prompt, and omits `grants` on other platforms or when the native check is unavailable (CW-8195).
 
