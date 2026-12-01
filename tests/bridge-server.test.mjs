@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import url from "node:url";
 import { createBridgeServer } from "../src/bridge-server.mjs";
 import { appRequest, appSessionRequest, hello } from "../src/app-socket.mjs";
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cu-bridge-"));
-const backendFixture = path.join(path.dirname(new URL(import.meta.url).pathname), "fixtures", "session-backend.mjs");
+const backendFixture = path.join(path.dirname(url.fileURLToPath(import.meta.url)), "fixtures", "session-backend.mjs");
 after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 
 function testEndpoint(name) {
