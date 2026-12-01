@@ -282,6 +282,9 @@ export function create({ exec }) {
   }
 
   async function nativeHelper() {
+    if (process.env.CODEWHALE_CU_HELPER_BIN && fs.existsSync(process.env.CODEWHALE_CU_HELPER_BIN)) {
+      return process.env.CODEWHALE_CU_HELPER_BIN;
+    }
     let helper = process.env.CODEWHALE_CU_APP_BUNDLE
       ? path.join(process.env.CODEWHALE_CU_APP_BUNDLE, "Contents", "MacOS", "accessibility") : null;
     if (!helper || !fs.existsSync(helper)) {

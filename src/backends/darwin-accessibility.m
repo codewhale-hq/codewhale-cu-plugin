@@ -57,7 +57,10 @@ static BOOL cuFrontmostIsPid(pid_t pid);
 static BOOL cuScreenLocked(void);
 static NSNumber *cuWindowOnCurrentSpace(uint32_t wid);
 static BOOL cuIsOwnHelper(NSRunningApplication *a) {
-  return a.processIdentifier == getpid() || ([a.bundleIdentifier isEqual:@"net.codewhale.computer-use"] && [a.executableURL.lastPathComponent isEqual:@"accessibility"]);
+  if(a.processIdentifier == getpid()) return YES;
+  NSString *bid = a.bundleIdentifier;
+  BOOL knownBundle = [bid isEqual:@"net.codewhale.computer-use"] || [bid isEqual:@"net.codewhale.desktop"] || [bid isEqual:@"net.codewhale.desktop.qa"];
+  return knownBundle && [a.executableURL.lastPathComponent isEqual:@"accessibility"];
 }
 static void cuRequireForeground(NSRunningApplication *expected) {
   NSRunningApplication *actual=NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -1800,6 +1803,15 @@ static id execute(NSDictionary *p) {
   }
 #endif
   if([tool isEqual:@"permissions"]) return @{@"trusted":AXIsProcessTrusted()?@YES:@NO,@"screen_recording":CGPreflightScreenCaptureAccess()?@YES:@NO};
+  if([tool isEqual:@"request_permissions"]) {
+    BOOL trusted = [args[@"accessibility"] boolValue]
+      ? AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge id)kAXTrustedCheckOptionPrompt:@YES})
+      : AXIsProcessTrusted();
+    BOOL screen = [args[@"screen_recording"] boolValue]
+      ? CGRequestScreenCaptureAccess()
+      : CGPreflightScreenCaptureAccess();
+    return @{@"trusted":trusted?@YES:@NO,@"screen_recording":screen?@YES:@NO};
+  }
   if([tool isEqual:@"list_apps"]) {
     NSMutableArray *apps=[NSMutableArray array];
     for(NSRunningApplication *a in NSWorkspace.sharedWorkspace.runningApplications) {

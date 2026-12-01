@@ -260,7 +260,8 @@ export function openAppSession(sessionId) {
     }
     const identity = hostIdentity();
     const host = { publicKey: identity.publicKey, label: appHostLabel, persistent: identity.persistent };
-    const pending = requestConnection({ tool: "open_session", sessionId, host, owner: { pid: process.pid, host_pid: process.ppid }, ...(transportGrant ? { grant: [...transportGrant] } : {}) }, { timeoutMs: 3_000, signal: null, keepOpen: true }).then(async ({ reply, socket }) => {
+    const bridgeToken = process.env.CODEWHALE_CU_BRIDGE_TOKEN?.trim();
+    const pending = requestConnection({ tool: "open_session", sessionId, host, owner: { pid: process.pid, host_pid: process.ppid }, ...(bridgeToken ? { bridgeToken } : {}), ...(transportGrant ? { grant: [...transportGrant] } : {}) }, { timeoutMs: 3_000, signal: null, keepOpen: true }).then(async ({ reply, socket }) => {
       if (!reply?.ok || typeof reply.leaseToken !== "string") {
         socket.destroy();
         throw Object.assign(new ExecError(reply?.error?.message ?? "Computer session lease was refused"), { code: reply?.error?.code ?? "app_session_closed" });

@@ -1,5 +1,9 @@
 # Release notes
 
+## Unreleased
+
+- Added `src/bridge-server.mjs` (`createBridgeServer`), optional `bridgeToken` session authentication in `src/app-socket.mjs`, `CODEWHALE_CU_HELPER_BIN` lookup and desktop bundle recognition on macOS (`request_permissions` helper support), and cross-platform `plugin.json` `when.os` (`macos`, `windows`, `linux`) so Codewhale Desktop can embed Computer Use directly while preserving standalone MCP and helper app support.
+
 ## 0.16.4 — 2026-11-30
 
 - **Model ergonomics, context efficiency, and richer browser CDP actions.**
