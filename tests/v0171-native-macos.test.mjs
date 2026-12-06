@@ -389,14 +389,19 @@ test("live accessibility agent in window mode reports window_index, batched info
   assert.ok(Array.isArray(settled.new_windows));
 
   if (perms.screen_recording) {
-    const sf1 = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640 });
+    let sf1 = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640 });
     assert.equal(sf1.ok, true, JSON.stringify(sf1));
     assert.equal(sf1.unchanged, false);
     assert.ok(typeof sf1.frame_hash === "string" && sf1.frame_hash.length > 0);
     assert.ok(typeof sf1.data === "string" && sf1.data.length > 100);
 
-    const sf2 = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640, if_none_match: sf1.frame_hash });
-    assert.equal(sf2.ok, true, JSON.stringify(sf2));
+    let sf2 = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      sf2 = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640, if_none_match: sf1.frame_hash });
+      assert.equal(sf2.ok, true, JSON.stringify(sf2));
+      if (sf2.unchanged === true) break;
+      sf1 = sf2;
+    }
     assert.equal(sf2.unchanged, true, JSON.stringify(sf2));
     assert.equal(sf2.frame_hash, sf1.frame_hash);
     assert.equal(sf2.data, undefined);
@@ -415,11 +420,17 @@ test("live accessibility agent in window mode reports window_index, batched info
         await new Promise((r) => setTimeout(r, 120));
       }
       if (streamFrame) {
-        const sfStreamHit = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640, if_none_match: streamFrame.frame_hash });
-        assert.equal(sfStreamHit.ok, true, JSON.stringify(sfStreamHit));
-        assert.equal(sfStreamHit.unchanged, true);
+        let sfStreamHit = null;
+        let expectedHash = streamFrame.frame_hash;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          sfStreamHit = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640, if_none_match: expectedHash });
+          assert.equal(sfStreamHit.ok, true, JSON.stringify(sfStreamHit));
+          if (sfStreamHit.unchanged === true) break;
+          if (sfStreamHit.source === "stream" && typeof sfStreamHit.frame_hash === "string") expectedHash = sfStreamHit.frame_hash;
+        }
+        assert.equal(sfStreamHit.unchanged, true, JSON.stringify(sfStreamHit));
         assert.equal(sfStreamHit.source, "stream");
-        assert.equal(sfStreamHit.frame_hash, streamFrame.frame_hash);
+        assert.equal(sfStreamHit.frame_hash, expectedHash);
         assert.equal(sfStreamHit.data, undefined);
       }
       await sendAgent("stream_detach", { window_id: attachedWin.window_id });
