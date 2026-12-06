@@ -160,7 +160,7 @@ export function createBridgeServer({
             }
           } else if (!leases.has(req.sessionId) || leases.get(req.sessionId).token !== req.leaseToken) {
             reply = { ok: false, error: { code: "session_owner_required", message: "Computer request needs its live session owner lease." } };
-          } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "unpark_container", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "preview", "get_app_state", "open_application"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
+          } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "zoom"].some((t) => leases.get(req.sessionId).grant.has(t))) && !(req.tool === "unpark_container" && ["open_application", "set_window_frame", "ui_control"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
             reply = { ok: false, error: { code: "not_granted", message: `this session's capability grant does not include "${req.tool}"` } };
           } else if (req.tool === "consent_status") {
             const lease = leases.get(req.sessionId);
@@ -175,11 +175,12 @@ export function createBridgeServer({
           } else if (leases.get(req.sessionId).stopped && !["close_session", "release_session_input", "unpark_container"].includes(req.tool)) {
             reply = { ok: false, error: { code: "control_stopped", message: "The user stopped this computer session. Start a new task after allowing control." } };
           } else if (req.tool === "unpark_container") {
-            const res = await unparkSession(req.sessionId);
+            const res = await unparkSession(req.sessionId, { force: false });
             emitStateChange();
             reply = { ok: true, ...res };
           } else if (req.tool === "ui_live_frame") {
-            reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension }));
+            const lease = leases.get(req.sessionId);
+            reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension, signal: AbortSignal.any([controller.signal, lease.controller.signal]) }));
           } else if (["close_session", "release_session_input"].includes(req.tool)) {
             try {
               if (req.tool === "close_session") {

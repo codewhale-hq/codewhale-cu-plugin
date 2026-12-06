@@ -546,6 +546,7 @@ function bindRaster(computer, shot, sourceFile = shot.file ?? shot.path) {
   if (shot.points == null && shot.origin == null) return null;
   const raster = {
     raster_id: crypto.randomUUID(),
+    route: routeFingerprint(computer),
     file: shot.file ?? shot.path,
     sourceFile,
     scale: shot.scale ?? 1,
@@ -1476,8 +1477,9 @@ async function callTool(params, bindWhen = null) {
   // A narrowed session (CODEWHALE_CU_GRANT) refuses anything outside its grant
   // before required-arg or routing behavior can leak. stop_computer_control
   // stays reachable as the safety valve; the daemon enforces the same set.
-  const uiFrameGranted = () => !GRANT || ["screenshot", "preview", "get_app_state", "open_application"].some((t) => GRANT.has(t));
-  if (GRANT && requested !== "stop_computer_control" && requested !== "ui_control" && !(requested === "ui_live_frame" && uiFrameGranted()) && !GRANT.has(requested) && !GRANT.has(name)) {
+  const uiFrameGranted = () => !GRANT || ["screenshot", "zoom", "ui_live_frame"].some((t) => GRANT.has(t));
+  const uiControlGranted = () => !GRANT || args?.action === "stop" || ["open_application", "set_window_frame", "ui_control"].some((t) => GRANT.has(t));
+  if (GRANT && requested !== "stop_computer_control" && !(requested === "ui_control" && uiControlGranted()) && !(requested === "ui_live_frame" && uiFrameGranted()) && !GRANT.has(requested) && !GRANT.has(name)) {
     return { content: [{ type: "text", text: JSON.stringify(fail(null, "not_granted", `"${requested}" is outside this session's capability grant (${GRANT.size} tools). The host narrowed this session deliberately; do not look for a workaround.`)) }], isError: true };
   }
   try {
@@ -2465,7 +2467,11 @@ async function handleUiLiveFrame(args = {}) {
     const err = fail(null, "unknown_computer", `unknown computer "${cid}"`);
     return { content: [{ type: "text", text: JSON.stringify(err) }], structuredContent: err, isError: true };
   }
-  const target = boundApps.get(computer.id) ?? null;
+  const route = routeFingerprint(computer);
+  const rawBinding = backendCache.get(computer.id) ?? null;
+  const routeChanged = Boolean(rawBinding && (rawBinding.route !== route || rawBinding.retired));
+  const binding = routeChanged ? null : rawBinding;
+  const target = routeChanged ? null : (boundApps.get(computer.id) ?? null);
   if (controlStopped) {
     const sc = { ok: true, stopped: true, computer: computer.id, target };
     return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
@@ -2475,7 +2481,6 @@ async function handleUiLiveFrame(args = {}) {
   let ex = null;
   const propagateCodes = new Set(["sharing_stopped", "control_stopped", "control_paused", "app_denied", "screen_locked", "protected_application"]);
   try {
-    const binding = backendCache.get(computer.id) ?? null;
     ex = binding ? await executorFor(computer, binding) : null;
     if (ex?.kind === "app" && typeof ex.remote === "function") {
       let rep = null;
@@ -2495,7 +2500,7 @@ async function handleUiLiveFrame(args = {}) {
       }
       if (rep?.ok) frame = rep;
     } else if (computer.transport === "local") {
-      const cached = backendCache.get(computer.id)?.backend ?? null;
+      const cached = binding?.backend ?? null;
       if (typeof cached?.liveFrame === "function") {
         frame = await cached.liveFrame({ max_dimension: maxDim });
       }
@@ -2506,16 +2511,16 @@ async function handleUiLiveFrame(args = {}) {
       return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc, isError: true };
     }
   }
-  if (!frame?.data_url && !frame?.stopped && !frame?.paused) {
+  if (!routeChanged && !frame?.data_url && !frame?.stopped && !frame?.paused) {
     const raster = lastRasters.get(computer.id);
-    if (raster?.file) {
+    if (raster && (!raster.route || raster.route === route)) {
       try {
         let bytes = null;
-        if (computer.transport === "local" && fs.existsSync(raster.file)) {
+        if (computer.transport === "local" && raster.file && fs.existsSync(raster.file)) {
           const st = fs.statSync(raster.file);
           if (st.size > 0 && st.size <= 700_000) bytes = fs.readFileSync(raster.file);
-        } else if (typeof ex?.readImage === "function") {
-          const img = await ex.readImage(raster.file, { maxBytes: 700_000 }).catch(() => null);
+        } else if (computer.transport !== "local" && raster.sourceFile && typeof ex?.readImage === "function") {
+          const img = await ex.readImage(raster.sourceFile, { maxBytes: 700_000 }).catch(() => null);
           if (img?.data?.length) bytes = img.data;
         }
         if (bytes?.length) {
@@ -2596,7 +2601,7 @@ async function handleUiControl(args = {}) {
     } else {
       const cached = backendCache.get(computer.id)?.backend ?? null;
       if (typeof cached?.unparkContainer === "function") {
-        res = await cached.unparkContainer({ force: true });
+        res = await cached.unparkContainer({ force: false });
       }
     }
   } catch (err) {

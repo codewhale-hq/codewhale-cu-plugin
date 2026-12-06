@@ -125,12 +125,16 @@ export function releaseSessionInput(sessionId, computerId = "local", { close = f
   });
 }
 
-export function unparkSession(sessionId, computerId = "local") {
+function isContainerModeEnabled() {
+  return !["off", "0", "false", "none"].includes(String(process.env.CODEWHALE_CU_CONTAINER ?? "auto").trim().toLowerCase());
+}
+
+export function unparkSession(sessionId, { force = true } = {}, computerId = "local") {
   const key = `${computerId}:${sessionId}`;
   return enqueue(async () => {
     const instance = backends.get(key);
     const session = sessions.get(key);
-    const res = instance?.unparkContainer ? await withSignal(null, () => instance.unparkContainer({ force: true })) : { unparked: false, restored: [] };
+    const res = instance?.unparkContainer ? await withSignal(null, () => instance.unparkContainer({ force })) : { unparked: false, restored: [] };
     if (session?.target && res?.stillParked !== true) {
       session.target = { ...session.target, parked: false, virtualDisplayId: 0 };
       if (session.displayTarget?.pid === session.target.pid) {
@@ -141,11 +145,11 @@ export function unparkSession(sessionId, computerId = "local") {
   });
 }
 
-export async function liveFrameSession(sessionId, { max_dimension = 960 } = {}, computerId = "local") {
+export async function liveFrameSession(sessionId, { max_dimension = 960, signal } = {}, computerId = "local") {
   const key = `${computerId}:${sessionId}`;
   const session = sessions.get(key);
   const instance = backends.get(key);
-  if (controlMode === "stopped" || session?.closed) {
+  if (signal?.aborted || controlMode === "stopped" || session?.closed) {
     return { ok: true, stopped: true, target: session?.target ?? null };
   }
   if (controlMode === "paused") {
@@ -153,9 +157,18 @@ export async function liveFrameSession(sessionId, { max_dimension = 960 } = {}, 
   }
   if (typeof instance?.liveFrame === "function") {
     try {
-      const frame = await withSignal(null, () => instance.liveFrame({ max_dimension }));
+      const frame = await withSignal(signal ?? null, () => instance.liveFrame({ max_dimension }));
+      if (signal?.aborted || controlMode === "stopped" || session?.closed) {
+        return { ok: true, stopped: true, target: session?.target ?? null };
+      }
+      if (controlMode === "paused") {
+        return { ok: true, paused: true, target: session?.target ?? null };
+      }
       return { ...frame, ...(session?.target && !frame.target ? { target: session.target } : {}) };
     } catch (error) {
+      if (signal?.aborted || controlMode === "stopped" || session?.closed) {
+        return { ok: true, stopped: true, target: session?.target ?? null };
+      }
       return { ok: false, error: { code: error?.code ?? "frame_failed", message: String(error?.message ?? error) } };
     }
   }
@@ -1001,7 +1014,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         session.target = {
           name: String(data.resolved.name ?? "Application").slice(0, 128),
           pid: data.resolved.pid,
-          containerEnabled: Boolean(data.container),
+          containerEnabled: isContainerModeEnabled(),
           ...(windowId ? { windowId } : {}),
           ...(parked ? { parked: true } : {}),
           ...(virtualDisplayId ? { virtualDisplayId } : {}),
@@ -1020,7 +1033,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         session.target = {
           name: String(data.auto_bound.name ?? "Application").slice(0, 128),
           pid: data.auto_bound.pid,
-          containerEnabled: Boolean(data.container),
+          containerEnabled: isContainerModeEnabled(),
           ...(windowId ? { windowId } : {}),
         };
         session.displayTarget = session.target;
@@ -1029,9 +1042,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       }
       if (tool === "get_app_state" && data?.found && Number.isInteger(data.pid) && data.pid > 0) {
         const carry = session.target?.pid === data.pid ? session.target : null;
-        const containerEnabled = carry?.containerEnabled !== undefined
-          ? carry.containerEnabled
-          : !["off", "0", "false", "none"].includes(String(process.env.CODEWHALE_CU_CONTAINER ?? "auto").trim().toLowerCase());
+        const containerEnabled = carry?.containerEnabled !== undefined ? carry.containerEnabled : isContainerModeEnabled();
         session.displayTarget = {
           name: String(data.name ?? "Application").slice(0, 128),
           pid: data.pid,

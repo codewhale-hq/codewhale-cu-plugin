@@ -164,3 +164,20 @@ test("ui_control stop stays allowed while a native approval dialog is open", (t)
   assert.equal(prompt.refusal("ui_control", { action: "stop" }), null);
   assert.equal(prompt.refusal("ui_control", { action: "unpark" })?.code, "consent_pending");
 });
+
+test("capability grants enforce pixel permission for ui_live_frame and movement permission for ui_control unpark", async (t) => {
+  const launchOnly = await startServer(t, { CODEWHALE_CU_GRANT: "open_application" });
+  const deniedFrame = await launchOnly.rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(deniedFrame.result.isError, true);
+  assert.match(deniedFrame.result.content[0].text, /not_granted/);
+
+  const readOnly = await startServer(t, { CODEWHALE_CU_GRANT: "screenshot" });
+  const allowedFrame = await readOnly.rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(allowedFrame.result.isError, undefined);
+  const deniedUnpark = await readOnly.rpc("tools/call", { name: "ui_control", arguments: { action: "unpark" } });
+  assert.equal(deniedUnpark.result.isError, true);
+  assert.match(deniedUnpark.result.content[0].text, /not_granted/);
+  const allowedStop = await readOnly.rpc("tools/call", { name: "ui_control", arguments: { action: "stop" } });
+  assert.equal(allowedStop.result.isError, undefined);
+  assert.equal(allowedStop.result.structuredContent?.stopped, true);
+});

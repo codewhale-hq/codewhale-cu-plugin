@@ -328,6 +328,7 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
   let stopped = false;
   let paused = false;
   let currentComputer = null;
+  let lastTargetKey = null;
   let lastDataUrl = null;
   let lastPointer = null;
   let unchangedCount = 0;
@@ -428,6 +429,8 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
       computerBadge.hidden = false;
     }
     const targetName = (data.target && data.target.name) || data.app_name || null;
+    const targetPid = (data.target && Number.isInteger(data.target.pid)) ? data.target.pid : null;
+    const nextTargetKey = targetName || targetPid ? (currentComputer || "") + "|" + (targetPid || "") + "|" + (targetName || "") : null;
     titleEl.textContent = targetName ? targetName : "Computer Use";
 
     const errCode = data.error_code || (data.error && data.error.code) || null;
@@ -481,6 +484,14 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
     const parked = data.parked === true || (data.container && data.container.parked === true);
     const streaming = data.streaming === true || (data.container && data.container.streaming === true);
     const hasVisual = typeof data.data_url === "string" && SAFE_DATA_IMAGE_RE.test(data.data_url);
+    const targetChanged = nextTargetKey !== null && lastTargetKey !== null && nextTargetKey !== lastTargetKey;
+    if (targetChanged && !hasVisual) {
+      lastDataUrl = null;
+      lastPointer = null;
+      dimLine.textContent = "";
+      cursorEl.classList.remove("visible");
+    }
+    if (nextTargetKey !== null) lastTargetKey = nextTargetKey;
 
     if (hasVisual) {
       shell.setAttribute("data-state", "active");
