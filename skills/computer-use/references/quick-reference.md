@@ -26,7 +26,7 @@ keeps nested text/JSON and does not expose nested image blocks as images.
 4. Use screenshots/zoom only when the tree cannot answer the task. Whole-screen shots show every app. Coordinates are pixels in the returned raster unless explicitly `space:"screen"`. Pass its `raster_id` in every raster coordinate target and as the parent of `zoom`; use the zoom's new ID for child-image points. OCR targets already carry it. `raster_stale` means observe again; never drop the ID to retry. A pin detects capture replacement, not a changed UI. Never calculate from a file path, omitted image, stale raster or invented state. Text-only models may use macOS OCR, not infer graphical meaning.
 5. Verify with fresh state or field readback; a sent action is not proof of success. When typing says `verified:false`, inspect the requested screenshot before relying on it.
 
-Prefer `run_actions` for 1–8 known related `{tool,arguments}` steps (`args` is an alias). `find:{query,role,app_ref?,window_id?}` observes a unique target immediately before a step. For a drag, `find:{from_target:{query,role},to:{query,role}}` resolves both ends from one fresh observation with a shared app/window scope. Use the exact role to disambiguate controls from their text. Ambiguity or staleness stops input. `wait_for` timeout stops later steps. `observe:true` adds fresh compact final state, avoiding another model round trip; an object supplies its arguments. Inspect `completed_steps`, `action_sent`, `outcome_unknown`: failure never authorizes replaying earlier input.
+Prefer `run_actions` for 1–20 known related `{tool,arguments}` steps (`args` is an alias). `find:{query,role,app_ref?,window_id?}` observes a unique target immediately before a step. For a drag, `find:{from_target:{query,role},to:{query,role}}` resolves both ends from one fresh observation with a shared app/window scope. Use the exact role to disambiguate controls from their text. Ambiguity or staleness stops input. `wait_for` timeout stops later steps. `observe:true` adds fresh compact final state, avoiding another model round trip; an object supplies its arguments. Inspect `completed_steps`, `action_sent`, `outcome_unknown`: failure never authorizes replaying earlier input.
 
 ## Observe
 - `request_access` — permissions + capabilities; use for setup diagnostics or unknown readiness.
@@ -64,20 +64,19 @@ a raster ID. Browser viewport points use the browser's separate contract.
 - `type {text, target?, press_enter?}` — unicode-safe; verifies by read-back where possible.
 - `key {text, repeat?|duration?}` — chords like `cmd+s`; `duration` holds the key.
 - `set_value {target, value}` — semantic write with read-back.
-- `run_actions {steps, observe?}` — 1–8 `{tool,arguments}` steps (`args` is an
+- `run_actions {steps, observe?}` — 1–20 `{tool,arguments}` steps (`args` is an
   alias). `find:{query,role,app_ref?,window_id?}` resolves a fresh unique element
   for that step. `observe:true` adds compact final state. Stop on failure; read
   completed steps and delivery uncertainty before continuing.
 - `select_text {target, text_range}` · `focus {target}` · `perform_action {target, action}`
 - `scroll {target, direction, amount?}` · `drag {from_target, to}`
 - `invoke_menu {path:["File","New"]}` — app-level/menu-only commands. For document Save use `key {text:"cmd+s",target}` with its observed window ref; use its close button for Close.
-- `pointer {action, target?}` — move/down/up primitives (foreground/shared only).
+- `pointer {action, target?}` — move/down/up primitives (background-first with automatic foreground fallback).
 - `app_script {script, language?, timeout?}` — macOS local only: AppleScript
-  (default) or JXA through osascript. `result` is stdout; refusals are
-  `script_error`, `script_timeout`, `automation_denied` (-1743 consent),
-  `script_refused` (shell escapes, ObjC bridge, terminal apps, or an app not
-  named with a literal) and `unsupported_on_transport` on ssh/docker/hdc.
-  Exact-script human approval and app exclusions still apply after host trust.
+  (default) or JXA through osascript. `result` is stdout; respects the app
+  blocklist and macOS Automation permissions (`automation_denied`). Strict mode
+  (`CODEWHALE_CU_APPROVAL=strict` or `CODEWHALE_CU_APP_SCRIPT=apps`) enables
+  exact-script approval and lexical restrictions.
 
 ## Apps & computers
 - `open_application {name|bundle_id|pid, activate?, observe?}` — bind the input target (`observe:true` or `get_app_state` args observes immediately in one round-trip); `app_not_found` when the selector resolves nowhere.
@@ -105,21 +104,16 @@ a raster ID. Browser viewport points use the browser's separate contract.
 - `browser {action:"status"}` · `browser {action:"stop"}` — tabs/active tab; close this session's tab (last one out closes the browser).
 
 ## Session
-- On Mac, `approval:"standard"` (see `request_access`) admits every app the
-  person has not denied, with no per-app or trust prompt, so never request
-  one. `strict` approval, other platforms and non-local computers keep the
-  per-app or native-trust flow described in the operating details.
+- Standard approval mode (`approval:"standard"`, the default on all platforms)
+  admits every app the person has not denied, with no per-app or trust prompt.
+  Opt into strict mode (`CODEWHALE_CU_APPROVAL=strict`) to restore per-app
+  prompts, per-script approval, and background-only refusals.
 - `consent {action:"status"}` reports current helper trust and exclusions
-  without opening a prompt. Current-helper app `deny` or `revoke` narrows
-  access; it cannot clear native exclusions. The person revokes host trust
-  in the native controls. Honor foreground exclusions too.
-- Older/direct routes retain the per-app ledger and its `allow`/`deny`/`revoke`
-  flow; follow actual receipts and record only the person's decision.
-  Never rename targets, switch connections or alter installation state to
-  bypass a denial. `remember:true` is not native host enrollment.
+  without opening a prompt. `consent {action:"deny", app:"…"}` adds an app to
+  the blocklist; lifting a denial requires explicit user approval.
 - `consent {action:"allow", confirm:"<token>"}` records the user's approval
-  of one exact pay/buy/send/transfer/delete call that refused
-  `confirmation_required` — only after they approved it.
+  of one exact payment/purchase call that refused `confirmation_required` —
+  only after they approved it.
 - `list_sessions` — live sessions on this machine (content-free) and the user's control mode.
 - `trajectory {action:"start"|"stop"|"status"|"replay", id?, dry_run?}` — record to local, owner-only JSONL; entered text is redacted. Saved capture pins, redacted text and consent decisions do not replay. Review `not_replayable` first; other steps re-enter the normal pipeline and stop at the first refusal.
 - `stop_computer_control {reason?}` — kill switch; input for this session ends.

@@ -233,16 +233,20 @@ test("type with an element target focuses first, then types", async () => {
   } finally { setControl(null); }
 });
 
-test("key with an element target focuses first; a coordinate target is refused", async () => {
+test("key with an element target focuses first; type/key with a coordinate target click first", async () => {
   const st = await tool("get_app_state", { app_ref: { name: "FakeApp" } });
   setControl({ found: true, element: { role: "AXTextField", position: { x: 10, y: 60 }, size: { w: 150, h: 25 } }, reason: null });
   try {
     const r = await tool("key", { text: "return", target: { type: "element", state_id: st.state_id, index: 8 } });
     assert.equal(r.ok, true, JSON.stringify(r.error));
   } finally { setControl(null); }
-  const refused = await tool("type", { text: "x", target: { type: "coordinate", x: 1, y: 1 } });
-  assert.equal(refused.ok, false);
-  assert.equal(refused.error.code, "bad_target");
+  const beforeClicks = calls("left_click").length;
+  const typed = await tool("type", { text: "x", target: { type: "coordinate", space: "screen", x: 10, y: 20 } });
+  assert.equal(typed.ok, true, JSON.stringify(typed.error));
+  assert.equal(calls("left_click").length, beforeClicks + 1);
+  const bad = await tool("type", { text: "x", target: { type: "bogus" } });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error.code, "bad_target");
 });
 
 test("type target fails closed when the element went stale before any text is sent", async () => {

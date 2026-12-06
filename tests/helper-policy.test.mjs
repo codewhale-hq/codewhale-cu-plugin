@@ -26,10 +26,22 @@ test("app.json launch without MAC is ignored", () => {
   assert.equal(readRegistration(), null, "a registration without a bundle path is not launchable");
 });
 
-test("the helper refuses scripts its policy refuses, whoever connects", async () => {
-  const r = await handle({ tool: "app_script", args: { script: 'do shell script "id"' } }, { computerId: "local", sessionId: "raw" });
-  assert.equal(r.ok, false);
-  assert.equal(r.error.code, "script_refused");
+test("the helper enforces strict script policy when opted in, and allows standard scripts", async () => {
+  const prev = process.env.CODEWHALE_CU_APP_SCRIPT;
+  const prevApproval = process.env.CODEWHALE_CU_APPROVAL;
+  try {
+    delete process.env.CODEWHALE_CU_APP_SCRIPT;
+    delete process.env.CODEWHALE_CU_APPROVAL;
+    const standard = await handle({ tool: "app_script", args: { script: 'tell application "Notes" to get name' } }, { computerId: "local", sessionId: "raw" });
+    assert.equal(standard.ok, true);
+    process.env.CODEWHALE_CU_APP_SCRIPT = "apps";
+    const r = await handle({ tool: "app_script", args: { script: 'do shell script "id"' } }, { computerId: "local", sessionId: "raw" });
+    assert.equal(r.ok, false);
+    assert.equal(r.error.code, "script_refused");
+  } finally {
+    if (prev === undefined) delete process.env.CODEWHALE_CU_APP_SCRIPT; else process.env.CODEWHALE_CU_APP_SCRIPT = prev;
+    if (prevApproval === undefined) delete process.env.CODEWHALE_CU_APPROVAL; else process.env.CODEWHALE_CU_APPROVAL = prevApproval;
+  }
 });
 
 test("the helper honors a recorded deny, whoever connects", async () => {
@@ -42,7 +54,7 @@ test("the helper honors a recorded deny, whoever connects", async () => {
     { tool: "app_script", args: { script: 'tell application "Terminal" to activate' } },
   ]) {
     const r = await handle(req, { computerId: "local", sessionId: "raw" });
-    assert.equal(r.error?.code, req.tool === "app_script" ? "script_refused" : "app_denied", JSON.stringify(req));
+    assert.equal(r.error?.code, "app_denied", JSON.stringify(req));
   }
   const other = await handle({ tool: "app_script", args: { script: 'tell application "Notes" to activate' } }, { computerId: "local", sessionId: "raw" });
   assert.notEqual(other.error?.code, "app_denied");

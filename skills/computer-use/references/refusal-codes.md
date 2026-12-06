@@ -38,10 +38,9 @@ stop; never change targets or routes to bypass it.
 | `app_upgrade_required` | the running helper predates the brief focus lease | update and restart the Codewhale Computer Use app, or use an accessibility action |
 | `window_off_space` | the last raster shows a window on another Space; coordinates on it are not supported | use an element action, or ask the person to bring the window to this desktop |
 | `screen_locked` | the Mac is locked; apps cannot be read or controlled | stop and tell the person; nothing was sent, and only they can unlock |
-| `kill_not_owned` | standard approval quits only apps this session launched | ask the person to quit that app themselves |
-| `app_not_identified` | no app is named, bound or identifiably frontmost | pass `app_ref`, or `open_application` first |
-| `bg_dispatch_unavailable` | the window-routed pointer cannot be resolved on this helper | update Computer Use or use element targets — the user's cursor is never used instead |
-| `real_pointer_refused` | a request tried to drive the user's cursor | there is no such route; use the window-routed pointer tools |
+| `app_not_identified` | strict mode or observation has no named, bound or frontmost app | pass `app_ref`, or `open_application` first |
+| `bg_dispatch_unavailable` | the window-routed pointer cannot be resolved (strict mode or foreground denied) | update Computer Use, use element targets, or allow standard fallback |
+| `real_pointer_refused` | legacy `pointer_sequence` route was called | use `click`, `pointer`, `drag`, or `scroll` |
 | `background_scroll_unavailable` | no scrollbar at that point | target an observed scroll area |
 | `menu_item_not_found` | exact title not present (menus expose items only while open) | check the exact title; an ellipsis is part of it |
 | `menu_item_disabled` | item present but the app refuses it right now (often a missing key window) | use the window's own control element instead |
@@ -68,9 +67,9 @@ stop; never change targets or routes to bypass it.
 | `consent_rate_limited` | repeated prompts reached the helper's gap/rate bound; `retry_after_s` reports the wait | do not loop or retry a denial; continue without access or explain the required decision |
 | `consent_identity_ambiguous` | the supplied app fields cannot identify one application safely | inspect `list_apps` or the installed catalog and use one exact identity; never guess or disguise an excluded app |
 | `foreground_consent_required` | an older installed server requires a separate foreground decision | follow that installed server's permission flow; the current helper reuses installation trust while honoring foreground exclusions |
-| `confirmation_required` | the click or press would activate a pay/buy/order/send/transfer/delete control | stop and show the user exactly what will happen; only on their approval, `consent {action:"allow", confirm:"<token>"}` and repeat the identical call |
+| `confirmation_required` | the click or press would activate a pay/buy/purchase/order/checkout control | stop and show the user exactly what will happen; only on their approval, `consent {action:"allow", confirm:"<token>"}` and repeat the identical call |
 | `confirmation_unknown` | the confirmation token is unknown, used, or expired | repeat the original call for a fresh token and ask the user again |
-| `script_refused` | `app_script` would reach a shell, Cocoa, dynamic code, a terminal app, or an app it does not name with a literal | use the host's shell for shell work, or name the app literally; never rewrite the script to get past the check |
+| `script_refused` | strict `app_script` policy (`CODEWHALE_CU_APPROVAL=strict`, `CODEWHALE_CU_APP_SCRIPT=apps`, or `off`) refused the script | use the host's shell for shell work, or name the app literally; never rewrite the script to bypass a strict policy |
 | `not_replayable` | a trajectory step contains saved capture pins, redacted text or a consent decision | replay stops there; observe and plan a new action, preserving the actual permission and confirmation gates; never strip or remap pins |
 | `foreground_denied` | the user denied shared-desktop (foreground) control | work background-only; do not retry `activate:true` |
 | `frame_refused` | the app refused both the position and the size write | the window is fullscreen, tiled or otherwise not movable by the app |

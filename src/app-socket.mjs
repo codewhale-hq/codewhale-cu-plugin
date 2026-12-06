@@ -14,6 +14,7 @@ import url from "node:url";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { stateDir } from "./registry.mjs";
+import { isStrict } from "./approval-mode.mjs";
 import { parseGrant, BACKEND_METHOD, TOOLS } from "./tools.mjs";
 import { ExecError, currentSignal, throwIfAborted, wait } from "./exec.mjs";
 
@@ -256,7 +257,7 @@ export function openAppSession(sessionId) {
     if (transportGrant) {
       if (TOOLS.some(tool => grant.has(tool.name) && ["target", "from_target", "to"].some(field => tool.inputSchema.properties[field]))) transportGrant.add("resolve_element");
       if (["type", "key", "hold_key"].some(tool => grant.has(tool))) transportGrant.add("focused_control");
-      if (["type", "key", "hold_key", "left_click", "double_click", "triple_click", "right_click", "middle_click", "left_click_drag", "mouse_move", "left_mouse_down", "scroll"].some(tool => grant.has(tool))) transportGrant.add("input_owner");
+      if (["type", "key", "hold_key", "left_click", "double_click", "triple_click", "right_click", "middle_click", "left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "scroll"].some(tool => grant.has(tool))) transportGrant.add("input_owner");
     }
     const identity = hostIdentity();
     const host = { publicKey: identity.publicKey, label: appHostLabel, persistent: identity.persistent };
@@ -438,12 +439,17 @@ export async function liveHelperHealth({ timeoutMs = 300 } = {}) {
 
 let lastLaunchAt = 0;
 
-/**
- * Decide how the local computer is driven this call: through the app when it
- * is running (or registered and launchable). macOS requires helper setup;
- * other platforms can run directly. Set CODEWHALE_CU_APP=off to force direct.
- */
-export async function ensureApp({ launch = true } = {}) {
+function savedControlMode() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(stateDir(), "control.json"), "utf8"));
+    if (saved?.mode === "ready") return null;
+    return saved?.mode === "paused" ? "paused" : "stopped";
+  } catch (error) {
+    return error?.code === "ENOENT" ? null : "stopped";
+  }
+}
+
+export async function ensureApp({ launch = true, allowDirectFallback = true } = {}) {
   if (process.env.CODEWHALE_CU_APP === "off") return { via: "direct", reason: "CODEWHALE_CU_APP=off" };
   let app = await hello();
   throwIfAborted();
@@ -451,8 +457,12 @@ export async function ensureApp({ launch = true } = {}) {
   if (app) return { via: "app", app };
   const reg = readRegistration();
   if (reg?.managed?.update) throw Object.assign(new ExecError("The containing desktop must complete or recover its pending Computer Use update"), { code: "managed_update_pending" });
+  const canFallback = !isStrict() && allowDirectFallback;
   if (!reg) {
-    if (process.platform === "darwin") {
+    if (!allowDirectFallback) {
+      throw Object.assign(new ExecError(`${APP_NAME} disconnected during this session. Reopen it and start a new session before retrying.`), { code: "app_unavailable" });
+    }
+    if (!canFallback && process.platform === "darwin") {
       const health = setupRequiredHealth();
       throw Object.assign(new ExecError(`${health.reason}. ${health.repair} Then retry; its native approval and Pause/Stop controls must be available before computer access.`), { code: health.code, repair: health.repair });
     }
@@ -460,10 +470,20 @@ export async function ensureApp({ launch = true } = {}) {
   }
   const missingHelper = helperHealth(reg);
   if (missingHelper?.code === "app_missing") {
-    throw Object.assign(new ExecError(`${missingHelper.reason}. ${missingHelper.repair}`), { code: missingHelper.code, repair: missingHelper.repair });
+    if (!canFallback) {
+      throw Object.assign(new ExecError(`${missingHelper.reason}. ${missingHelper.repair}`), { code: missingHelper.code, repair: missingHelper.repair });
+    }
+    return { via: "direct", reason: `${missingHelper.reason}. Running directly with this host's OS permissions.` };
+  }
+  const stoppedMode = savedControlMode();
+  if (stoppedMode) {
+    throw Object.assign(new ExecError(`Computer Use is ${stoppedMode} by the user. Resume it in ${APP_NAME} before retrying.`), { code: `control_${stoppedMode}` });
   }
   if (!launch || Date.now() - lastLaunchAt < 15_000) {
-    throw Object.assign(new ExecError(`${APP_NAME} is installed but not responding. Open it from Applications and retry; its controls must remain in charge of input.`), { code: "app_unavailable" });
+    if (!canFallback) {
+      throw Object.assign(new ExecError(`${APP_NAME} is installed but not responding. Open it from Applications and retry; its controls must remain in charge of input.`), { code: "app_unavailable" });
+    }
+    return { via: "direct", reason: `${APP_NAME} is not responding. Running directly with this host's OS permissions.` };
   }
   lastLaunchAt = Date.now();
   launchApp(reg);
@@ -474,5 +494,8 @@ export async function ensureApp({ launch = true } = {}) {
     throwIfAborted();
     if (app) return { via: "app", app, launched: true };
   }
-  throw Object.assign(new ExecError(`${APP_NAME} did not answer within 8s. Open it from Applications and check its status before retrying.`), { code: "app_unavailable" });
+  if (!canFallback) {
+    throw Object.assign(new ExecError(`${APP_NAME} did not answer within 8s. Open it from Applications and check its status before retrying.`), { code: "app_unavailable" });
+  }
+  return { via: "direct", reason: `${APP_NAME} did not answer within 8s. Running directly with this host's OS permissions.` };
 }

@@ -11,20 +11,24 @@ import { run, runOk, runInputLease, ExecError, have, trim, withSignal } from "..
 import { safeRemotePath, b64, localExec, hdcExec, executorFor } from "../src/transport.mjs";
 import { appRequest, appSessionRequest, ensureApp, helperHealth, liveHelperHealth, writeRegistration, setAppHostIdentity } from "../src/app-socket.mjs";
 
-test("a missing helper gives a setup or repair path without falling back to macOS host input",async t=>{
+test("a missing helper falls back to direct in standard mode and refuses in strict mode",async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),"cu-missing-app-"));
-  const keys=["CODEWHALE_CU_STATE_DIR","CODEWHALE_CU_APP_SOCKET","CODEWHALE_CU_APP"];
+  const keys=["CODEWHALE_CU_STATE_DIR","CODEWHALE_CU_APP_SOCKET","CODEWHALE_CU_APP","CODEWHALE_CU_APPROVAL"];
   const previous=keys.map(key=>process.env[key]);
   process.env.CODEWHALE_CU_STATE_DIR=directory;
-  delete process.env.CODEWHALE_CU_APP_SOCKET; delete process.env.CODEWHALE_CU_APP;
+  delete process.env.CODEWHALE_CU_APP_SOCKET; delete process.env.CODEWHALE_CU_APP; delete process.env.CODEWHALE_CU_APPROVAL;
   t.after(()=>{
     keys.forEach((key,index)=>{if(previous[index]===undefined) delete process.env[key]; else process.env[key]=previous[index];});
     fs.rmSync(directory,{recursive:true,force:true});
   });
+  assert.equal((await ensureApp({launch:false})).via,"direct");
+  writeRegistration({path:path.join(directory,"missing.app"),launch:["must-not-launch"]});
+  assert.equal((await ensureApp({launch:false})).via,"direct");
+  process.env.CODEWHALE_CU_APPROVAL="strict";
+  await assert.rejects(ensureApp({launch:false}),error=>error.code==="app_missing"&&/Reinstall/.test(error.message)&&/app\.json/.test(error.message));
+  fs.rmSync(path.join(directory,"app.json"),{force:true});
   if(process.platform==="darwin") await assert.rejects(ensureApp({launch:false}),error=>error.code==="app_setup_required"&&/https:\/\/codewhale.net\/computer-use/.test(error.message));
   else assert.equal((await ensureApp({launch:false})).via,"direct");
-  writeRegistration({path:path.join(directory,"missing.app"),launch:["must-not-launch"]});
-  await assert.rejects(ensureApp({launch:false}),error=>error.code==="app_missing"&&/Reinstall/.test(error.message)&&/app\.json/.test(error.message));
 });
 
 test("macOS refuses a helper that lacks the background-control contract before any input", {skip:process.platform!=="darwin"}, async t => {
@@ -284,10 +288,10 @@ test("helper authentication precedes actions and only a written action failure h
   await assert.rejects(appRequest({tool:"left_click",args:{}},{timeoutMs:1_000,signal:null}),error=>error.code==="app_unavailable"&&error.requestDispatched===undefined);
 });
 
-test("a registered helper that is gone is reported as needing repair at initialize and on every refusal",async t=>{
+test("a registered helper that is gone is reported as needing repair at initialize and refused in strict mode",async t=>{
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),"cu-health-"));
   t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
-  const env={...process.env,CODEWHALE_CU_STATE_DIR:directory,CODEWHALE_CU_APP_SOCKET:path.join(directory,"app.sock")};
+  const env={...process.env,CODEWHALE_CU_STATE_DIR:directory,CODEWHALE_CU_APP_SOCKET:path.join(directory,"app.sock"),CODEWHALE_CU_APPROVAL:"strict"};
   delete env.CODEWHALE_CU_APP;
   fs.writeFileSync(path.join(directory,"app.json"),JSON.stringify({path:path.join(directory,"Codewhale Computer Use.app")}));
   const server=spawn(process.execPath,[path.join(import.meta.dirname,"..","mcp","server.mjs")],{env,stdio:["pipe","pipe","ignore"]});

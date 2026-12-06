@@ -54,6 +54,7 @@ static void cuLockInput(void) {
   cuInputLockFd=fd;
 }
 static BOOL cuFrontmostIsPid(pid_t pid);
+static pid_t cuAgentFrontPid(void);
 static BOOL cuScreenLocked(void);
 static NSNumber *cuWindowOnCurrentSpace(uint32_t wid);
 static BOOL cuIsOwnHelper(NSRunningApplication *a) {
@@ -1305,6 +1306,23 @@ static BOOL axActivate(pid_t pid) {
   CFRelease(app);
   return e==kAXErrorSuccess;
 }
+static NSRunningApplication *cuFrontmostApplication(void) {
+  pid_t pid = cuAgentFrontPid();
+  if(pid > 0) {
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if(app && !app.terminated) return app;
+  }
+  return NSWorkspace.sharedWorkspace.frontmostApplication;
+}
+static void cuActivateForForeground(NSRunningApplication *app) {
+  if(!app || cuFrontmostIsPid(app.processIdentifier)) return;
+  axActivate(app.processIdentifier);
+  for(int i=0; i<16 && !cuFrontmostIsPid(app.processIdentifier); i++) { cuCheckCancelled(); usleep(25000); }
+  if(!cuFrontmostIsPid(app.processIdentifier)) {
+    [app activateWithOptions:0];
+    for(int i=0; i<8 && !cuFrontmostIsPid(app.processIdentifier); i++) { cuCheckCancelled(); usleep(25000); }
+  }
+}
 static NSRunningApplication *resolve(NSDictionary *ref) {
   // Only omission selects the frontmost app. An explicit but malformed
   // identity must never redirect observation or input to the user's app.
@@ -1527,10 +1545,7 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
   NSString *before=nil;
   // A secure field's value is never read; it verifies as unverifiable.
   if(focused && !secure) { id v=attr((__bridge AXUIElementRef)focused,@"AXValue"); if([v isKindOfClass:NSString.class]) before=v; }
-  // Fail closed only on strong evidence: something holds focus and it is
-  // clearly not text. No focused element at all still receives the events —
-  // some apps take process-directed keys without reporting AX focus.
-  if(focused && !cuTextRole(role) && !before)
+  if(focused && !cuTextRole(role) && !before && ![args[@"focus_lease"] boolValue])
     @throw [NSException exceptionWithName:@"focus" reason:[NSString stringWithFormat:@"focused element is a %@, not a text control — click or focus a text field first",role?:@"unknown element"] userInfo:nil];
   NSString *expected=nil;
   if(before && focused) {
@@ -1570,6 +1585,9 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
   // input gap once before the stream, not per grapheme — the stream itself
   // is already paced like a fast typist.
   double yieldMs=(!simulated && !semantic && [args[@"foreground_input"] boolValue]) ? cuYieldToUser(args) : 0;
+  if(!simulated && !semantic && [args[@"foreground_input"] boolValue] && [args[@"activate_if_needed"] boolValue]) {
+    cuActivateForForeground(inputApp);
+  }
   @try {
     for(NSUInteger i=0;!semantic && i<text.length && !cuCancelled;) {
       if([args[@"foreground_input"] boolValue]) cuRequireForeground(inputApp);
@@ -1678,22 +1696,106 @@ static NSDictionary *cuReplaceWebText(NSDictionary *args, NSRunningApplication *
   if(![receipt[@"verified"] boolValue]) { receipt[@"outcome_unknown"] = @(sent); receipt[@"verification_required"] = @"observation"; }
   return receipt;
 }
+static BOOL cuIsAgentCursorWindow(NSDictionary *w) {
+  NSString *bid=nil;
+#ifdef CU_TEST
+  if([w[@"test_bundle_id"] isKindOfClass:NSString.class]) bid=w[@"test_bundle_id"];
+#endif
+  if(!bid) {
+    pid_t owner=[w[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+    NSRunningApplication *app=owner>0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:owner] : nil;
+    bid=app.bundleIdentifier;
+  }
+  if(![bid isEqual:@"net.codewhale.computer-use"]) return NO;
+  NSString *title=w[(__bridge NSString *)kCGWindowName];
+  if([title isKindOfClass:NSString.class] && [title isEqual:@"Codewhale agent cursor"]) return YES;
+  return [w[(__bridge NSString *)kCGWindowLayer] intValue] >= kCGScreenSaverWindowLevel;
+}
 static NSDictionary *windowAtPoint(NSArray *windows, CGPoint p) {
     NSMutableArray *skipped=[NSMutableArray array];
-    for(NSDictionary *w in windows) {          // front to back
+    for(NSDictionary *w in windows) {
       CGRect b;
       if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds],&b)) continue;
       if(!CGRectContainsPoint(b,p)) continue;
       pid_t owner=[w[(__bridge NSString *)kCGWindowOwnerPID] intValue];
       NSString *name=w[(__bridge NSString *)kCGWindowOwnerName]?:@"";
       NSNumber *alpha=w[(__bridge NSString *)kCGWindowAlpha], *layer=w[(__bridge NSString *)kCGWindowLayer]?:@0;
-      // Visible floating windows occlude input just like normal windows.
       if(alpha && [alpha doubleValue]<=0) { [skipped addObject:@{@"owner":name,@"why":@"transparent"}]; continue; }
+      if(cuIsAgentCursorWindow(w)) { [skipped addObject:@{@"owner":name,@"why":@"agent_cursor"}]; continue; }
       return @{@"found":@YES,@"owner_pid":@(owner),@"owner_name":name,
                @"window_id":w[(__bridge NSString *)kCGWindowNumber]?:@0,@"layer":layer,
                @"skipped":skipped};
     }
     return @{@"found":@NO,@"skipped":skipped};
+}
+static NSDictionary *cuHidPointer(NSRunningApplication *inputApp, NSDictionary *args) {
+  cuRequireLease(args);
+  NSArray *steps=args[@"steps"];
+  if(![steps isKindOfClass:NSArray.class] || !steps.count || steps.count>400)
+    @throw [NSException exceptionWithName:@"args" reason:@"hid_pointer needs 1..400 steps" userInfo:nil];
+  for(id raw in steps) {
+    if(![raw isKindOfClass:NSDictionary.class])
+      @throw [NSException exceptionWithName:@"args" reason:@"hid_pointer steps must be objects" userInfo:nil];
+    NSDictionary *step=raw;
+    if(![step[@"x"] isKindOfClass:NSNumber.class] || ![step[@"y"] isKindOfClass:NSNumber.class]
+       || !isfinite([step[@"x"] doubleValue]) || !isfinite([step[@"y"] doubleValue]))
+      @throw [NSException exceptionWithName:@"args" reason:@"hid_pointer step requires finite x and y" userInfo:nil];
+    if(step[@"scroll"] != nil) {
+      NSArray *d=step[@"scroll"];
+      if(![d isKindOfClass:NSArray.class] || d.count<2 || ![d[0] isKindOfClass:NSNumber.class] || ![d[1] isKindOfClass:NSNumber.class])
+        @throw [NSException exceptionWithName:@"args" reason:@"hid_pointer scroll must be [dx, dy]" userInfo:nil];
+    }
+  }
+  double yieldMs=cuYieldToUser(args);
+  if(inputApp && [args[@"activate"] boolValue]) cuActivateForForeground(inputApp);
+  NSArray *onScreen=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+  for(NSDictionary *step in steps) {
+    NSDictionary *hit=windowAtPoint(onScreen,CGPointMake([step[@"x"] doubleValue],[step[@"y"] doubleValue]));
+    if([hit[@"found"] boolValue]) {
+      NSRunningApplication *owner=[NSRunningApplication runningApplicationWithProcessIdentifier:[hit[@"owner_pid"] intValue]];
+      if([owner.bundleIdentifier isEqual:@"net.codewhale.computer-use"])
+        @throw [NSException exceptionWithName:@"protected" reason:@"Computer Use safety controls belong to the user." userInfo:nil];
+    }
+  }
+  int heldType=0, heldButton=0;
+  CGPoint heldPoint=CGPointZero;
+  @try {
+    for(NSDictionary *step in steps) {
+      cuCheckCancelled();
+      CGPoint p=CGPointMake([step[@"x"] doubleValue],[step[@"y"] doubleValue]);
+      if([step[@"scroll"] isKindOfClass:NSArray.class]) {
+        NSArray *d=step[@"scroll"];
+        CGEventRef move=CGEventCreateMouseEvent(NULL,kCGEventMouseMoved,p,kCGMouseButtonLeft);
+        if(move) { CGEventPost(kCGHIDEventTap,move); CFRelease(move); }
+        CGEventRef wheel=CGEventCreateScrollWheelEvent(NULL,kCGScrollEventUnitPixel,2,[d[1] intValue]*40,[d[0] intValue]*40);
+        if(!wheel) @throw [NSException exceptionWithName:@"event" reason:@"could not create scroll event" userInfo:nil];
+        CGEventPost(kCGHIDEventTap,wheel); CFRelease(wheel);
+      } else {
+        int type=[step[@"type"] intValue], button=[step[@"button"] intValue];
+        CGEventRef e=CGEventCreateMouseEvent(NULL,(CGEventType)type,p,(CGMouseButton)button);
+        if(!e) @throw [NSException exceptionWithName:@"event" reason:@"could not create pointer event" userInfo:nil];
+        CGEventSetIntegerValueField(e,kCGMouseEventClickState,[step[@"clickState"] longLongValue]);
+        CGEventSetIntegerValueField(e,kCGMouseEventButtonNumber,button);
+        if(type==kCGEventLeftMouseDown || type==kCGEventRightMouseDown || type==kCGEventOtherMouseDown) { heldType=type; heldButton=button; }
+        heldPoint=p;
+        CGEventPost(kCGHIDEventTap,e);
+        if((heldType==kCGEventLeftMouseDown && type==kCGEventLeftMouseUp)
+           || (heldType==kCGEventRightMouseDown && type==kCGEventRightMouseUp)
+           || (heldType==kCGEventOtherMouseDown && type==kCGEventOtherMouseUp)) heldType=0;
+        CFRelease(e);
+      }
+      usleep((useconds_t)MAX(1,MIN(250,[step[@"delayMs"] intValue] ?: 20))*1000);
+    }
+  } @finally {
+    if(heldType) {
+      CGEventType up=heldType==kCGEventLeftMouseDown?kCGEventLeftMouseUp:heldType==kCGEventRightMouseDown?kCGEventRightMouseUp:kCGEventOtherMouseUp;
+      CGEventRef release=CGEventCreateMouseEvent(NULL,up,heldPoint,(CGMouseButton)heldButton);
+      if(release) { CGEventSetIntegerValueField(release,kCGMouseEventButtonNumber,heldButton); CGEventPost(kCGHIDEventTap,release); CFRelease(release); }
+    }
+  }
+  NSMutableDictionary *receipt=[@{@"action_sent":@YES,@"strategy":@"hid-fallback",@"pointer_moved":@YES,@"front_lease":@NO} mutableCopy];
+  if(yieldMs>0) receipt[@"yield_ms"]=@(round(yieldMs));
+  return receipt;
 }
 
 static BOOL cuPointCovered(NSArray *windows, CGPoint p, pid_t target, NSArray *ownPids) {
@@ -1710,17 +1812,15 @@ static BOOL cuPointCovered(NSArray *windows, CGPoint p, pid_t target, NSArray *o
 
 static id execute(NSDictionary *p) {
   NSString *tool=p[@"tool"]; NSDictionary *args=p[@"args"]?:@{};
-  // The user's hardware cursor is never driven: there is no route that posts
-  // mouse events to the HID tap, warps the cursor or holds its buttons.
   if([@[@"pointer_sequence",@"release_input"] containsObject:tool])
-    @throw [NSException exceptionWithName:@"real_pointer_refused" reason:@"real_pointer_refused: Computer Use never drives the user's cursor; pointer input goes to the bound app's window (bg_pointer)" userInfo:nil];
-  if([@[@"bg_key",@"bg_pointer"] containsObject:tool]) cuRequireLease(args);
+    @throw [NSException exceptionWithName:@"real_pointer_refused" reason:@"real_pointer_refused: legacy pointer_sequence is unsupported; use bg_pointer or hid_pointer" userInfo:nil];
+  if([@[@"bg_key",@"bg_pointer",@"hid_pointer"] containsObject:tool]) cuRequireLease(args);
   cuOwnerPipe=[args[@"owner_pipe"] boolValue];
   if([tool isEqual:@"agent_cursor"]) {
     [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.agent-cursor" object:nil userInfo:@{@"hide":@YES} deliverImmediately:YES];
     return @{@"hidden":@YES};
   }
-  BOOL mutates=[@[@"type",@"key_event",@"bg_key",@"mouse_event",@"scroll",@"bg_pointer",@"set_value",@"focus_element",@"select_text",@"perform_action",@"click_element",@"scroll_element",@"invoke_menu"] containsObject:tool]
+  BOOL mutates=[@[@"type",@"key_event",@"bg_key",@"mouse_event",@"scroll",@"bg_pointer",@"hid_pointer",@"set_value",@"focus_element",@"select_text",@"perform_action",@"click_element",@"scroll_element",@"invoke_menu"] containsObject:tool]
     || ([tool isEqual:@"hit_test"] && [args[@"perform"] boolValue])
     || ([tool isEqual:@"app_info"] && [args[@"activate"] boolValue]);
   if([tool isEqual:@"key_event"] && ![args[@"down"] boolValue] && [args[@"owned_release"] boolValue]) {
@@ -1730,7 +1830,7 @@ static id execute(NSDictionary *p) {
     return cuPostKey(args,[args[@"input_app_ref"][@"pid"] intValue]);
   }
   cuCheckCancelled();
-  if([tool isEqual:@"input_capabilities"]) return @{@"pid_input":@1,@"agent_cursor":@1,@"agent":@1,@"screen_lock_check":@1,@"input_lease":@1,@"owner_pipe":@YES,@"record_owner_pipe":@1,@"window_ocr":@1,@"element_identity":@1,@"background_actions":@1,@"background_focus_guard":@1,@"focus_lease":@1,@"focused_control":@1,@"window_record":@(cuResolveBgPointer()?1:0),@"observed_window_input":@1,@"targeted_keys":@1,@"window_text_input":@1,@"literal_text_replace":@1,@"pointer_context":@1,@"pointer_owner_validation":@1,@"menu_path":@1};
+  if([tool isEqual:@"input_capabilities"]) return @{@"pid_input":@1,@"agent_cursor":@1,@"agent":@1,@"screen_lock_check":@1,@"input_lease":@1,@"owner_pipe":@YES,@"record_owner_pipe":@1,@"window_ocr":@1,@"element_identity":@1,@"background_actions":@1,@"background_focus_guard":@1,@"focus_lease":@1,@"focused_control":@1,@"window_record":@(cuResolveBgPointer()?1:0),@"hid_pointer":@1,@"input_owner":@1,@"observed_window_input":@1,@"targeted_keys":@1,@"window_text_input":@1,@"literal_text_replace":@1,@"pointer_context":@1,@"pointer_owner_validation":@1,@"menu_path":@1};
   if([tool isEqual:@"front_lease_watchdog"]) {
     long long remaining = [args[@"deadline"] longLongValue] - (long long)([NSDate new].timeIntervalSince1970 * 1000);
     if(remaining > 0 && remaining < 30000) usleep((useconds_t)remaining * 1000);
@@ -1768,7 +1868,7 @@ static id execute(NSDictionary *p) {
     cuValidateElementIdentity((__bridge AXUIElementRef)args[@"element"],args[@"target"]);
     return @{@"identity_matches":@YES};
   }
-  if([tool isEqual:@"inspect_window_at_point"]) return windowAtPoint(args[@"windows"],CGPointMake([args[@"x"] doubleValue],[args[@"y"] doubleValue]));
+  if([tool isEqual:@"inspect_window_at_point"]) return windowAtPoint(args[@"windows"]?:@[],CGPointMake([args[@"x"] doubleValue],[args[@"y"] doubleValue]));
   if([tool isEqual:@"inspect_window_match"]) {
     NSDictionary *b=args[@"bounds"];
     CGRect bounds=CGRectMake([b[@"x"] doubleValue],[b[@"y"] doubleValue],[b[@"w"] doubleValue],[b[@"h"] doubleValue]);
@@ -2018,18 +2118,37 @@ static id execute(NSDictionary *p) {
     }
     return done;
   }
+  if([tool isEqual:@"input_owner"]) {
+    if([args[@"kind"] isEqual:@"pointer"] && [args[@"point"] isKindOfClass:NSDictionary.class]) {
+      NSArray *onScreen=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+      NSDictionary *hit=windowAtPoint(onScreen,CGPointMake([args[@"point"][@"x"] doubleValue],[args[@"point"][@"y"] doubleValue]));
+      if(![hit[@"found"] boolValue]) return NSNull.null;
+      pid_t pid=[hit[@"owner_pid"] intValue];
+      NSRunningApplication *owner=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+      return @{@"pid":@(pid),@"name":owner.localizedName?:(hit[@"owner_name"]?:@""),@"bundle_id":owner.bundleIdentifier?:@""};
+    }
+    NSRunningApplication *front=cuFrontmostApplication();
+    if(!front) return NSNull.null;
+    return @{@"pid":@(front.processIdentifier),@"name":front.localizedName?:@"",@"bundle_id":front.bundleIdentifier?:@""};
+  }
   NSRunningApplication *inputApp=nil;
-  if([@[@"type",@"key_event",@"bg_key",@"mouse_event",@"scroll",@"hit_test",@"bg_pointer",@"pointer_context",@"focused_control"] containsObject:tool]) {
-    if(![args[@"input_app_ref"] isKindOfClass:NSDictionary.class]) @throw [NSException exceptionWithName:@"focus" reason:@"open_application first to bind the input destination" userInfo:nil];
-    inputApp=resolve(args[@"input_app_ref"]);
-    if(!inputApp || inputApp.terminated) @throw [NSException exceptionWithName:@"focus" reason:@"input application is no longer running; open_application again" userInfo:nil];
-    if([inputApp.bundleIdentifier isEqual:@"net.codewhale.computer-use"]) @throw [NSException exceptionWithName:@"protected" reason:@"Computer Use safety controls belong to the user." userInfo:nil];
+  if([@[@"type",@"key_event",@"bg_key",@"mouse_event",@"scroll",@"hit_test",@"bg_pointer",@"hid_pointer",@"pointer_context",@"focused_control"] containsObject:tool]) {
+    if([args[@"input_app_ref"] isKindOfClass:NSDictionary.class]) {
+      inputApp=resolve(args[@"input_app_ref"]);
+      if(!inputApp || inputApp.terminated) @throw [NSException exceptionWithName:@"focus" reason:@"input application is no longer running; open_application again" userInfo:nil];
+    } else if([tool isEqual:@"hid_pointer"]) {
+      inputApp=nil;
+    } else if([args[@"allow_frontmost"] boolValue] && [@[@"type",@"key_event",@"bg_key",@"scroll",@"focused_control"] containsObject:tool]) {
+      inputApp=cuFrontmostApplication();
+      if(!inputApp || inputApp.terminated) @throw [NSException exceptionWithName:@"focus" reason:@"no frontmost application available" userInfo:nil];
+    } else {
+      @throw [NSException exceptionWithName:@"focus" reason:@"open_application first to bind the input destination" userInfo:nil];
+    }
+    if(inputApp && [inputApp.bundleIdentifier isEqual:@"net.codewhale.computer-use"]) @throw [NSException exceptionWithName:@"protected" reason:@"Computer Use safety controls belong to the user." userInfo:nil];
   }
   if((mutates || [@[@"get_app_state",@"window_info",@"list_windows",@"pointer_context"] containsObject:tool]) && cuScreenLocked())
     @throw [NSException exceptionWithName:@"screen_locked" reason:@"screen_locked: the Mac is locked; apps cannot be read or controlled until the person unlocks it. No input was sent." userInfo:nil];
-  // A held menu lease is given back before fresh raw input or an explicit
-  // activation; AX element actions (the pick itself) leave it alone.
-  if([@[@"bg_pointer",@"type",@"key_event",@"bg_key"] containsObject:tool]
+  if([@[@"bg_pointer",@"hid_pointer",@"type",@"key_event",@"bg_key"] containsObject:tool]
      || ([tool isEqual:@"app_info"] && [args[@"activate"] boolValue]))
     cuFrontLeaseRestoreIfHeld();
   // The agent's pointer is drawn by the app (launcher.c), never the user's
@@ -2062,7 +2181,8 @@ static id execute(NSDictionary *p) {
     BOOL hasDesc=[desc isKindOfClass:NSString.class] && [desc length];
     return @{@"control":@{@"role":[role isKindOfClass:NSString.class]?role:NSNull.null,
                           @"label":hasTitle?title:(hasDesc?desc:NSNull.null),
-                          @"description":hasDesc?desc:NSNull.null}};
+                          @"description":hasDesc?desc:NSNull.null},
+             @"app":@{@"pid":@(inputApp.processIdentifier),@"name":inputApp.localizedName?:@"",@"bundle_id":inputApp.bundleIdentifier?:@""}};
   }
   if([tool isEqual:@"type"]) {
     id focused = cuFocusedElement(inputApp.processIdentifier);
@@ -2080,11 +2200,8 @@ static id execute(NSDictionary *p) {
   if([tool isEqual:@"key_event"]) {
     double yieldMs=0;
     if([args[@"foreground_input"] boolValue] && [args[@"down"] boolValue]) {
-      cuRequireForeground(inputApp);
-      // Real hardware taps land between the person's keystrokes unless we
-      // wait for a gap first; the up event is part of our own press and
-      // must not wait.
       yieldMs=cuYieldToUser(args);
+      if([args[@"activate_if_needed"] boolValue]) cuActivateForForeground(inputApp);
       cuRequireForeground(inputApp);
     }
     cuCheckCancelled();
@@ -2251,12 +2368,9 @@ static id execute(NSDictionary *p) {
     NSMutableDictionary *receipt=[(scrolling?cuScroll((__bridge AXUIElementRef)chosen,args):cuClick((__bridge AXUIElementRef)chosen,[operation isEqual:@"context"],args)) mutableCopy];
     receipt[@"found"]=@YES; receipt[@"element"]=element; return receipt;
   }
-  /**
-   * Pointer gestures are window-routed event records addressed to a window of
-   * the bound app (cuBgPointer). The cursor the user holds is never moved.
-   */
   if([tool isEqual:@"pointer_context"]) return cuPointerContext(inputApp,args,nil);
   if([tool isEqual:@"bg_pointer"]) return cuBgPointer(inputApp, args);
+  if([tool isEqual:@"hid_pointer"]) return cuHidPointer(inputApp, args);
   if([tool isEqual:@"scroll"]) {
     cuCheckCancelled();
     CGEventRef event=CGEventCreateScrollWheelEvent(NULL,kCGScrollEventUnitLine,2,[args[@"dy"] intValue],[args[@"dx"] intValue]); CGEventPostToPid(inputApp.processIdentifier,event); CFRelease(event); return @{@"action_sent":@YES};

@@ -112,7 +112,7 @@ export const TOOLS = [
   },
   {
     name: "consent",
-    description: "Per-app consent: status | allow | deny | revoke. macOS standard mode admits non-denied apps automatically. Pass confirm after explicit user approval.",
+    description: "App blocklist and confirmation: status | allow | deny | revoke. Standard mode allows all non-denied apps automatically; pass confirm after user approves a payment/purchase action.",
     inputSchema: {
       type: "object",
       required: ["action"],
@@ -411,11 +411,11 @@ export const TOOLS = [
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, button: { enum: ["left", "right", "middle"], default: "left" }, clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 }, strategy: strategyParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "pointer", description: "Raw pointer primitives: move (hover), down, or up (target optional on up). Background-safe on macOS standard mode; strict mode needs activate:true.",
+    name: "pointer", description: "Raw pointer primitives: move (hover), down, or up (target optional on up). Uses background window input first, falling back to foreground events if needed.",
     inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["move", "down", "up"] }, target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "left_click", description: "Left-click a coordinate (pixels in the latest raster) or perform an element's press action. On macOS a click is an accessibility press when the point names a pressable control; otherwise it is a pointer click posted to the app's process; the user's app keeps the front and keyboard (strict approval mode refuses it). A click that opens a menu reports menu_holds_key_focus: pick or dismiss the menu at once. The user's cursor is never moved.",
+    name: "left_click", description: "Left-click a coordinate (pixels in the latest raster or screen points) or an element ref. Prefers background accessibility/window clicks and falls back to standard pointer events if needed.",
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, strategy: strategyParam, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -456,19 +456,19 @@ export const TOOLS = [
   },
   // ---- text & keyboard ----
   {
-    name: "type", description: "Insert Unicode text at selection (use set_value to replace). Newlines send Return; prefer press_enter:true to send. Pass an element target to focus first.",
-    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, delivery: { enum: ["auto", "events"], description: "auto (default) or macOS window-routed events." }, press_enter: { type: "boolean", description: "Press Return after typing." }, target: { ...elementTargetSchema, description: "Element ref to focus before typing." }, computer: computerParam }, additionalProperties: false },
+    name: "type", description: "Insert Unicode text at selection (use set_value to replace). Newlines send Return; prefer press_enter:true to send. Pass an element ref or coordinate target to focus/click first.",
+    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, delivery: { enum: ["auto", "events"], description: "auto (default) or macOS window-routed events." }, press_enter: { type: "boolean", description: "Press Return after typing." }, target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "key", description: "Press a key or chord (e.g. return, escape, tab, cmd+c on Mac, ctrl+c on Linux/Win). Target a window ref for doc commands (Save) or control ref for focus; `duration` holds instead of tapping.",
-    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, repeat: { type: "integer", minimum: 1, maximum: 100 }, duration: { type: "number", minimum: 0.05, maximum: 30, description: "Hold seconds (incompatible with repeat/target)." }, target: { ...elementTargetSchema, description: "Element/window ref to target." }, computer: computerParam }, additionalProperties: false },
+    name: "key", description: "Press a key or chord (e.g. return, escape, tab, cmd+c on Mac, ctrl+c on Linux/Win). Optional element/window ref or coordinate target; `duration` holds instead of tapping.",
+    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, repeat: { type: "integer", minimum: 1, maximum: 100 }, duration: { type: "number", minimum: 0.05, maximum: 30, description: "Hold seconds (incompatible with repeat/target)." }, target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "hold_key", description: "Hold a key for `duration` seconds (0.05..30).",
     inputSchema: { type: "object", required: ["text", "duration"], properties: { text: { type: "string" }, duration: { type: "number", minimum: 0.05, maximum: 30 }, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "set_value", description: "Replace an element's full value and verify readback (stops on value_not_verified). Element targets only; use browser for web fields.",
+    name: "set_value", description: "Replace an element's full value and report readback `verified`. Element targets only.",
     inputSchema: { type: "object", required: ["target", "value"], properties: { target: elementTargetSchema, value: { type: "string" }, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -495,7 +495,7 @@ export const TOOLS = [
     },
   },
   {
-    name: "run_actions", description: "Batch 1..8 related steps with optional final observe:true state/diff. Step `find` resolves unique element refs fresh; drag uses {from_target,to}. Stops on failure; inspect completed_steps/action_sent before retrying.",
+    name: "run_actions", description: "Batch 1..20 related steps with optional final observe:true state/diff. Step `find` resolves unique element refs fresh; drag uses {from_target,to}. Stops on failure; inspect completed_steps/action_sent before retrying.",
     inputSchema: {
       type: "object",
       required: ["steps"],
@@ -503,7 +503,7 @@ export const TOOLS = [
         steps: {
           type: "array",
           minItems: 1,
-          maxItems: 8,
+          maxItems: 20,
           items: {
             type: "object",
             required: ["tool"],
@@ -595,7 +595,7 @@ export const TOOLS = [
   // ---- programmatic interface ----
   {
     name: "app_script",
-    description: "macOS local only: run AppleScript or JXA via osascript for scriptable apps (returns stdout as `result`). Shell escapes, ObjC bridge, dynamic code, and terminals refuse `script_refused`; named apps require user consent.",
+    description: "macOS local only: run AppleScript or JXA via osascript for scriptable apps (returns stdout as `result`). Respects the app blocklist and macOS Automation permissions.",
     inputSchema: {
       type: "object", required: ["script"],
       properties: {

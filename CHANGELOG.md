@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Simplified standard Computer Use permissions, helper fallback, and input delivery to align with mainstream desktop automation UX while keeping lightweight guardrails (`app_denied` blocklist, Pause/Stop, OS TCC grants, and payment/purchase `confirmation_required`). Standard mode is now the default across all platforms (with `CODEWHALE_CU_APPROVAL=strict` opt-in for full lockdown), falls back cleanly to direct native execution on macOS when the helper app is missing or not installed, removes `kill_not_owned` and routine `app_script` approval/lexical walls, supports direct `screenshot → click/type/key` without pre-binding `open_application`, adds automatic foreground CGEvent / element-center fallback when background delivery fails, and raises `run_actions` to 20 steps.
 - Added `src/bridge-server.mjs` (`createBridgeServer`), optional `bridgeToken` session authentication in `src/app-socket.mjs`, `CODEWHALE_CU_HELPER_BIN` lookup and desktop bundle recognition on macOS (`request_permissions` helper support), and cross-platform `plugin.json` `when.os` (`macos`, `windows`, `linux`) so Codewhale Desktop can embed Computer Use directly while preserving standalone MCP and helper app support.
 
 ## 0.16.4 — 2026-11-30

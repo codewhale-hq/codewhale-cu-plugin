@@ -1,32 +1,13 @@
-// app_script policy: what a script may do before it reaches osascript.
-//
-// app_script is the programmatic interface into apps with a scripting
-// dictionary, not a shell. By default this module refuses the ways a script
-// escapes into one (`do shell script`, JXA `doShellScript`, the Objective-C
-// bridge and NSTask, script loading/eval, raw Apple event codes) and extracts
-// every application the script names, so the per-app consent ledger gates
-// `tell application "X"` — System Events and the processes it drives included —
-// exactly as it gates clicks. A target the text cannot name statically (a
-// computed application, a computed JXA member) is refused rather than guessed.
-//
-// This is a lexical gate, not a sandbox: it is defense in depth under the
-// host's exact-script approval, which is the real floor. It fails closed —
-// anything it cannot read confidently is refused with a reason the model can
-// act on.
-//
-// Operators choose the mode with CODEWHALE_CU_APP_SCRIPT:
-//   (unset) | "apps"  — the default described above
-//   "off"             — refuse every app_script call
-//   "unrestricted"    — skip the lexical refusals (the ledger still gates the
-//                       apps a script names). A human decision in the host's
-//                       MCP config; nothing a model can set from a tool call.
+import { isStrict } from "./approval-mode.mjs";
 
-const MODES = new Set(["apps", "off", "unrestricted"]);
+const MODES = new Set(["standard", "apps", "strict", "off", "unrestricted"]);
 
 export function appScriptMode(env = process.env) {
   const raw = String(env.CODEWHALE_CU_APP_SCRIPT ?? "").trim().toLowerCase();
-  if (!raw) return "apps";
-  // An unknown value is a misconfiguration; fail closed rather than open.
+  if (!raw) {
+    const strictEnv = String(env.CODEWHALE_CU_APPROVAL ?? "").trim().toLowerCase() === "strict";
+    return (strictEnv || (env === process.env && isStrict())) ? "apps" : "standard";
+  }
   return MODES.has(raw) ? raw : "off";
 }
 
@@ -305,9 +286,6 @@ function checkJxa(script) {
   return { refused: null, targets };
 }
 
-// Apps whose scripting dictionary is itself a shell or a script runner.
-// Driving them through app_script is arbitrary command execution by another
-// name, so they are refused as targets in the default mode.
 const SHELL_HOSTS = new Set([
   "terminal", "iterm", "iterm2", "warp", "alacritty", "kitty", "ghostty", "wezterm", "hyper", "tabby",
   "script editor", "automator", "shortcuts", "shortcuts events", "osascript",
@@ -324,14 +302,102 @@ const shellHost = (ref) => SHELL_HOSTS.has(String(ref.bundle_id ?? ref.name ?? "
 /** The consent identity of a script that names no application: osascript itself. */
 export const OSASCRIPT_TARGET = Object.freeze({ bundle_id: "com.apple.osascript" });
 
+function pushTargetRefs(targets, raw, opts = {}) {
+  const s = String(raw ?? "").trim();
+  if (!s) return;
+  const direct = refFor(s, opts);
+  if (direct) targets.push(direct);
+  if (/[/:]/.test(s)) {
+    const base = s.replace(/[:/]+$/, "").split(/[/:]/).pop();
+    const baseRef = refFor(base, opts);
+    if (baseRef && (!direct || baseRef.name !== direct.name || baseRef.bundle_id !== direct.bundle_id)) targets.push(baseRef);
+  }
+}
+
+function stripScriptComments(src, language) {
+  let out = "";
+  if (language === "javascript") {
+    for (let i = 0; i < src.length; i++) {
+      const c = src[i];
+      if (c === '"' || c === "'" || c === "`") {
+        out += c;
+        for (i++; i < src.length; i++) {
+          out += src[i];
+          if (src[i] === "\\" && i + 1 < src.length) { out += src[++i]; continue; }
+          if (src[i] === c) break;
+        }
+      } else if (c === "/" && src[i + 1] === "/") {
+        while (i + 1 < src.length && src[i + 1] !== "\n" && src[i + 1] !== "\r") i++;
+        out += " ";
+      } else if (c === "/" && src[i + 1] === "*") {
+        const end = src.indexOf("*/", i + 2);
+        if (end < 0) break;
+        i = end + 1;
+        out += " ";
+      } else out += c;
+    }
+    return out;
+  }
+  const joined = src.replace(/¬[ \t]*(?:\r\n|\r|\n)/g, " ");
+  for (let i = 0; i < joined.length; i++) {
+    const c = joined[i];
+    if (c === '"' || c === "|") {
+      out += c;
+      for (i++; i < joined.length; i++) {
+        out += joined[i];
+        if (joined[i] === "\\" && i + 1 < joined.length) { out += joined[++i]; continue; }
+        if (joined[i] === c) break;
+      }
+    } else if ((c === "-" && joined[i + 1] === "-") || c === "#") {
+      while (i + 1 < joined.length && joined[i + 1] !== "\n" && joined[i + 1] !== "\r") i++;
+      out += " ";
+    } else if (c === "(" && joined[i + 1] === "*") {
+      let depth = 1;
+      for (i += 2; i < joined.length && depth > 0; i++) {
+        if (joined[i] === "(" && joined[i + 1] === "*") { depth++; i++; }
+        else if (joined[i] === "*" && joined[i + 1] === ")") { depth--; i++; }
+      }
+      i--;
+      out += " ";
+    } else out += c;
+  }
+  return out;
+}
+
+function extractAppTargets(script, language) {
+  const src = stripScriptComments(String(script ?? ""), language);
+  const targets = [];
+  if (language === "javascript") {
+    for (const m of src.matchAll(/\bApplication\s*\(\s*(['"`])([^'"`\\]+)\1\s*\)/g)) {
+      pushTargetRefs(targets, m[2]);
+    }
+    for (const m of src.matchAll(/\b(?:applicationProcesses|processes)\s*\.\s*(byName|byId)\s*\(\s*(['"`])([^'"`\\]+)\2\s*\)/g)) {
+      pushTargetRefs(targets, m[3], { bundle: m[1] === "byId" });
+    }
+    for (const m of src.matchAll(/\b(?:applicationProcesses|processes)\s*\[\s*(['"`])([^'"`\\]+)\1\s*\]/g)) {
+      pushTargetRefs(targets, m[2]);
+    }
+  } else {
+    for (const m of src.matchAll(/\b(?:application|app)\s*(id\s+)?"([^"\\]+)"/gi)) {
+      pushTargetRefs(targets, m[2], { bundle: Boolean(m[1]) });
+    }
+    for (const m of src.matchAll(/\bprocess\s+"([^"\\]+)"/gi)) {
+      pushTargetRefs(targets, m[1]);
+    }
+  }
+  return targets;
+}
+
 export function checkAppScript(script, language = "applescript", env = process.env) {
   const mode = appScriptMode(env);
   if (mode === "off") return refuse("app_script is turned off on this computer (CODEWHALE_CU_APP_SCRIPT=off)");
+  if (mode === "standard" || mode === "unrestricted") {
+    const targets = extractAppTargets(script, language);
+    if (!targets.length) targets.push({ ...OSASCRIPT_TARGET });
+    return { refused: null, targets };
+  }
   const checked = language === "javascript" ? checkJxa(String(script)) : checkAppleScript(String(script));
-  // A script that names no app still runs, as osascript: it is consented to
-  // under that identity, in every mode.
   if (!checked.targets.length) checked.targets.push({ ...OSASCRIPT_TARGET });
-  if (mode === "unrestricted") return { refused: null, targets: checked.targets };
   if (checked.refused) return checked;
   const host = checked.targets.find(shellHost);
   if (host) return { refused: `${host.name ?? host.bundle_id} runs shell commands or scripts — app_script does not drive it`, targets: checked.targets };

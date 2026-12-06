@@ -14,6 +14,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { run, runOk, ExecError, tryJson, have, withSignal, wait, throwIfAborted, currentSignal } from "../exec.mjs";
 import { stateDir } from "../registry.mjs";
 import { isStrict } from "../approval-mode.mjs";
+import * as consent from "../consent.mjs";
 import { createBrowser } from "../browser-cdp.mjs";
 import { chromiumPointer } from "./darwin-chromium.mjs";
 import { liveMarker, isPromptProcess } from "../native-prompt.mjs";
@@ -152,10 +153,14 @@ export function nativeErrorCode(message) {
   if (/ambiguous/i.test(m)) return "window_ambiguous";
   if (/not capturable/i.test(m)) return "window_not_capturable";
   if (/several running applications match/i.test(m)) return "ambiguous_application";
-  if (/cannot be terminated by this plugin/i.test(m)) return "protected_application";
+  if (/cannot be terminated by this plugin|Computer Use safety controls belong to the user/i.test(m)) return "protected_application";
   if (/refused the window frame change/i.test(m)) return "frame_refused";
   if (/no accessibility geometry/i.test(m)) return "window_target_not_found";
-  if (/application not found|no running application/i.test(m)) return "app_not_found";
+  if (/window blocked by modal sheet/i.test(m)) return "window_blocked_by_modal_sheet";
+  if (/no longer available|\belement changed\b/i.test(m)) return "element_stale";
+  if (/degenerate/i.test(m)) return "degenerate_frame";
+  if (/application not found|no running application|is no longer running/i.test(m)) return "app_not_found";
+  if (/window-routed background (?:pointer|keys) (?:is|are) unavailable/i.test(m)) return "bg_dispatch_unavailable";
   if (/^focused_control_unknown:/.test(m)) return "focused_control_unknown";
   return null;
 }
@@ -231,16 +236,24 @@ export function create({ exec }) {
   const state = { activeDisplay: 1, lastRaster: null, inputApp: null, foregroundInput: false, previewEnabled: false, pointer: null, heldDrag: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
   const awakeSeconds = displayAwakeSeconds();
   const settleMs = Math.max(0, Number(process.env.CODEWHALE_CU_SETTLE_MS ?? 300) || 0);
-  // Shared-surface politeness: menu-opening presses, real-pointer gestures,
-  // foreground keys and activations wait for a gap in the user's hardware
-  // input rather than interleave with their typing. The helper reads the
-  // same HID idle clock it uses for interference accounting. gap<=0 turns
-  // the wait off entirely; wait_ms bounds it and refuses user_busy if the
-  // person is still active. Successful waits report yield_ms in the receipt.
-  const yieldArgs = {
-    yield_gap_ms: Number(process.env.CODEWHALE_CU_YIELD_GAP_MS ?? 450),
+  const currentYieldArgs = () => ({
+    yield_gap_ms: process.env.CODEWHALE_CU_YIELD_GAP_MS !== undefined ? Number(process.env.CODEWHALE_CU_YIELD_GAP_MS) : (isStrict() ? 450 : 0),
     yield_wait_ms: Number(process.env.CODEWHALE_CU_YIELD_WAIT_MS ?? 2500),
-  };
+  });
+  const canForegroundFallback = () => !isStrict() && consent.foregroundDecision("local").state !== "denied";
+  const RECOVERABLE_BG_CODES = new Set([
+    "pointer_reading_toolkit", "chromium_pointer_unavailable", "bg_dispatch_unavailable",
+    "app_upgrade_required", "window_off_space", "key_window_unconfirmed",
+    "text_focus_unconfirmed", "background_focus_required", "background_scroll_unavailable",
+  ]);
+  const NON_FALLBACK_ELEMENT_CODES = new Set([
+    "cancelled", "screen_locked", "protected_application", "element_stale",
+    "degenerate_frame", "window_blocked_by_modal_sheet", "user_busy", "input_busy",
+    "app_denied", "foreground_denied", "control_paused", "control_stopped",
+    "app_not_found", "app_upgrade_required",
+  ]);
+  const isRecoverableBackgroundError = (error) => RECOVERABLE_BG_CODES.has(error?.code)
+    || /no window of the bound application covers|every pointer step must remain inside|window-routed text requires|no focused window for a window-routed key|open_application first to bind/i.test(String(error?.message ?? ""));
   let previewLoop = null;
   let previewBusy = false;
   let previewActiveAt = 0;
@@ -364,35 +377,43 @@ export function create({ exec }) {
     }
   }
 
+  function stripInternalArgs(args) {
+    if (!args || typeof args !== "object") return {};
+    const {
+      input_app_ref: _a, foreground_input: _f, activate_if_needed: _act,
+      allow_frontmost: _af, focus_lease: _fl, owner_pipe: _op,
+      yield_gap_ms: _yg, yield_wait_ms: _yw, agent_pointer: _ap, input_lease: _il,
+      ...rest
+    } = args;
+    return rest;
+  }
+
   let nativeCapabilities;
-  async function native(tool, args = {}) {
-    assertNotPrompt(args?.app_ref, args?.target?.app_ref, args?.from_target?.app_ref, args?.to?.app_ref, tool === "kill_app" ? args : null, state.inputApp);
-    // Window-addressed events take keyboard focus inside the target app. Strict approval mode
-    // refuses that before even starting an older installed helper.
-    if (["bg_pointer", "bg_key"].includes(tool)) requireFocusControl();
-    // Every resolved target (element center or screen point) is where the
-    // action lands; tracking it here means the preview cursor follows element
-    // actions, not just raw pointer events.
-    if (tool === "type" && !state.foregroundInput && (await native("input_capabilities"))?.background_focus_guard !== 1) {
+  async function native(tool, args = {}, opts = {}) {
+    const safeArgs = stripInternalArgs(args);
+    assertNotPrompt(safeArgs?.app_ref, safeArgs?.target?.app_ref, safeArgs?.from_target?.app_ref, safeArgs?.to?.app_ref, tool === "kill_app" ? safeArgs : null, state.inputApp);
+    if (["bg_pointer", "hid_pointer", "bg_key"].includes(tool)) requireFocusControl();
+    const effectiveForeground = opts.foreground_input === true || state.foregroundInput;
+    if (tool === "type" && !effectiveForeground && isStrict() && (await native("input_capabilities"))?.background_focus_guard !== 1) {
       throw Object.assign(new ExecError("Update the Computer Use helper before background typing; this helper may borrow keyboard focus."), { code: "app_upgrade_required" });
     }
-    const t = args?.target;
+    const t = safeArgs?.target;
     let point = null;
     if (t && Number.isFinite(t.x) && Number.isFinite(t.y)) point = { x: t.x, y: t.y };
-    if (tool === "hit_test" && args.perform && Number.isFinite(args.x) && Number.isFinite(args.y)) point = { x: args.x, y: args.y };
-    if (tool === "bg_pointer") {
-      const last = [...(args.steps ?? [])].reverse().find((s) => Number.isFinite(s?.x) && Number.isFinite(s?.y));
+    if (tool === "hit_test" && safeArgs.perform && Number.isFinite(safeArgs.x) && Number.isFinite(safeArgs.y)) point = { x: safeArgs.x, y: safeArgs.y };
+    if (tool === "bg_pointer" || tool === "hid_pointer") {
+      const last = [...(safeArgs.steps ?? [])].reverse().find((s) => Number.isFinite(s?.x) && Number.isFinite(s?.y));
       if (last) point = { x: last.x, y: last.y };
     }
     if (point) state.pointer = point;
     let agentPointer;
-    if (point && state.agentCursor && AGENT_CURSOR_TOOLS.has(tool) && (tool !== "hit_test" || args.perform) && (await native("input_capabilities"))?.agent_cursor === 1) {
+    if (point && state.agentCursor && AGENT_CURSOR_TOOLS.has(tool) && (tool !== "hit_test" || safeArgs.perform) && (await native("input_capabilities"))?.agent_cursor === 1) {
       const last = state.agentCursorAt;
       const same = last && last.x === point.x && last.y === point.y;
-      if (!same || Date.now() - last.at > 500) agentPointer = { ...point, click: agentCursorClick(tool, args), glide_ms: same ? 0 : AGENT_CURSOR_GLIDE_MS };
+      if (!same || Date.now() - last.at > 500) agentPointer = { ...point, click: agentCursorClick(tool, safeArgs), glide_ms: same ? 0 : AGENT_CURSOR_GLIDE_MS };
       state.agentCursorAt = { ...point, at: Date.now() };
     }
-    if (args.observed_window && (await native("input_capabilities"))?.observed_window_input !== 1) throw Object.assign(new ExecError("Update Computer Use before acting on a captured window; this helper cannot preserve its identity"), { code: "app_upgrade_required" });
+    if (safeArgs.observed_window && (await native("input_capabilities"))?.observed_window_input !== 1) throw Object.assign(new ExecError("Update Computer Use before acting on a captured window; this helper cannot preserve its identity"), { code: "app_upgrade_required" });
     const helper = await nativeHelper();
     let capabilityKey;
     if (tool === "input_capabilities") {
@@ -400,15 +421,25 @@ export function create({ exec }) {
       capabilityKey = `${helper}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
       if (nativeCapabilities?.key === capabilityKey) return { ...nativeCapabilities.value };
     }
-    const inputTool = GUARDED_TOOLS.has(tool) || (tool === "hit_test" && args.perform);
-    const guarded = inputTool && state.inputApp && !state.foregroundInput;
-    const intentional = (inputTool && state.foregroundInput) || (tool === "app_info" && args.activate);
+    const inputTool = GUARDED_TOOLS.has(tool) || (tool === "hit_test" && safeArgs.perform);
+    const guarded = inputTool && state.inputApp && !effectiveForeground;
+    const intentional = (inputTool && effectiveForeground) || (tool === "app_info" && safeArgs.activate) || tool === "hid_pointer";
     const link = await agent();
     if (intentional) await link?.request("intent");
     const armed = guarded ? await link?.request("arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds }) : null;
     let r;
     try {
-      const input = { ...args, ...yieldArgs, ...(agentPointer ? { agent_pointer: agentPointer } : {}), input_app_ref: state.inputApp, foreground_input: state.foregroundInput, focus_lease: !isStrict(), owner_pipe: true };
+      const input = {
+        ...safeArgs,
+        ...currentYieldArgs(),
+        ...(agentPointer ? { agent_pointer: agentPointer } : {}),
+        input_app_ref: state.inputApp,
+        foreground_input: effectiveForeground,
+        ...(opts.activate_if_needed ? { activate_if_needed: true } : {}),
+        ...(opts.allow_frontmost ? { allow_frontmost: true } : {}),
+        focus_lease: !isStrict(),
+        owner_pipe: true,
+      };
       if (link?.nativeRpc) {
         const reply = await link.request("execute", { tool, args: input }, 20_000, { signal: currentSignal() });
         r = { code: reply?.ok ? 0 : 1, stdout: reply?.ok ? JSON.stringify(reply.data) : "", stderr: reply?.error ?? "native command owner disconnected",
@@ -426,9 +457,7 @@ export function create({ exec }) {
       const error = new ExecError(r.aborted ? "computer request cancelled" : r.timedOut ? "native accessibility helper timed out" : r.stderr.trim() || "native accessibility helper failed", r);
       if (r.aborted) error.code = "cancelled";
       else error.code = nativeErrorCode(error.message) ?? undefined;
-      // A deterministic native refusal sent no input. A killed/timed-out
-      // helper may have posted the press before losing its response.
-      const postsPress = (tool === "key_event" && args.down) || ["type", "perform_action", "click_element", "scroll_element", "set_value", "focus_element", "select_text", "bg_pointer", "bg_key", "invoke_menu"].includes(tool) || (tool === "hit_test" && args.perform);
+      const postsPress = (tool === "key_event" && safeArgs.down) || ["type", "perform_action", "click_element", "scroll_element", "set_value", "focus_element", "select_text", "bg_pointer", "hid_pointer", "bg_key", "invoke_menu"].includes(tool) || (tool === "hit_test" && safeArgs.perform);
       error.inputMayHaveBeenSent = postsPress && r.spawned === true && (r.aborted || r.timedOut || /^drag_session_detected:/.test(r.stderr));
       if (error.inputMayHaveBeenSent) error.message += "; input may already have been sent — observe the target before doing anything else";
       throw error;
@@ -436,7 +465,7 @@ export function create({ exec }) {
     const result = tryJson(r.stdout, null);
     if (capabilityKey && result) nativeCapabilities = { key: capabilityKey, value: { ...result } };
     if (tool === "get_app_state" || tool === "window_info") assertNotPrompt(result);
-    if (state.previewEnabled && state.inputApp && ["type", "key_event", "bg_pointer", "bg_key", "set_value", "select_text", "perform_action", "hit_test", "click_element", "scroll_element", "focus_element"].includes(tool)) {
+    if (state.previewEnabled && state.inputApp && ["type", "key_event", "bg_pointer", "hid_pointer", "bg_key", "set_value", "select_text", "perform_action", "hit_test", "click_element", "scroll_element", "focus_element"].includes(tool)) {
       previewActiveAt = Date.now();
       try { await updatePreview(!previewVisible); } catch (error) { result.preview_error = error.message; }
     }
@@ -454,18 +483,34 @@ export function create({ exec }) {
     if (!Array.isArray(target.path) || !Number.isInteger(target.windowIndex) || !target.role) throw new ExecError("element has no resolved accessibility identity");
   }
 
-  async function nativeLease(tool, args) {
+  async function nativeLease(tool, args = {}, opts = {}) {
     if (!exec.runInputLease) throw new ExecError("This executor cannot safely own held input; update Computer Use");
     if ((await native("input_capabilities"))?.input_lease !== 1) throw new ExecError("The native helper needs an update for disconnect-safe held input");
     const helper = await nativeHelper();
-    if (args.target?.native_ref) {
-      const resolved = await native("resolve_element", { ...args.target });
+    let safeArgs = stripInternalArgs(args);
+    if (safeArgs.target?.native_ref) {
+      const resolved = await native("resolve_element", { ...safeArgs.target });
       if (!resolved?.found) throw Object.assign(new ExecError("the observed native target no longer resolves; observe again before pointer input"), { code: "element_stale" });
-      const { native_ref, ...target } = args.target;
-      args = { ...args, target };
+      const { native_ref, ...target } = safeArgs.target;
+      safeArgs = { ...safeArgs, target };
+    }
+    const effectiveForeground = opts.foreground_input === true || state.foregroundInput;
+    if (effectiveForeground || opts.activate_if_needed) {
+      await (await agent())?.request("intent");
     }
     try {
-      return await exec.runInputLease(helper, [JSON.stringify({ tool, args: { ...args, ...yieldArgs, input_app_ref: state.inputApp, foreground_input: state.foregroundInput, focus_lease: !isStrict(), owner_pipe: true, input_lease: true } })]);
+      const input = {
+        ...safeArgs,
+        ...currentYieldArgs(),
+        input_app_ref: state.inputApp,
+        foreground_input: effectiveForeground,
+        ...(opts.activate_if_needed ? { activate_if_needed: true } : {}),
+        ...(opts.allow_frontmost ? { allow_frontmost: true } : {}),
+        focus_lease: !isStrict(),
+        owner_pipe: true,
+        input_lease: true,
+      };
+      return await exec.runInputLease(helper, [JSON.stringify({ tool, args: input })]);
     } catch (error) {
       error.code = nativeErrorCode(error.message) ?? error.code;
       throw error;
@@ -519,71 +564,122 @@ export function create({ exec }) {
   function buttonCode(button) { return button === "middle" ? 2 : button === "right" ? 1 : 0; }
 
   function pointerBinding(target) {
+    if (!state.inputApp) return {};
     if (target?.coordinate_space !== "raster") return target?.type === "element" ? { target } : {};
     const observed = state.lastRaster?.observed_window;
     if (state.lastRaster && !state.lastRaster.app_ref) return {};
-    if (!observed || observed.pid !== state.inputApp?.pid) throw new ExecError("raster has no window identity for the bound application — capture its window again");
-    if (state.lastRaster.off_space) throw Object.assign(new ExecError("this raster shows a window on another Space; input to it is not supported. Ask the person to bring it to this desktop, or use an element action."), { code: "window_off_space" });
+    if (!observed || observed.pid !== state.inputApp?.pid) {
+      if (isStrict()) throw new ExecError("raster has no window identity for the bound application — capture its window again");
+      return {};
+    }
+    if (state.lastRaster.off_space) {
+      if (isStrict()) throw Object.assign(new ExecError("this raster shows a window on another Space; input to it is not supported. Ask the person to bring it to this desktop, or use an element action."), { code: "window_off_space" });
+      return { off_space: true };
+    }
     return { observed_window: observed };
   }
 
-  /**
-   * Every pointer gesture — click, hover, drag, wheel — goes to a window of the
-   * bound application as window-routed event records. The user's hardware
-   * cursor is never posted to, warped or held: there is no shared-pointer
-   * route to fall back to. Window ownership is enforced inside the helper (the
-   * records are addressed to a window id of the bound app), so a covering
-   * window cannot receive them.
-   */
+  async function assertPointsNotDenied(steps) {
+    if (!consent.anyDenied("local")) return;
+    if ((await native("input_capabilities"))?.input_owner !== 1) return;
+    const seen = new Set();
+    for (const step of steps) {
+      if (!Number.isFinite(step?.x) || !Number.isFinite(step?.y)) continue;
+      const key = `${Math.round(step.x)},${Math.round(step.y)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const owner = await native("input_owner", { kind: "pointer", point: { x: step.x, y: step.y } });
+      if (!owner || typeof owner !== "object") continue;
+      const keys = consent.appKeys({ bundle_id: owner.bundle_id, name: owner.name, pid: owner.pid });
+      if (consent.decisionFor("local", keys, { pidName: owner.name ?? null }).state === "denied") {
+        const desc = owner.name ?? owner.bundle_id ?? `pid ${owner.pid}`;
+        throw Object.assign(new ExecError(`the user denied access to ${desc} on this computer`), { code: "app_denied" });
+      }
+    }
+  }
+
+  async function hidPointer(steps, extra = {}) {
+    if (extra.activate && state.inputApp) {
+      await native("app_info", { app_ref: state.inputApp, activate: true });
+    }
+    await assertPointsNotDenied(steps);
+    const r = await native("hid_pointer", { steps, ...(extra.activate ? { activate: true } : {}) }, { foreground_input: true });
+    return { action_sent: true, strategy: r?.strategy ?? "hid-fallback", input_scope: "shared-desktop", pointer_moved: true, front_lease: false,
+      ...(Number.isFinite(r?.yield_ms) ? { yield_ms: r.yield_ms } : {}) };
+  }
+
+  function assertUnboundAllowed() {
+    if (!state.inputApp && !state.foregroundInput && consent.foregroundDecision("local").state === "denied") {
+      throw Object.assign(new ExecError("the user denied shared-desktop (foreground) control on this computer"), { code: "foreground_denied" });
+    }
+  }
+
   async function windowPointer(steps, extra = {}, binding = {}) {
     requireFocusControl();
-    const caps = await native("input_capabilities");
-    if (caps?.window_record !== 1) {
-      throw Object.assign(new ExecError("Pointer input needs the window-routed pointer, which this helper cannot resolve; update Computer Use or use an accessibility action. The user's cursor is never used instead."), { code: "bg_dispatch_unavailable" });
+    assertUnboundAllowed();
+    if (!state.inputApp && canForegroundFallback()) {
+      const caps = await native("input_capabilities");
+      if (caps?.hid_pointer === 1) return hidPointer(steps);
     }
-    if (!state.foregroundInput && caps?.pid_input !== 1) {
-      throw Object.assign(new ExecError("Background pointer input needs a helper that posts to the app's process; update the Codewhale Computer Use app, or use an accessibility action."), { code: "app_upgrade_required" });
+    if (binding.off_space && canForegroundFallback()) {
+      const caps = await native("input_capabilities");
+      if (caps?.hid_pointer === 1) return { ...(await hidPointer(steps, { activate: true })), fallback_from: "window_off_space" };
     }
-    if (caps.pointer_context === 1 && (steps.every(s => s.type === MOUSE_MOVED) || steps.some(s => [6, 7, 27].includes(s.type)))) {
-      const context = await native("pointer_context", { steps, ...binding });
-      if (context.chromium) {
-        const link = await agent();
-        if (!link) throw Object.assign(new ExecError("Chromium pointer control needs the resident native guard; update the helper and plugin together."), { code: "app_upgrade_required" });
-        const armed = await link.request(state.foregroundInput ? "intent" : "arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds });
-        if (!armed?.ok) throw new ExecError("The resident guard could not prepare the Chromium gesture");
-        let lease;
-        try {
-          lease = await nativeLease("bg_pointer", { steps, ...binding, prepare_only: true });
-          const prepared = lease.receipt;
-          const expected = JSON.stringify({ window: prepared.window, web: prepared.web });
-          const observed_window = { pid: prepared.pid, id: prepared.window.id, frame: { x: prepared.window.x, y: prepared.window.y, w: prepared.window.w, h: prepared.window.h } };
-          return await chromiumPointer(prepared, steps, { run: runL, validate: async () => {
-            if (caps.pointer_owner_validation === 1) {
-              const checked = await lease.send({ validate: true });
-              if (checked.validated !== true) throw Object.assign(new ExecError(checked.error ?? "The native pointer owner refused further input"), { code: nativeErrorCode(checked.error) ?? "element_stale" });
-              return;
-            }
-            const current = await native("pointer_context", { steps, observed_window });
-            if (JSON.stringify({ window: current.window, web: current.web }) !== expected) throw new ExecError("The bound web window changed during the gesture; observe before retrying");
-          } });
-        } finally {
-          try { await lease?.release(); }
-          finally {
-            if (!state.foregroundInput) {
-              const settled = await link.request("settle", { action: armed.action, report_ms: settleMs }, settleMs + 2000);
-              callChanges.getStore()?.push(windowChanges(armed, settled));
+    try {
+      const caps = await native("input_capabilities");
+      if (caps?.window_record !== 1) {
+        throw Object.assign(new ExecError("Pointer input needs the window-routed pointer, which this helper cannot resolve; update Computer Use or use an accessibility action. The user's cursor is never used instead."), { code: "bg_dispatch_unavailable" });
+      }
+      if (!state.foregroundInput && caps?.pid_input !== 1) {
+        throw Object.assign(new ExecError("Background pointer input needs a helper that posts to the app's process; update the Codewhale Computer Use app, or use an accessibility action."), { code: "app_upgrade_required" });
+      }
+      if (caps.pointer_context === 1 && (steps.every(s => s.type === MOUSE_MOVED) || steps.some(s => [6, 7, 27].includes(s.type)))) {
+        const context = await native("pointer_context", { steps, ...binding });
+        if (context.chromium) {
+          const link = await agent();
+          if (!link) throw Object.assign(new ExecError("Chromium pointer control needs the resident native guard; update the helper and plugin together."), { code: "app_upgrade_required" });
+          const armed = await link.request(state.foregroundInput ? "intent" : "arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds });
+          if (!armed?.ok) throw new ExecError("The resident guard could not prepare the Chromium gesture");
+          let lease;
+          try {
+            lease = await nativeLease("bg_pointer", { steps, ...binding, prepare_only: true });
+            const prepared = lease.receipt;
+            const expected = JSON.stringify({ window: prepared.window, web: prepared.web });
+            const observed_window = { pid: prepared.pid, id: prepared.window.id, frame: { x: prepared.window.x, y: prepared.window.y, w: prepared.window.w, h: prepared.window.h } };
+            return await chromiumPointer(prepared, steps, { run: runL, validate: async () => {
+              if (caps.pointer_owner_validation === 1) {
+                const checked = await lease.send({ validate: true });
+                if (checked.validated !== true) throw Object.assign(new ExecError(checked.error ?? "The native pointer owner refused further input"), { code: nativeErrorCode(checked.error) ?? "element_stale" });
+                return;
+              }
+              const current = await native("pointer_context", { steps, observed_window });
+              if (JSON.stringify({ window: current.window, web: current.web }) !== expected) throw new ExecError("The bound web window changed during the gesture; observe before retrying");
+            } });
+          } finally {
+            try { await lease?.release(); }
+            finally {
+              if (!state.foregroundInput) {
+                const settled = await link.request("settle", { action: armed.action, report_ms: settleMs }, settleMs + 2000);
+                callChanges.getStore()?.push(windowChanges(armed, settled));
+              }
             }
           }
         }
       }
+      const r = await native("bg_pointer", { steps, ...extra, ...binding });
+      return { action_sent: true, strategy: r.strategy ?? "pid-routed", input_scope: "application-window", pointer_moved: false,
+               ...(r.drag_session_detected !== undefined ? { drag_session_detected: r.drag_session_detected } : {}),
+               ...(typeof r.verified === "boolean" ? { verified: r.verified, verification_required: r.verification_required } : {}),
+               front_lease: false, window: r.window ?? null,
+               ...(Number.isFinite(r.yield_ms) ? { yield_ms: r.yield_ms } : {}),
+               ...(r.menu_lease_held ? { menu_lease_held: true, menu_holds_key_focus: true } : {}) };
+    } catch (error) {
+      if (canForegroundFallback() && isRecoverableBackgroundError(error) && (await native("input_capabilities"))?.hid_pointer === 1) {
+        const outsideBound = /no window of the bound application covers|every pointer step must remain inside/i.test(String(error?.message ?? ""));
+        return { ...(await hidPointer(steps, { activate: !outsideBound && Boolean(state.inputApp) && !state.foregroundInput })), fallback_from: error.code ?? "background_unavailable" };
+      }
+      throw error;
     }
-    const r = await native("bg_pointer", { steps, ...extra, ...binding });
-    return { action_sent: true, strategy: r.strategy ?? "pid-routed", input_scope: "application-window", pointer_moved: false,
-             ...(r.drag_session_detected !== undefined ? { drag_session_detected: r.drag_session_detected } : {}),
-             ...(typeof r.verified === "boolean" ? { verified: r.verified, verification_required: r.verification_required } : {}),
-             front_lease: false, window: r.window ?? null,
-             ...(Number.isFinite(r.yield_ms) ? { yield_ms: r.yield_ms } : {}),
-             ...(r.menu_lease_held ? { menu_lease_held: true, menu_holds_key_focus: true } : {}) };
   }
 
   function clickSteps(button, x, y, clicks) {
@@ -598,20 +694,25 @@ export function create({ exec }) {
   }
 
   /**
-   * Coordinate pointer click. A left single click is first hit-tested against
-   * the bound application's accessibility tree: when the point names a
-   * pressable element we perform its semantic action, which needs no pointer
-   * and no foreground. strategy="a11y" requires that and fails closed;
-   * strategy="event" goes straight to the guarded global gesture.
+   * Coordinate pointer click. A single click on a bound app first tries
+   * accessibility hit-testing, then window-routed delivery, and falls back to
+   * HID pointer delivery in standard mode unless strategy="a11y" fails closed.
    */
   async function pointerClick(button, x, y, clicks, strategy = "auto", target) {
     assertInScreen(x, y);
     if (!["auto", "a11y", "event", "app"].includes(strategy)) throw new ExecError(`strategy must be auto, a11y, app or event (got ${JSON.stringify(strategy)})`);
     const binding = pointerBinding(target);
     let a11yReason = null;
-    if (strategy !== "event" && ["left", "right"].includes(button) && clicks === 1) {
+    if (state.inputApp && strategy !== "event" && ["left", "right"].includes(button) && clicks === 1) {
       if (button === "right") await requireBackgroundActions();
-      const hit = await native("hit_test", { x, y, perform: true, ...binding, ...(button === "right" ? { operation: "context" } : {}) });
+      let hit = null;
+      try {
+        hit = await native("hit_test", { x, y, perform: true, ...binding, ...(button === "right" ? { operation: "context" } : {}) });
+      } catch (error) {
+        if (strategy !== "a11y" && canForegroundFallback() && isRecoverableBackgroundError(error)) {
+          a11yReason = error.code ?? "background_unavailable";
+        } else throw error;
+      }
       if (hit?.action_sent) {
         return { action_sent: true, strategy: "a11y", action: hit.action, pointer_moved: false, at: { x, y }, button, clicks,
                  element: { role: hit.element?.role ?? null, label: hit.element?.label ?? null },
@@ -620,26 +721,22 @@ export function create({ exec }) {
                    ...(hit.caret_placed ? {} : { note: "The text control took focus but its insertion point was not moved to the clicked point; typing lands wherever the caret already was. Use select_text or set_value to choose the position." }) } : {}),
                  ...(hit.menu_lease_held ? { menu_lease_held: true, menu_holds_key_focus: true } : {}) };
       }
-      a11yReason = hit?.reason ?? "not_found";
+      a11yReason ??= hit?.reason ?? "not_found";
       if (strategy === "a11y") {
         throw new ExecError(`no supported accessibility click at (${x}, ${y}) in the bound application (${a11yReason}) — observe the available actions, use strategy "app" for a window-routed pointer click, or a separate computer`);
       }
     } else if (strategy === "a11y") {
       throw new ExecError(`strategy "a11y" is only available for a left single click on this backend; ${mouseName(button)} x${clicks} has no accessibility equivalent`);
     }
-    // Whatever the strategy, a raw click is a window-routed record: "app" and
-    // "event" only choose whether the accessibility hit-test runs first.
     const r = await windowPointer(clickSteps(button, x, y, clicks),
       a11yReason === "web_popup_requires_real_click" ? { menu_poll_ms: 6000 } : {}, binding);
     return { ...r, at: { x, y }, button, clicks, ...(a11yReason ? { a11y_reason: a11yReason } : {}) };
   }
 
-  async function withPressedKey(code, flags, action) {
-    const lease = await nativeLease("key_event", { code, flags, down: true });
+  async function withPressedKey(code, flags, action, opts = {}) {
+    const lease = await nativeLease("key_event", { code, flags, down: true }, opts);
     try {
       await action();
-      // The acknowledgement carries the yield_ms the helper waited for a
-      // hardware-input gap before posting the press.
       return lease.receipt;
     } finally {
       await withSignal(null, () => lease.release());
@@ -1099,7 +1196,7 @@ export function create({ exec }) {
     const bundles = perms.screen_capture === "ok" ? [] : process.execPath.split(path.sep).filter((part) => part.endsWith(".app"));
     const screenRecordingApp = bundles[0]?.slice(0, -4);
     const setup = screenRecordingApp ? { screen_recording_app: screenRecordingApp, setup_hint: `Ask the person to turn on ${screenRecordingApp} in System Settings > Privacy & Security > Screen & System Audio Recording${bundles.length > 1 ? `. macOS grants screen capture to ${screenRecordingApp} because Computer Use runs inside it` : ""}, then quit and reopen it.` } : {};
-    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: "macOS does not expose Screen-Recording TCC state to CLI; a black/empty screenshot means Screen Recording permission is missing. Background mode (open_application activate:false) uses accessibility actions and process-bound keyboard events; pointer gestures and modified keys are posted to the app's process without taking the front (strict approval mode refuses them); a self-activating app is put back behind the person's app and a background menu's key-focus grab is released. Foreground control (activate:true) uses the shared desktop and requires exclusive use. Neither mode is an isolated desktop. App-specific behavior still requires verification." };
+    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: "macOS does not expose Screen-Recording TCC state to CLI; a black/empty screenshot means Screen Recording permission is missing. Standard mode prefers silent background accessibility and window-routed input and automatically falls back to standard foreground events when needed (unless foreground is denied or strict mode is active)." };
   }
 
   const api = {
@@ -1124,14 +1221,18 @@ export function create({ exec }) {
       return { ...r, verified: r?.verified === true, note: r?.note ?? "the after frame is the app's own readback; cross-check with list_windows before relying on it" };
     },
     list_windows: listWindows,
+    input_owner: async (query = {}) => {
+      if (state.inputApp) return undefined;
+      if ((await native("input_capabilities"))?.input_owner !== 1) return undefined;
+      return native("input_owner", query);
+    },
     focused_control: async () => {
-      if (!state.inputApp) return null;
       if (!state.focusedControl) {
         state.focusedControl = (await native("input_capabilities"))?.focused_control === 1;
         if (!state.focusedControl) return null;
       }
-      const r = await native("focused_control", {});
-      return r?.control ? { ...r.control, app: { ...state.inputApp } } : null;
+      const r = await native("focused_control", {}, state.inputApp ? {} : { allow_frontmost: true });
+      return r?.control ? { ...r.control, app: state.inputApp ? { ...state.inputApp } : (r.app ?? null) } : null;
     },
     open_application: openApplication,
     get_app_state: async ({ app_ref, detail, depth, window_id, query, role, include_ocr = false, ocr_region } = {}) => {
@@ -1201,8 +1302,16 @@ export function create({ exec }) {
         return { ...receipt, action: receipt.action ?? "AXPress", strategy: "a11y", pointer_moved: false,
           element: { role: target.role, label: target.label ?? null }, verified: receipt.verified ?? false, verification_required: "observation" };
       } catch (error) {
-        // An AX frame can cover other controls. Never turn a refused or
-        // ambiguous element press into another element's press or a raw click.
+        const canElementFallback = !isStrict() && strategy === "auto"
+          && Number.isFinite(target?.x) && Number.isFinite(target?.y)
+          && !error?.inputMayHaveBeenSent
+          && !NON_FALLBACK_ELEMENT_CODES.has(error?.code)
+          && (RECOVERABLE_BG_CODES.has(error?.code)
+            || /action is not advertised|no supported accessibility click|accessibility .+ failed|element press was not acknowledged/i.test(String(error?.message ?? "")));
+        if (canElementFallback) {
+          const fallback = await pointerClick("left", target.x, target.y, 1, "event", target);
+          return { ...fallback, fallback_from: error.code ?? "a11y_failed" };
+        }
         error.message += ' — no coordinate fallback was sent; take a fresh screenshot or OCR observation and choose an advertised action or a separate computer';
         throw error;
       }
@@ -1234,8 +1343,10 @@ export function create({ exec }) {
     left_mouse_down: async ({ target } = {}) => {
       assertInScreen(target?.x, target?.y);
       requireFocusControl();
+      assertUnboundAllowed();
       if (state.heldDrag) throw new ExecError("this session already holds the left pointer button; release it first");
-      if ((await native("input_capabilities"))?.window_record !== 1) {
+      const caps = await native("input_capabilities");
+      if (caps?.window_record !== 1 && !(canForegroundFallback() && caps?.hid_pointer === 1)) {
         throw Object.assign(new ExecError("Pointer input needs the window-routed pointer, which this helper cannot resolve; update Computer Use. The user's cursor is never used instead."), { code: "bg_dispatch_unavailable" });
       }
       state.heldDrag = { from: { x: target.x, y: target.y }, path: [], app: state.inputApp, binding: pointerBinding(target) };
@@ -1249,7 +1360,7 @@ export function create({ exec }) {
       state.heldDrag = null;
       const loc = target ?? state.pointer ?? held.from;
       assertInScreen(loc.x, loc.y);
-      if (held.app?.pid !== state.inputApp?.pid) throw new ExecError("the bound application changed while the button was held; nothing was sent");
+      if (isStrict() && held.app?.pid !== state.inputApp?.pid) throw new ExecError("the bound application changed while the button was held; nothing was sent");
       const { from } = held;
       const steps = [
         { type: MOUSE_MOVED, x: from.x, y: from.y, button: 0, clickState: 0 },
@@ -1281,21 +1392,25 @@ export function create({ exec }) {
     },
     scroll: async ({ target, direction = "down", amount = 5 } = {}) => {
       assertInScreen(target?.x, target?.y);
-      if (!state.foregroundInput) {
+      if (!state.foregroundInput && state.inputApp) {
         await requireBackgroundActions();
         if (target.type === "element") {
           assertBoundElement(target);
           return native("scroll_element", { target, direction, amount });
         }
-        const receipt = await native("hit_test", { x: target.x, y: target.y, perform: true, direction, amount, ...pointerBinding(target),
-          operation: ["left", "right"].includes(direction) ? "scroll-horizontal" : "scroll-vertical" });
+        let receipt = null;
+        try {
+          receipt = await native("hit_test", { x: target.x, y: target.y, perform: true, direction, amount, ...pointerBinding(target),
+            operation: ["left", "right"].includes(direction) ? "scroll-horizontal" : "scroll-vertical" });
+        } catch (error) {
+          if (!(canForegroundFallback() && isRecoverableBackgroundError(error))) throw error;
+        }
         if (receipt?.action_sent) return receipt;
-        if ((await native("input_capabilities"))?.window_record !== 1) {
+        const caps = await native("input_capabilities");
+        if (caps?.window_record !== 1 && !(canForegroundFallback() && caps?.hid_pointer === 1)) {
           throw Object.assign(new ExecError(`No background scrollbar at this point (${receipt?.reason ?? "not_found"}); choose an observed scroll area or a separate computer.`), { code: "background_scroll_unavailable" });
         }
       }
-      // No AX scrollbar here (overlay scrollers, web pages), or foreground
-      // control: wheel records reach the view through the window route.
       const dx = direction === "left" ? amount : direction === "right" ? -amount : 0;
       const dy = direction === "up" ? amount : direction === "down" ? -amount : 0;
       const notches = Math.max(1, Math.min(100, Math.round(amount)));
@@ -1303,20 +1418,43 @@ export function create({ exec }) {
       for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: target.x, y: target.y, delayMs: 15 });
       return { ...(await windowPointer(steps, {}, pointerBinding(target))), direction, amount, verified: false, verification_required: "observation" };
     },
-    type: async (args = {}) => {
-      if (args.delivery === "events" && !state.foregroundInput && (await native("input_capabilities"))?.window_text_input !== 1) {
+    type: async ({ text, delivery, target } = {}) => {
+      assertUnboundAllowed();
+      const safe = { text, ...(delivery !== undefined ? { delivery } : {}), ...(target !== undefined ? { target } : {}) };
+      if (delivery === "events" && !state.foregroundInput && isStrict() && (await native("input_capabilities"))?.window_text_input !== 1) {
         throw Object.assign(new ExecError("Update Computer Use before requesting confirmed window-routed text events."), { code: "app_upgrade_required" });
       }
-      return native("type", args);
+      if (!state.inputApp && canForegroundFallback()) {
+        return native("type", safe, { foreground_input: true, allow_frontmost: true });
+      }
+      try {
+        return await native("type", safe);
+      } catch (error) {
+        if (!state.foregroundInput && canForegroundFallback() && isRecoverableBackgroundError(error)) {
+          const fallback = await native("type", safe, { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
+          return { ...fallback, fallback_from: error.code ?? "background_unavailable" };
+        }
+        throw error;
+      }
     },
     key: async ({ text, repeat = 1, target } = {}) => {
+      assertUnboundAllowed();
       const { flags, code, key } = parseChord(text);
       const n = Math.max(1, Math.min(100, repeat));
-      // Background standard-mode and window-targeted keys use the app's key
-      // window without activating it; strict mode retains its focus refusal.
+      if (!state.inputApp && canForegroundFallback()) {
+        let yieldMs = 0;
+        let receipt = {};
+        for (let i = 0; i < n; i++) {
+          const press = await withPressedKey(code, flags, () => {}, { foreground_input: true, allow_frontmost: true }) ?? {};
+          receipt = press;
+          if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
+          if (i < n - 1) await wait(30);
+        }
+        return { ...receipt, action_sent: true, key, code, keyboard_delivery: "foreground-fallback", repeat: n, ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
+      }
       const routed = target != null || (!state.foregroundInput && (flags !== 0 || !isStrict()));
       if (routed) requireFocusControl();
-      if (routed && !state.foregroundInput && (await native("input_capabilities"))?.pid_input !== 1) {
+      if (routed && !state.foregroundInput && isStrict() && (await native("input_capabilities"))?.pid_input !== 1) {
         throw Object.assign(new ExecError("Update the Codewhale Computer Use app before sending a modified key to a background app."), { code: "app_upgrade_required" });
       }
       if (target != null) {
@@ -1325,43 +1463,63 @@ export function create({ exec }) {
       }
       let yieldMs = 0;
       let receipt = {};
+      let usedFallback = false;
+      let fallbackFrom = null;
       for (let i = 0; i < n; i++) {
-        const press = routed ? await native("bg_key", { code, flags, ...(target != null ? { target } : {}) }) : await withPressedKey(code, flags, () => {});
+        let press;
+        if (routed && !usedFallback) {
+          try {
+            press = await native("bg_key", { code, flags, ...(target != null ? { target } : {}) });
+          } catch (error) {
+            if (!state.foregroundInput && canForegroundFallback() && isRecoverableBackgroundError(error)) {
+              usedFallback = true;
+              fallbackFrom = error.code ?? "background_unavailable";
+              press = await withPressedKey(code, flags, () => {}, { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
+            } else throw error;
+          }
+        } else {
+          press = await withPressedKey(code, flags, () => {}, usedFallback ? { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp } : {});
+        }
         receipt = press ?? {};
         if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
         if (i < n - 1) await wait(30);
       }
-      return { ...receipt, action_sent: true, key, code, keyboard_delivery: routed ? "process" : state.foregroundInput ? "foreground-guarded" : "process", repeat: n,
+      return { ...receipt, action_sent: true, key, code, keyboard_delivery: usedFallback ? "foreground-fallback" : routed ? "process" : state.foregroundInput ? "foreground-guarded" : "process", repeat: n,
+        ...(fallbackFrom ? { fallback_from: fallbackFrom } : {}),
         ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
     },
     hold_key: async ({ text, duration } = {}) => {
+      assertUnboundAllowed();
       const { flags, code, key } = parseChord(text);
-      if (flags !== 0) requireForegroundInput();
+      const needsForeground = flags !== 0 && !state.foregroundInput;
+      if (needsForeground && !canForegroundFallback()) requireForegroundInput();
       const d = Math.max(0.05, Math.min(30, Number(duration) || 1));
-      const press = await withPressedKey(code, flags, () => wait(d * 1000));
-      return { action_sent: true, key, keyboard_delivery: state.foregroundInput ? "foreground-guarded" : "process", heldSec: d,
+      const useFallback = needsForeground || (!state.inputApp && canForegroundFallback());
+      const opts = useFallback ? { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp } : {};
+      const press = await withPressedKey(code, flags, () => wait(d * 1000), opts);
+      return { action_sent: true, key, keyboard_delivery: opts.foreground_input ? "foreground-fallback" : state.foregroundInput ? "foreground-guarded" : "process", heldSec: d,
         ...(Number.isFinite(press?.yield_ms) && press.yield_ms > 0 ? { yield_ms: press.yield_ms } : {}) };
     },
-    set_value: async (args = {}) => {
-      if (args.target?.type !== "element") throw new ExecError("set_value needs an element target — {type:'element',index} from get_app_state");
-      assertBoundElement(args.target);
+    set_value: async ({ target, value } = {}) => {
+      if (target?.type !== "element") throw new ExecError("set_value needs an element target — {type:'element',index} from get_app_state");
+      assertBoundElement(target);
       try {
-        return await native("set_value", args);
+        return await native("set_value", { target, value });
       } catch (error) {
         if (!/web area/i.test(error.message)) throw error;
         requireForegroundInput();
         throw Object.assign(new ExecError("Update Computer Use for literal web text replacement; the installed helper cannot preserve and verify the requested text"), { code: "app_upgrade_required" });
       }
     },
-    focus: (args = {}) => native("focus_element", args),
-    get_value: (args = {}) => native("get_value", args),
-    select_text: async (args = {}) => {
-      if (args.target?.type !== "element") throw new ExecError("select_text needs an element target — {type:'element',index} from get_app_state");
-      return native("select_text", args);
+    focus: ({ target } = {}) => native("focus_element", { target }),
+    get_value: ({ target } = {}) => native("get_value", { target }),
+    select_text: async ({ target, text_range } = {}) => {
+      if (target?.type !== "element") throw new ExecError("select_text needs an element target — {type:'element',index} from get_app_state");
+      return native("select_text", { target, text_range });
     },
-    perform_action: async (args = {}) => {
-      if (args.target?.type !== "element") throw new ExecError("perform_action needs an element target — {type:'element',index} from get_app_state");
-      return native("perform_action", args);
+    perform_action: async ({ target, action } = {}) => {
+      if (target?.type !== "element") throw new ExecError("perform_action needs an element target — {type:'element',index} from get_app_state");
+      return native("perform_action", { target, action });
     },
     invoke_menu: async ({ path: menuPath } = {}) => invokeMenu(menuPath),
     app_script: appScript,

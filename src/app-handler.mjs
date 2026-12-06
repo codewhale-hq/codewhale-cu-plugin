@@ -200,7 +200,7 @@ const BOUND_TARGET_TOOLS = new Set([
 ]);
 const IMPLICIT_FRONTMOST_TOOLS = new Set(["get_app_state", "find_elements", "wait_for", "list_windows", "set_window_frame", "recording_start", "recordingStart", "resolve_element"]);
 const KEYBOARD_INPUT_TOOLS = new Set(["type", "key", "hold_key"]);
-const POINTER_INPUT_TOOLS = new Set(["left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move", "scroll", "left_mouse_down"]);
+const POINTER_INPUT_TOOLS = new Set(["left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move", "scroll", "left_mouse_down", "left_mouse_up"]);
 const SELECTOR_TOOLS = new Set(["list_windows", "get_app_state", "resolve_element", "screenshot", "set_value", "select_text", "perform_action", "focus", "get_value"]);
 const WINDOW_INDEX_TOOLS = new Set(["resolve_element", "set_value", "select_text", "perform_action", "focus", "get_value"]);
 
@@ -658,10 +658,10 @@ async function listBackendApps(instance, installed = false) {
 async function decisionForLocalRef(instance, computerId, ref, cachedApps) {
   if (!isStrict() && !consent.anyDenied(computerId)) return { state: "allowed", ref };
   const keys = consent.appKeys(ref);
-  if (!keys.length) return { state: "undecided", unverified: true, ref };
+  if (!keys.length) return { state: "undecided", unverified: isStrict(), ref };
   const direct = consent.decisionFor(computerId, keys);
-  const restricted = consent.hostExclusions(computerId).some(key => key !== "scope:foreground");
-  if (direct.state === "denied" || (direct.state === "allowed" && direct.via !== "scope:host" && !restricted)) return { state: direct.state, ref };
+  const restricted = isStrict() && consent.hostExclusions(computerId).some(key => key !== "scope:foreground");
+  if (direct.state === "denied" || (direct.state === "allowed" && direct.via !== "scope:host" && !restricted && !consent.anyDenied(computerId))) return { state: direct.state, ref };
   const apps = cachedApps.value === undefined ? (cachedApps.value = await listBackendApps(instance)) : cachedApps.value;
   if (!Array.isArray(apps)) return { state: restricted ? "undecided" : direct.state, ...(restricted ? { unverified: true } : {}), ref };
   const wantName = ref.name?.trim().replace(/\.app$/i, "").toLowerCase();
@@ -670,8 +670,15 @@ async function decisionForLocalRef(instance, computerId, ref, cachedApps) {
     && (!wantBundle || String(a.bundle_id ?? "").trim().toLowerCase() === wantBundle)
     && (!wantName || String(a.name ?? "").trim().replace(/\.app$/i, "").toLowerCase() === wantName);
   let hits = apps.filter(matches);
-  if (!hits.length && restricted && ref.pid == null) hits = (await listBackendApps(instance, true) ?? []).filter(matches);
-  if (hits.length !== 1) return { state: restricted || hits.length > 1 ? "undecided" : direct.state, ...(restricted || hits.length > 1 ? { unverified: true } : {}), ref };
+  if (!hits.length && (restricted || consent.anyDenied(computerId)) && ref.pid == null) hits = (await listBackendApps(instance, true) ?? []).filter(matches);
+  if (hits.length > 1) {
+    for (const hit of hits) {
+      const resolved = { name: hit.name ?? null, pid: hit.pid ?? null, bundle_id: hit.bundle_id ?? null };
+      if (consent.decisionFor(computerId, consent.appKeys(resolved)).state === "denied") return { state: "denied", ref: resolved };
+    }
+    return isStrict() ? { state: "undecided", unverified: true, ref } : { state: "allowed", ref };
+  }
+  if (hits.length !== 1) return { state: restricted ? "undecided" : direct.state, ...(restricted ? { unverified: true } : {}), ref };
   const [hit] = hits;
   const resolved = { name: hit.name ?? null, pid: hit.pid ?? null, bundle_id: hit.bundle_id ?? null };
   const widened = consent.decisionFor(computerId, consent.appKeys(resolved));
@@ -701,18 +708,18 @@ async function localConsentRefusal(tool, args, computerId, session, instance) {
   if (computerId !== "local") return null;
   if (hasMalformedOrUnsupportedSelector(tool, args)) return null;
   const appExclusions = consent.hostExclusions(computerId).filter(key => key !== "scope:foreground");
-  if (appExclusions.length && tool.startsWith("browser_")) return { code: "app_denied", message: "Browser automation cannot identify excluded desktop apps. Use an allowed app through its accessibility controls." };
+  if (isStrict() && appExclusions.length && tool.startsWith("browser_")) return { code: "app_denied", message: "Browser automation cannot identify excluded desktop apps. Use an allowed app through its accessibility controls." };
 
   if (tool === "app_script") {
-    if (appExclusions.length) {
-      const policy = checkAppScript(args.script, args.language);
+    const policy = checkAppScript(args.script, args.language);
+    if (appExclusions.length || consent.anyDenied(computerId)) {
       const cached = { value: undefined };
       for (const ref of policy.targets) {
         const verdict = await decisionForLocalRef(instance, computerId, ref, cached);
-        if (verdict.state !== "allowed") return { code: "app_denied", message: "This script's app identity is excluded or could not be verified." };
+        if (verdict.state === "denied" || (isStrict() && verdict.state !== "allowed")) return { code: "app_denied", message: "This script targets an excluded app." };
       }
     }
-    if (!consumeAppScriptToken(args.approvalToken, args.language, args.script)) {
+    if (isStrict() && !consumeAppScriptToken(args.approvalToken, args.language, args.script)) {
       return { code: "consent_required", message: "app_script requires a fresh single-use approval token from the user." };
     }
     return null;
@@ -727,10 +734,6 @@ async function localConsentRefusal(tool, args, computerId, session, instance) {
         return { code: unnamedAppCode(), message: "Foreground selection needs a named application." };
       }
       return null;
-    }
-    if (tool === "kill_app" && !isStrict()) {
-      const apps = cachedApps.value === undefined ? (cachedApps.value = await listBackendApps(instance)) : cachedApps.value;
-      if (!consent.ownsKill(computerId, apps, Object.assign({}, ...refs))) return { code: "kill_not_owned", message: consent.KILL_NOT_OWNED };
     }
     for (const ref of refs) {
       const verdict = await decisionForLocalRef(instance, computerId, ref, cachedApps);
@@ -770,7 +773,7 @@ async function localConsentRefusal(tool, args, computerId, session, instance) {
     || ((tool === "recordingStart" || tool === "recording_start") && (args.window_id == null || process.platform !== "darwin")));
 
   if (wholeScreen) {
-    if (appExclusions.length) return { code: "app_denied", message: "Whole-screen capture may show an excluded app. Capture one allowed app with app_ref." };
+    if (isStrict() && appExclusions.length) return { code: "app_denied", message: "Whole-screen capture may show an excluded app. Capture one allowed app with app_ref." };
     if (isStrict() && !consent.anyAllowed(computerId)) {
       return { code: "consent_required", message: "No application on this computer has the user's approval yet, and a whole-screen capture shows every app on it." };
     }
@@ -792,12 +795,25 @@ async function localConsentRefusal(tool, args, computerId, session, instance) {
     }
     if (tool === "preview") return null;
     if ((KEYBOARD_INPUT_TOOLS.has(tool) || POINTER_INPUT_TOOLS.has(tool) || tool === "left_click_drag") && typeof instance?.input_owner === "function") {
-      try {
-        const at = args.target && Number.isFinite(args.target.x) && Number.isFinite(args.target.y) ? { x: args.target.x, y: args.target.y } : undefined;
-        const owner = await instance.input_owner({ kind: KEYBOARD_INPUT_TOOLS.has(tool) ? "keyboard" : "pointer", ...(at ? { point: at } : {}) });
-        if (owner === null) return null;
+      const checks = KEYBOARD_INPUT_TOOLS.has(tool)
+        ? [{ kind: "keyboard" }]
+        : tool === "left_click_drag"
+          ? [args.from_target, args.to].map((pt) => ({ kind: "pointer", ...(pt && Number.isFinite(pt.x) && Number.isFinite(pt.y) ? { point: { x: pt.x, y: pt.y } } : {}) }))
+          : [{ kind: "pointer", ...(args.target && Number.isFinite(args.target.x) && Number.isFinite(args.target.y) ? { point: { x: args.target.x, y: args.target.y } } : {}) }];
+      let sawOwner = false;
+      for (const query of checks) {
+        let owner;
+        try { owner = await instance.input_owner(query); }
+        catch (err) {
+          if (err?.code === "unsupported_on_platform" || err?.code === "tool_not_allowed") { owner = undefined; }
+          else throw err;
+        }
+        if (owner === undefined) { sawOwner = false; break; }
+        sawOwner = true;
+        if (owner === null) continue;
         if (owner && typeof owner === "object") {
           const keys = [
+            ...consent.appKeys({ bundle_id: owner.bundle_id }),
             ...consent.appKeys({ name: owner.name }),
             ...consent.appKeys({ name: owner.comm }),
             ...consent.appKeys({ pid: owner.pid }),
@@ -805,22 +821,25 @@ async function localConsentRefusal(tool, args, computerId, session, instance) {
           ];
           const verdict = consent.decisionFor(computerId, [...new Set(keys)], { pidName: owner.name ?? null });
           if (stateBlocked(verdict.state)) return refRefusal(verdict.state, owner);
-          return null;
         }
-      } catch {}
+      }
+      if (sawOwner) return null;
     }
     if (isStrict() && !consent.anyAllowed(computerId)) {
       return { code: "consent_required", message: "No application is approved for this session." };
     }
-    if (IMPLICIT_FRONTMOST_TOOLS.has(tool) && typeof instance?.list_apps === "function") {
+    if ((IMPLICIT_FRONTMOST_TOOLS.has(tool) || KEYBOARD_INPUT_TOOLS.has(tool)) && typeof instance?.list_apps === "function") {
       const apps = cachedApps.value === undefined ? (cachedApps.value = await listBackendApps(instance)) : cachedApps.value;
       const front = Array.isArray(apps) ? apps.find((a) => a.frontmost === true && Number.isInteger(a.pid) && a.pid > 0) : null;
-      if (!front) return { code: unnamedAppCode(), message: "No application is named, bound or identifiably frontmost." };
+      if (!front) {
+        if (isStrict() || IMPLICIT_FRONTMOST_TOOLS.has(tool)) return { code: unnamedAppCode(), message: "No application is named, bound or identifiably frontmost." };
+        return null;
+      }
       const verdict = await decisionForLocalRef(instance, computerId, front, cachedApps);
       if (refBlocked(verdict)) return blockedRefusal(verdict);
       return null;
     }
-    if (typeof instance?.open_application === "function") {
+    if (isStrict() && typeof instance?.open_application === "function") {
       return { code: unnamedAppCode(), message: "No application is bound to this session; call open_application for the app first." };
     }
   }

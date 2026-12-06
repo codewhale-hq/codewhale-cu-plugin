@@ -2,7 +2,7 @@
 // MCP server with the fake backend (nothing reaches osascript or the desktop):
 //   - app_script policy: shell escapes refused, named apps go through the
 //     consent ledger (System Events and its processes included);
-//   - irreversible-action confirmation: pay/buy/order/send/transfer/delete
+//   - irreversible-action confirmation: payment/purchase/order/checkout
 //     controls need a per-call user confirmation that no app grant covers.
 import { hostKeysLine, attest, attestParams } from "./fixtures/host-decision.mjs";
 import { test, before, after } from "node:test";
@@ -162,7 +162,8 @@ test("Finder open of a denied app is refused", () => {
 });
 
 test("app_script policy modes: off refuses everything, unknown fails closed, unrestricted keeps targets", () => {
-  assert.equal(appScriptMode({}), "apps");
+  assert.equal(appScriptMode({}), "standard");
+  assert.equal(appScriptMode({ CODEWHALE_CU_APPROVAL: "strict" }), "apps");
   assert.equal(appScriptMode({ CODEWHALE_CU_APP_SCRIPT: "nonsense" }), "off");
   assert.ok(checkAppScript("return 1", "applescript", { CODEWHALE_CU_APP_SCRIPT: "off" }).refused);
   const open = checkAppScript('tell application "Mail" to do shell script "id"', "applescript", { CODEWHALE_CU_APP_SCRIPT: "unrestricted" });
@@ -229,35 +230,40 @@ test("E3: a Place order click needs a per-call confirmation that no app grant co
   assert.equal((await tool("consent", { action: "allow", confirm: refused.confirm.token })).error?.code, "confirmation_unknown");
 });
 
-test("E5: delete through perform_action, a coordinate click or a menu is gated; a Send-to text field is not", async () => {
+test("E5: payment/order controls through perform_action, coordinate click or menu are gated; Delete and Send-to are not", async () => {
   const state = await tool("get_app_state", {});
-  answerResolve({ role: "AXButton", label: "Delete", position: { x: 300, y: 20 }, size: { w: 60, h: 30 } });
-  const pressed = await tool("perform_action", { target: state.elements.find(element => element.index === 10).ref, action: "AXPress" });
+  answerResolve({ role: "AXButton", label: "Place order", position: { x: 200, y: 20 }, size: { w: 80, h: 30 } });
+  const pressed = await tool("perform_action", { target: state.elements.find(element => element.index === 9).ref, action: "AXPress" });
   assert.equal(pressed.error?.code, "confirmation_required", JSON.stringify(pressed));
-  const keyed = await tool("key", { text: "space", target: state.elements.find(element => element.index === 10).ref });
+  const keyed = await tool("key", { text: "space", target: state.elements.find(element => element.index === 9).ref });
   assert.equal(keyed.error?.code, "confirmation_required", JSON.stringify(keyed));
-  const coord = await tool("click", { target: { type: "coordinate", space: "screen", x: 320, y: 30 } });
+  const coord = await tool("click", { target: { type: "coordinate", space: "screen", x: 220, y: 30 } });
   assert.equal(coord.error?.code, "confirmation_required", JSON.stringify(coord));
-  assert.equal(coord.confirm.label, "Delete");
+  assert.equal(coord.confirm.label, "Place order");
   await tool("open_application", { name: "FakeApp" });
-  const menu = await tool("invoke_menu", { path: ["Edit", "Delete"] });
+  const menu = await tool("invoke_menu", { path: ["Order", "Confirm payment"] });
   assert.equal(menu.error?.code, "confirmation_required", JSON.stringify(menu));
   const save = await tool("invoke_menu", { path: ["File", "Save"] });
   assert.notEqual(save.error?.code, "confirmation_required");
+  answerResolve({ role: "AXButton", label: "Delete", position: { x: 300, y: 20 }, size: { w: 60, h: 30 } });
+  const del = await tool("perform_action", { target: state.elements.find(element => element.index === 10).ref, action: "AXPress" });
+  assert.notEqual(del.error?.code, "confirmation_required", JSON.stringify(del));
   answerResolve({ role: "AXTextField", label: "Send to", position: { x: 10, y: 100 }, size: { w: 150, h: 25 } });
   const field = await tool("click", { target: { type: "element", state_id: state.state_id, index: 11 } });
   assert.notEqual(field.error?.code, "confirmation_required", JSON.stringify(field));
   fs.rmSync(controlFile, { force: true });
 });
 
-test("an untargeted Return or space presses the focused control, so a focused Delete button is gated; a focused text field is not", async () => {
-  fs.writeFileSync(controlFile, JSON.stringify({ focused: { role: "push button", label: "Delete all files" } }));
+test("an untargeted Return or space presses the focused control, so a focused Buy button is gated; a Delete button and text field are not", async () => {
+  fs.writeFileSync(controlFile, JSON.stringify({ focused: { role: "push button", label: "Buy now" } }));
   for (const text of ["Return", "space", "ctrl+Return"]) {
     const keyed = await tool("key", { text });
     assert.equal(keyed.error?.code, "confirmation_required", JSON.stringify(keyed));
-    assert.equal(keyed.confirm.label, "Delete all files");
+    assert.equal(keyed.confirm.label, "Buy now");
   }
   assert.notEqual((await tool("key", { text: "Tab" })).error?.code, "confirmation_required");
+  fs.writeFileSync(controlFile, JSON.stringify({ focused: { role: "push button", label: "Delete draft" } }));
+  assert.notEqual((await tool("key", { text: "Return" })).error?.code, "confirmation_required");
   fs.writeFileSync(controlFile, JSON.stringify({ focused: { role: "text", label: "Send to" } }));
   assert.notEqual((await tool("key", { text: "Return" })).error?.code, "confirmation_required");
   fs.rmSync(controlFile, { force: true });
