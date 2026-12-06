@@ -776,8 +776,10 @@ test("viewport.html state machine handles Antigravity layout, serverTools, stopp
   const html = fs.readFileSync(path.join(ROOT, "src/ui/viewport.html"), "utf8").replace(/__CODEWHALE_CU_VERSION__/g, APP_VERSION);
   assert.match(html, /id="emptyState"[^>]*role="status"[^>]*aria-live="polite"/);
   assert.match(html, /id="statusLine"[^>]*role="status"[^>]*aria-live="polite"/);
-  const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
-  assert.ok(scriptMatch);
+  const scriptStart = html.indexOf("<script>");
+  const scriptEnd = html.lastIndexOf("</script>");
+  assert.ok(scriptStart !== -1 && scriptEnd > scriptStart);
+  const scriptSource = html.slice(scriptStart + "<script>".length, scriptEnd);
 
   function bootHarness({ hostCapabilities = { serverTools: true }, hostContext = { displayMode: "inline" } } = {}) {
     function makeEl(id) {
@@ -860,7 +862,7 @@ test("viewport.html state machine handles Antigravity layout, serverTools, stopp
       },
       Math, Number, String, Boolean, Array, Object, Set, Map, Promise, Error, JSON, RegExp,
     };
-    vm.runInNewContext(scriptMatch[1], sandbox);
+    vm.runInNewContext(scriptSource, sandbox);
     const sendFromParent = (data) => {
       for (const fn of winListeners.get("message") ?? []) fn({ source: parent, data });
     };
