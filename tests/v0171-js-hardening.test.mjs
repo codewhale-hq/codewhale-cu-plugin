@@ -973,6 +973,23 @@ test("viewport.html state machine handles Antigravity layout, serverTools, stopp
   await delay(10);
   assert.equal(h.els.shell.getAttribute("data-state"), "active");
   assert.equal(h.els.reconnectBtn.hidden, true);
+  await delay(60);
+  const fillSwitchPoll = h.posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  assert.ok(fillSwitchPoll);
+  h.sendFromParent({ jsonrpc: "2.0", id: fillSwitchPoll.id, result: { structuredContent: { ok: true, target: { name: "Calculator", pid: 7 } } } });
+  await delay(10);
+  assert.equal(h.els.shell.getAttribute("data-state"), "active", "aux_pane fill view must not pin as a retiring card after Reconnect");
+  assert.equal(h.els.title.textContent, "Codewhale is using Calculator");
+
+  h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ok: true, stopped: true } } });
+  assert.equal(h.els.reconnectBtn.hidden, false);
+  h.els.reconnectBtn.dispatch("click");
+  const pausedProbe = h.posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  h.sendFromParent({ jsonrpc: "2.0", id: pausedProbe.id, result: { structuredContent: { ok: true, paused: true, session_paused: true, target: { name: "Calculator", pid: 7 } } } });
+  await delay(10);
+  assert.equal(h.els.shell.getAttribute("data-state"), "paused");
+  assert.equal(h.els.stopBtn.disabled, false, "recovering from stopped into paused must re-enable Stop");
+  assert.equal(h.els.reconnectBtn.hidden, true, "recovering from stopped into paused must clear stopped state");
 
   h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ok: true, stopped: true } } });
   assert.equal(h.els.reconnectBtn.hidden, false);
@@ -2260,6 +2277,19 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   await delay(10);
   assert.equal(els.modeBadge.textContent, "Switched", "inline card retires itself cleanly when session switches to another app");
   assert.equal(els.reconnectBtn.hidden, false);
+  assert.equal(els.cursor.classList.contains("visible"), false, "retiring inline card clears stale cursor overlay");
+  assert.equal(els.actionPill.classList.contains("visible"), false, "retiring inline card clears stale action pill");
+
+  sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: { name: "Finder" } } });
+  await delay(60);
+  const afterToolInputPoll = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  sendFromParent({
+    jsonrpc: "2.0",
+    id: afterToolInputPoll.id,
+    result: { structuredContent: { ok: true, target: { name: "Finder", pid: 300 }, parked: false, container_mode: "window", data_url: imgUrl } },
+  });
+  await delay(10);
+  assert.equal(els.modeBadge.textContent, "Background", "tool-input clears stale pinned target so fast poll for new app is not marked Switched");
 
   sendFromParent({
     jsonrpc: "2.0",
@@ -2282,7 +2312,7 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   sendFromParent({
     jsonrpc: "2.0",
     method: "ui/notifications/tool-result",
-    params: { structuredContent: { ok: true, tool: "open_application", target: { name: "Mail" }, parked: false, container_mode: "window", data_url: imgUrl } },
+    params: { structuredContent: { ok: true, tool: "open_application", target: { name: "Mail.app" }, parked: false, container_mode: "window", data_url: imgUrl } },
   });
   await delay(60);
   const fixedHeightPoll1 = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
@@ -2292,7 +2322,7 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
     result: { structuredContent: { ok: true, target: { name: "Mail", pid: 120 }, parked: false, container_mode: "window", data_url: imgUrl } },
   });
   await delay(10);
-  assert.equal(els.modeBadge.textContent, "Background", "late PID resolution for the same app must not falsely retire the card");
+  assert.equal(els.modeBadge.textContent, "Background", "late PID resolution and .app suffix normalization for the same app must not falsely retire the card");
   await delay(60);
   const fixedHeightPoll2 = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
   sendFromParent({

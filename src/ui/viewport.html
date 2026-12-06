@@ -416,9 +416,10 @@ body[data-fill="true"] .shell .rail,
 body[data-mode="panel"] .shell .rail,
 body[data-mode="fullscreen"] .shell .rail {
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   padding: 8px 12px;
   border-radius: 0;
   border-left: 0;
@@ -569,6 +570,15 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
 }
 .shell[data-view="expanded"] .size-label {
   display: inline;
+}
+@media (max-width: 440px) {
+  .shell[data-view="expanded"] .size-label {
+    display: none;
+  }
+  .shell[data-view="expanded"] #sizeBtn {
+    width: 28px;
+    padding: 0;
+  }
 }
 .drag-svg {
   position: absolute;
@@ -1030,7 +1040,7 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
   let currentComputer = null;
   let lastTargetKey = null;
   let pinnedInlineTarget = null;
-  let sessionPaneView = false;
+  let appCardView = false;
   let inlineSuperseded = false;
   let lastDataUrl = null;
   let lastFrameHash = null;
@@ -1509,17 +1519,24 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
     return null;
   }
 
+  function normalizeAppName(name) {
+    return String(name || "").trim().replace(/\.app$/i, "").toLowerCase();
+  }
+
   function samePinnedTarget(pinned, next) {
     if (!pinned || !next) return true;
     if (pinned.computer && next.computer && pinned.computer !== next.computer) return false;
     if (pinned.pid != null && next.pid != null) return pinned.pid === next.pid;
-    if (pinned.name && next.name) return pinned.name.toLowerCase() === next.name.toLowerCase();
+    const pn = normalizeAppName(pinned.name);
+    const nn = normalizeAppName(next.name);
+    if (pn && nn) return pn === nn;
     return true;
   }
 
   function renderFrameData(data, opts) {
     if (!data || typeof data !== "object") return;
     const fromPoll = Boolean(opts && opts.fromPoll);
+    const forceProbe = Boolean(opts && opts.forceProbe);
     if (data.computer && typeof data.computer === "string") {
       if (currentComputer && currentComputer !== data.computer) {
         lastFrameHash = null;
@@ -1549,15 +1566,15 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
 
     if (!fromPoll) {
       if (data.viewport === true || data.tool === "preview") {
-        sessionPaneView = true;
+        appCardView = false;
         pinnedInlineTarget = null;
         if (inlineSuperseded) {
           inlineSuperseded = false;
           pollHalted = false;
           consecutiveErrors = 0;
         }
-      } else if (data.tool === "open_application") {
-        sessionPaneView = false;
+      } else if (data.tool === "open_application" || (!isFillLayout() && nextTargetInfo)) {
+        appCardView = true;
         if (inlineSuperseded) {
           inlineSuperseded = false;
           pollHalted = false;
@@ -1565,12 +1582,16 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
         }
       }
     }
-    const isInlineAppCard = !sessionPaneView && (document.body.getAttribute("data-mode") || "inline") === "inline";
-    if (isInlineAppCard && fromPoll && pinnedInlineTarget && nextTargetInfo) {
+    const isInlineAppCard = appCardView && (document.body.getAttribute("data-mode") || "inline") === "inline";
+    if (isInlineAppCard && fromPoll && !forceProbe && pinnedInlineTarget && nextTargetInfo) {
       if (!samePinnedTarget(pinnedInlineTarget, nextTargetInfo)) {
         inlineSuperseded = true;
         pollHalted = true;
         clearPoll();
+        clearOverlayTimers();
+        hideVisualOverlays();
+        activeAction = null;
+        if (actionPill) actionPill.classList.remove("visible");
         shell.setAttribute("data-state", "idle");
         shell.setAttribute("data-working", "false");
         modeBadge.textContent = "Switched";
@@ -1580,11 +1601,17 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
         reportSize();
         return;
       }
-      if (pinnedInlineTarget.pid == null && nextTargetInfo.pid != null) {
-        pinnedInlineTarget = nextTargetInfo;
+      if ((!pinnedInlineTarget.computer && nextTargetInfo.computer)
+          || (pinnedInlineTarget.pid == null && nextTargetInfo.pid != null)
+          || (!pinnedInlineTarget.name && nextTargetInfo.name)) {
+        pinnedInlineTarget = {
+          computer: pinnedInlineTarget.computer || nextTargetInfo.computer,
+          pid: pinnedInlineTarget.pid != null ? pinnedInlineTarget.pid : nextTargetInfo.pid,
+          name: pinnedInlineTarget.name || nextTargetInfo.name,
+        };
       }
     }
-    if (isInlineAppCard && !fromPoll && nextTargetInfo) {
+    if (isInlineAppCard && (!fromPoll || forceProbe) && nextTargetInfo) {
       pinnedInlineTarget = nextTargetInfo;
       inlineSuperseded = false;
     }
@@ -1633,6 +1660,10 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
     }
 
     if (errCode === "control_paused" || data.paused === true || data.session_paused === true) {
+      stopped = false;
+      stopBtn.disabled = false;
+      pollHalted = false;
+      consecutiveErrors = 0;
       paused = true;
       sessionPaused = data.session_paused === true;
       daemonPaused = data.daemon_paused === true || (!sessionPaused && (errCode === "control_paused" || data.paused === true));
@@ -1649,6 +1680,8 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
     }
 
     if (data.ok === false && errCode) {
+      stopped = false;
+      stopBtn.disabled = false;
       const msg = (data.error && data.error.message) || errCode;
       shell.setAttribute("data-state", "paused");
       shell.setAttribute("data-working", "false");
@@ -1660,6 +1693,8 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
       if (PERMANENT_ERRORS.has(errCode)) {
         pollHalted = true;
         clearPoll();
+      } else {
+        pollHalted = false;
       }
       updateActionButtons();
       reportSize();
@@ -1844,7 +1879,7 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
       } else {
         consecutiveErrors = 0;
       }
-      applyToolResult(res, { fromPoll: !forceProbe });
+      applyToolResult(res, { fromPoll: true, forceProbe });
     } catch (err) {
       consecutiveErrors += 1;
       const code = err && typeof err.code === "number" ? err.code : null;
@@ -2072,6 +2107,7 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
           || (a.app_ref && typeof a.app_ref === "object" && (a.app_ref.name || a.app_ref.bundle_id || (Number.isInteger(a.app_ref.pid) ? "pid " + a.app_ref.pid : null)))
           || null;
         if (appLabel) {
+          pinnedInlineTarget = null;
           if (stopped || inlineSuperseded) {
             stopped = false;
             inlineSuperseded = false;
