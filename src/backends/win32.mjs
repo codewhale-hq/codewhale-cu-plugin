@@ -174,6 +174,11 @@ function resolveWin32AgentSource() {
   return fileURLToPath(new URL("../../app/windows/win32-agent.cs", import.meta.url));
 }
 
+function hasNativeAgentAsset() {
+  if (process.env.CODEWHALE_CU_WIN32_AGENT_BIN && fs.existsSync(process.env.CODEWHALE_CU_WIN32_AGENT_BIN)) return true;
+  return fs.existsSync(resolveWin32AgentSource());
+}
+
 function buildAgentHostScript(sourcePath) {
   const compiler = findWinCsc();
   const frameworkDir = compiler ? compiler.frameworkDir : path.join(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319");
@@ -322,13 +327,13 @@ function spawnNativeAgent() {
       if (closed) return;
       closed = true;
       process.removeListener("exit", killOnExit);
-      setStreamsRef(false);
       try { child.stdin.write(JSON.stringify({ id: ++seq, tool: "shutdown", args: {} }) + "\n"); } catch {}
       try { child.stdin.end(); } catch {}
       await new Promise((resolve) => {
-        const t = setTimeout(() => { try { child.kill(); } catch {} resolve(); }, 1_000);
-        t.unref?.();
-        child.once("exit", () => { clearTimeout(t); resolve(); });
+        const done = () => { clearTimeout(t); setStreamsRef(false); resolve(); };
+        const t = setTimeout(() => { try { child.kill(); } catch {} done(); }, 1_000);
+        if (child.exitCode !== null || child.signalCode !== null) { done(); return; }
+        child.once("exit", done);
       });
     },
   };
@@ -338,7 +343,7 @@ export function create(opts = {}) {
   const injectedRun = opts.exec && typeof opts.exec.run === "function" ? opts.exec.run : null;
   const hasCustomRunner = Boolean(injectedRun && injectedRun !== run);
   const injectedAgent = opts.exec && opts.exec.win32Agent ? opts.exec.win32Agent : null;
-  const useNativeAgent = Boolean(injectedAgent) || (process.platform === "win32" && !hasCustomRunner && process.env.CODEWHALE_CU_WIN32_AGENT !== "off");
+  const useNativeAgent = Boolean(injectedAgent) || (process.platform === "win32" && !hasCustomRunner && process.env.CODEWHALE_CU_WIN32_AGENT !== "off" && hasNativeAgentAsset());
   const runner = injectedRun ?? run;
   const browser = createBrowser({ platform: "win32" });
   const onCursorEvent = typeof opts.onCursorEvent === "function" ? opts.onCursorEvent : null;
