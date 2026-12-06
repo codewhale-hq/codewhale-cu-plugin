@@ -19,7 +19,7 @@ test("nativeErrorCode maps sharing_stopped cleanly", () => {
   assert.equal(nativeErrorCode("sharing_stopped: Screen sharing was stopped by the user; no input was sent"), "sharing_stopped");
 });
 
-test("darwin container lifecycle parks on open_application, attaches direct SCStream, unparks on demand and on close, and respects CODEWHALE_CU_CONTAINER modes", async (t) => {
+test("darwin container lifecycle defaults to zero-reconfig window mode, supports focus/park focus-return, opt-in virtual mode, and off mode", async (t) => {
   const prevApproval = process.env.CODEWHALE_CU_APPROVAL;
   const prevContainer = process.env.CODEWHALE_CU_CONTAINER;
   const prevBin = process.env.CODEWHALE_CU_HELPER_BIN;
@@ -66,10 +66,18 @@ test("darwin container lifecycle parks on open_application, attaches direct SCSt
   };
   t.after(() => { fakeLink.alive = false; });
 
+  const nativeCalls = [];
   const runStub = async (_cmd, argv) => {
     const req = JSON.parse(argv[0]);
+    nativeCalls.push(req);
+    if (req.tool === "input_owner") {
+      return { code: 0, stdout: JSON.stringify({ pid: 888, name: "Codewhale", bundle_id: "net.codewhale.desktop" }), stderr: "" };
+    }
     if (req.tool === "app_info") {
-      return { code: 0, stdout: JSON.stringify({ found: true, name: "Notes", pid: 555, bundle_id: "com.apple.Notes", frontmost: false }), stderr: "" };
+      if (req.args?.app_ref?.pid === 888) {
+        return { code: 0, stdout: JSON.stringify({ found: true, name: "Codewhale", pid: 888, bundle_id: "net.codewhale.desktop", frontmost: req.args.activate === true }), stderr: "" };
+      }
+      return { code: 0, stdout: JSON.stringify({ found: true, name: "Notes", pid: 555, bundle_id: "com.apple.Notes", frontmost: req.args.activate === true }), stderr: "" };
     }
     if (req.tool === "input_capabilities") {
       return { code: 0, stdout: JSON.stringify({ window_record: 1, pid_input: 1, hid_pointer: 1, input_owner: 1, element_identity: 1, background_actions: 1, background_focus_guard: 1, container: 1, virtual_display: 1, window_stream: 1 }), stderr: "" };
@@ -78,18 +86,51 @@ test("darwin container lifecycle parks on open_application, attaches direct SCSt
   };
 
   const directBackend = createDarwin({ exec: { run: runStub, startAgent: () => fakeLink } });
-  const opened = await directBackend.open_application({ name: "Notes", activate: false });
-  assert.equal(opened.isolated_desktop, true);
-  assert.equal(opened.container?.parked, true);
-  assert.equal(opened.container?.window_id, 4242);
-  assert.equal(opened.container?.virtual_display_id, 9);
-  assert.equal(opened.container?.streaming, true);
+  const defaultOpened = await directBackend.open_application({ name: "Notes", activate: false });
+  assert.equal(defaultOpened.isolated_desktop, false);
+  assert.equal(defaultOpened.container?.mode, "window");
+  assert.equal(defaultOpened.container?.parked, false);
+  assert.equal(defaultOpened.container?.window_id, 4242);
+  assert.equal(defaultOpened.container?.streaming, true);
+  assert.ok(agentReqs.some((r) => r.cmd === "container_park" && r.payload.virtual_display === false));
+  assert.equal(agentReqs.some((r) => r.cmd === "container_park" && r.payload.virtual_display === true), false);
+  assert.ok(agentReqs.some((r) => r.cmd === "stream_attach" && r.payload.window_id === 4242));
+
+  const focusedWin = await directBackend.focusBoundApp();
+  assert.equal(focusedWin.focused, true);
+  assert.equal(focusedWin.parked, false);
+  assert.equal(focusedWin.mode, "window");
+  assert.ok(agentReqs.some((r) => r.cmd === "intent"));
+  assert.ok(nativeCalls.some((c) => c.tool === "app_info" && c.args.activate === true && c.args.app_ref?.pid === 555));
+
+  const parkedWin = await directBackend.parkContainer();
+  assert.equal(parkedWin.parked, false);
+  assert.equal(parkedWin.backgrounded, true);
+  assert.equal(parkedWin.returned_focus, true);
+  assert.equal(parkedWin.restored_app?.pid, 888);
+  assert.ok(nativeCalls.some((c) => c.tool === "app_info" && c.args.activate === true && c.args.app_ref?.pid === 888));
+
+  await directBackend.closeSession();
+  assert.ok(agentReqs.some((r) => r.cmd === "stream_detach" && r.payload.window_id === 4242));
+
+  agentReqs.length = 0;
+  process.env.CODEWHALE_CU_CONTAINER = "virtual";
+  const virtualOpened = await directBackend.open_application({ name: "Notes", activate: false });
+  assert.equal(virtualOpened.isolated_desktop, true);
+  assert.equal(virtualOpened.container?.parked, true);
+  assert.equal(virtualOpened.container?.window_id, 4242);
+  assert.equal(virtualOpened.container?.virtual_display_id, 9);
+  assert.equal(virtualOpened.container?.streaming, true);
   assert.ok(agentReqs.some((r) => r.cmd === "container_park" && r.payload.virtual_display === true));
   assert.ok(agentReqs.some((r) => r.cmd === "stream_attach" && r.payload.window_id === 4242));
 
-  const unparked = await directBackend.unparkContainer();
+  const unparked = await directBackend.unparkContainer({ keepDisplayTtlMs: 15_000 });
   assert.equal(unparked.unparked, true);
-  assert.ok(agentReqs.some((r) => r.cmd === "container_unpark" && r.payload.pid === 555));
+  assert.ok(agentReqs.some((r) => r.cmd === "container_unpark" && r.payload.pid === 555 && r.payload.keep_display_ttl_ms === 15_000));
+
+  const reparked = await directBackend.parkContainer();
+  assert.equal(reparked.parked, true);
+  assert.equal(reparked.virtual_display_id, 9);
 
   await directBackend.closeSession();
   assert.ok(agentReqs.some((r) => r.cmd === "stream_detach" && r.payload.window_id === 4242));
@@ -352,10 +393,12 @@ test("auto-bind rolls back on failure, enforces mid-session app_denied, and supp
 
 test("multi-session detachContainer scopes unpark/stream_detach to its own pid/window_id and sharing_stopped latches permanently", async (t) => {
   const prevApproval = process.env.CODEWHALE_CU_APPROVAL;
+  const prevContainer = process.env.CODEWHALE_CU_CONTAINER;
   const prevBin = process.env.CODEWHALE_CU_HELPER_BIN;
   const fakeBin = path.join(stateDir, "fake-ax-multisession");
   fs.writeFileSync(fakeBin, "");
   process.env.CODEWHALE_CU_HELPER_BIN = fakeBin;
+  process.env.CODEWHALE_CU_CONTAINER = "virtual";
   delete process.env.CODEWHALE_CU_APPROVAL;
 
   const agentReqs = [];
@@ -394,6 +437,7 @@ test("multi-session detachContainer scopes unpark/stream_detach to its own pid/w
   t.after(() => {
     fakeLink.alive = false;
     if (prevApproval === undefined) delete process.env.CODEWHALE_CU_APPROVAL; else process.env.CODEWHALE_CU_APPROVAL = prevApproval;
+    if (prevContainer === undefined) delete process.env.CODEWHALE_CU_CONTAINER; else process.env.CODEWHALE_CU_CONTAINER = prevContainer;
     if (prevBin === undefined) delete process.env.CODEWHALE_CU_HELPER_BIN; else process.env.CODEWHALE_CU_HELPER_BIN = prevBin;
   });
 
@@ -589,6 +633,7 @@ test("native Obj-C skips macOS purple sharing indicator pill in windowAtPoint an
   assert.equal(caps.container, 1);
   assert.equal(caps.window_stream, 1);
 
+  if (process.env.CODEWHALE_CU_TEST_VIRTUAL_DISPLAY !== "1") return;
   const perms = JSON.parse(spawnSync(testBin, [JSON.stringify({ tool: "permissions", args: {} })], { encoding: "utf8" }).stdout);
   if (!perms.trusted || caps.virtual_display !== 1) return;
 

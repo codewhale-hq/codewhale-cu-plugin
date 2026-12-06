@@ -28,6 +28,7 @@ const MAX_STDIN_LINE_BYTES = 1024 * 1024;
 
 // ---------- per-session runtime state ----------
 let controlStopped = false;
+let sessionPaused = false;
 // Registered computers are shared; the selected destination belongs to this
 // MCP host. Another task must never redirect an implicit input action.
 let activeComputerId = "local";
@@ -55,6 +56,10 @@ const boundContainers = new Map();
 const localDaemonSessionGen = new Map();
 const unsettledBinds = new Map();
 const backendCache = new Map();
+let actionSeq = 0;
+const activeActions = new Map();
+const recentActionsByComputer = new Map();
+const lastActionPointerByComputer = new Map();
 onLocalSessionReconnect(({ sessionId }) => {
   if (sessionId !== SESSION_ID) return;
   const targets = new Set(["local"]);
@@ -66,9 +71,15 @@ onLocalSessionReconnect(({ sessionId }) => {
     boundContainers.delete(id);
     localDaemonSessionGen.delete(id);
     unsettledBinds.delete(id);
+    activeActions.delete(id);
+    recentActionsByComputer.delete(id);
+    lastActionPointerByComputer.delete(id);
     invalidateObservations(id);
     const binding = backendCache.get(id);
-    if (binding) binding.needsRebindOrObservation = true;
+    if (binding) {
+      binding.appExec = null;
+      binding.needsRebindOrObservation = true;
+    }
   }
 });
 const ROUTE_INSPECTION_TOOLS = new Set([
@@ -226,7 +237,7 @@ async function requireUserDecision(params, name, args) {
   let app = null;
   if (targetComputer && targetComputer.transport === "local" && targetComputer.owned !== true
       && ((name === "consent_allow" && typeof args.confirm !== "string") || (isStrict() && name === "app_script"))) {
-    app = process.env.CODEWHALE_CU_APP === "off" ? null : await hello({ timeoutMs: 1_500 });
+    app = process.env.CODEWHALE_CU_APP === "off" ? null : await hello({ timeoutMs: 1_500, includeGrants: false });
     if (app && process.platform === "linux" && !(Number(app.consentProtocol) >= 1)) {
       throw new ServerError("consent_needs_user", "Linux Computer Use approvals are unavailable. Open Computer Use, complete its Linux approval setup, then quit and reopen it. If you choose direct mode for development, set CODEWHALE_CU_APP=off before starting the host; direct mode has no helper controls or held gestures.");
     }
@@ -357,7 +368,7 @@ function appScriptTargets(args) {
 const remoteScriptRefusal = (computer) => new ServerError("unsupported_on_transport", `app_script runs on the local computer only — the ${computer.transport} transport stays a computer-use channel, never a shell`);
 const mayDeliverInput = (requestName) => requestName === "run_actions" || requestName === "trajectory_replay"
   || LEASE_GATED_TOOLS.has(requestName) || (MERGED_EXPANSION[requestName] ?? []).some((wire) => LEASE_GATED_TOOLS.has(wire));
-const cancelledCode = () => (controlStopped ? "control_stopped" : leasePreempted.has(currentSignal()) ? HUMAN_DRIVING : "cancelled");
+const cancelledCode = () => (controlStopped ? "control_stopped" : sessionPaused ? "session_paused" : leasePreempted.has(currentSignal()) ? HUMAN_DRIVING : "cancelled");
 
 function receipt(computer, extra) {
   return {
@@ -386,6 +397,9 @@ async function retireBinding(id) {
   boundApps.delete(id);
   boundContainers.delete(id);
   unsettledBinds.delete(id);
+  activeActions.delete(id);
+  recentActionsByComputer.delete(id);
+  lastActionPointerByComputer.delete(id);
   // A route change means the computer behind the id changed: grants made for
   // the old destination must not ride to the new one.
   consent.dropSession(id);
@@ -394,6 +408,7 @@ async function retireBinding(id) {
   // Mark unusable before awaiting cleanup. A failure, or a catalog rollback,
   // must never resurrect this backend or its observations.
   binding.retired = true;
+  binding.appExec = null;
   binding.needsObservation = true;
   await withSignal(null, async () => {
     const outcomes = await Promise.allSettled([
@@ -988,7 +1003,7 @@ function validateWaitArgs(args) {
 
 async function waitFor(computer, args, switched) {
   const { query, role, exact, state, timeoutSec, intervalMs, limit } = validateWaitArgs(args);
-  const FATAL = new Set(["cancelled", "control_stopped", "computer_route_changed", "app_upgrade_required"]);
+  const FATAL = new Set(["cancelled", "control_stopped", "session_paused", "computer_route_changed", "app_upgrade_required"]);
   const missingApp = (body) => body?.found === false || /application not found/.test(body?.error?.message ?? "");
   const satisfies = (body) => state === "absent" ? body.matched === 0 && !body.tree_truncated : body.matched > 0;
   const observe = (ephemeral, bindWhen = null) => callTool({ name: "get_app_state", arguments: {
@@ -1498,7 +1513,7 @@ async function callTool(params, bindWhen = null) {
   // before required-arg or routing behavior can leak. stop_computer_control
   // stays reachable as the safety valve; the daemon enforces the same set.
   const uiFrameGranted = () => !GRANT || ["screenshot", "zoom", "open_application", "preview", "ui_live_frame"].some((t) => GRANT.has(t));
-  const uiControlGranted = () => !GRANT || args?.action === "stop" || ["open_application", "set_window_frame", "ui_control"].some((t) => GRANT.has(t));
+  const uiControlGranted = () => !GRANT || ["stop", "pause", "resume"].includes(args?.action) || ["open_application", "set_window_frame", "ui_control"].some((t) => GRANT.has(t));
   if (GRANT && requested !== "stop_computer_control" && !(requested === "ui_control" && uiControlGranted()) && !(requested === "ui_live_frame" && uiFrameGranted()) && !GRANT.has(requested) && !GRANT.has(name)) {
     return { content: [{ type: "text", text: JSON.stringify(fail(null, "not_granted", `"${requested}" is outside this session's capability grant (${GRANT.size} tools). The host narrowed this session deliberately; do not look for a workaround.`)) }], isError: true };
   }
@@ -1543,6 +1558,7 @@ async function callTool(params, bindWhen = null) {
   }
   if (name === "stop_computer_control") {
     controlStopped = true;
+    sessionPaused = false;
     for (const request of requests.values()) {
       if (request.name && request.name !== "stop_computer_control") request.controller.abort();
     }
@@ -1555,6 +1571,9 @@ async function callTool(params, bindWhen = null) {
   }
   if (controlStopped && !READ_ONLY_TOOLS.has(name)) {
     return { content: [{ type: "text", text: JSON.stringify(fail(null, "control_stopped", "stop_computer_control is active; no further actions are permitted this session")) }], isError: true };
+  }
+  if (sessionPaused && !READ_ONLY_TOOLS.has(name)) {
+    return { content: [{ type: "text", text: JSON.stringify(fail(null, "session_paused", "Computer Use is paused from the live viewport. Click Resume in the viewport to continue.")) }], isError: true };
   }
   // Reversible, unlike the kill switch: while a person holds the control
   // lease, input tools refuse and observation keeps working.
@@ -1597,6 +1616,7 @@ async function callTool(params, bindWhen = null) {
       try {
         for (const call of calls) {
           if (controlStopped && !READ_ONLY_TOOLS.has(call.tool)) { results.push({ tool: call.tool, ok: false, code: "control_stopped" }); break; }
+          if (sessionPaused && !READ_ONLY_TOOLS.has(call.tool)) { results.push({ tool: call.tool, ok: false, code: "session_paused" }); break; }
           // A redacted step carries a placeholder, not what was entered —
           // replaying it would type "[redacted]" into the app.
           if (cannotReplay(call)) { results.push({ tool: call.tool, ok: false, code: "not_replayable" }); break; }
@@ -1819,8 +1839,16 @@ async function callTool(params, bindWhen = null) {
   if (name === "preview" && args.enabled === undefined) {
     const target = boundApps.get(computer.id) ?? null;
     const cachedContainer = boundContainers.get(computer.id) ?? null;
+    const bindingPreview = backendCache.get(computer.id) ?? null;
     const sc = {
       ok: true, enabled: true, viewport: true, waiting: !target, computer: computer.id, target,
+      session_paused: sessionPaused,
+      paused: sessionPaused,
+      container_capable: isContainerCapable(computer, bindingPreview),
+      container_mode: cachedContainer?.mode ?? configuredContainerMode(computer, bindingPreview),
+      active_action: activeActions.get(computer.id) ?? null,
+      recent_actions: recentActionsByComputer.get(computer.id) ?? [],
+      action_seq: actionSeq,
       ...(cachedContainer ? { container: cachedContainer, parked: cachedContainer.parked === true, streaming: cachedContainer.streaming === true } : {}),
     };
     return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ...sc, tool: name, switched })) }], structuredContent: sc };
@@ -1828,6 +1856,10 @@ async function callTool(params, bindWhen = null) {
 
   let binding;
   let dispatched = false;
+  let trackedAction = null;
+  let trackedArgs = args;
+  let trackedOk = false;
+  let trackedResult = null;
   try {
     binding = await bindComputer(computer);
     if (binding.needsObservation && !ROUTE_INSPECTION_TOOLS.has(name)) {
@@ -1848,6 +1880,7 @@ async function callTool(params, bindWhen = null) {
     }
     let gateResult;
     const localExecutor = computer.transport === "local" ? await executorFor(computer, binding) : null;
+    if (localExecutor?.kind === "app") binding.appExec = localExecutor;
     const helperOwnsConsent = computer.owned !== true && localExecutor?.kind === "app" && Number(localExecutor.app?.hostTrustProtocol) >= 1;
     if (!helperOwnsConsent) {
       try { gateResult = await consentCheck(computer, name, args); }
@@ -1958,8 +1991,11 @@ async function callTool(params, bindWhen = null) {
       // Re-check the kill switch: a stop that arrived while the executor was
       // being resolved still blocks this dispatch.
       if (controlStopped && !READ_ONLY_TOOLS.has(name)) throw new ServerError("control_stopped", "stop_computer_control is active; no further actions are permitted this session");
+      if (sessionPaused && !READ_ONLY_TOOLS.has(name)) throw new ServerError("session_paused", "Computer Use is paused from the live viewport. Click Resume in the viewport to continue.");
       assertNoPrompt(name, args);
       assertLease(name);
+      trackedArgs = wireArgs;
+      trackedAction = startActionTelemetry(computer, name, wireArgs);
       inFlight++;
       try {
         dispatched = true;
@@ -1975,8 +2011,14 @@ async function callTool(params, bindWhen = null) {
           return r.data;
         };
         data = name === "type" ? await invokeType(invoke, wireArgs) : await invoke(backendMethod, wireArgs);
+        trackedOk = true;
+        trackedResult = data;
       } finally {
         inFlight--;
+        if (trackedAction) {
+          finishActionTelemetry(computer, trackedAction, trackedArgs, trackedResult, trackedOk);
+          trackedAction = null;
+        }
       }
       await assertCurrentRoute(computer, binding, true);
       if (Array.isArray(data)) data = { items: data };
@@ -2024,16 +2066,25 @@ async function callTool(params, bindWhen = null) {
       throwIfAborted();
       await assertCurrentRoute(computer, binding);
       if (controlStopped && !READ_ONLY_TOOLS.has(name)) throw new ServerError("control_stopped", "stop_computer_control is active; no further actions are permitted this session");
+      if (sessionPaused && !READ_ONLY_TOOLS.has(name)) throw new ServerError("session_paused", "Computer Use is paused from the live viewport. Click Resume in the viewport to continue.");
       assertNoPrompt(name, args);
       assertLease(name);
+      trackedArgs = prepared;
+      trackedAction = startActionTelemetry(computer, name, prepared);
       inFlight++;
       try {
         dispatched = true;
         data = name === "type"
           ? await invokeType((tool, a) => backend[BACKEND_METHOD[tool] ?? tool](a), prepared)
           : await backend[backendMethod](prepared);
+        trackedOk = true;
+        trackedResult = data;
       } finally {
         inFlight--;
+        if (trackedAction) {
+          finishActionTelemetry(computer, trackedAction, trackedArgs, trackedResult, trackedOk);
+          trackedAction = null;
+        }
       }
       await assertCurrentRoute(computer, binding, true);
       if (Array.isArray(data)) data = { items: data }; // keep receipts objects
@@ -2303,8 +2354,14 @@ async function callTool(params, bindWhen = null) {
         container: effectiveContainer,
         parked: effectiveContainer?.parked === true || data.isolated_desktop === true,
         streaming: effectiveContainer?.streaming === true,
+        container_capable: isContainerCapable(computer, binding),
+        container_mode: effectiveContainer?.mode ?? configuredContainerMode(computer, binding),
+        session_paused: sessionPaused,
         pixels: data.pixels ?? null,
         mode: data.activate ? "foreground" : "background",
+        active_action: activeActions.get(computer.id) ?? null,
+        recent_actions: recentActionsByComputer.get(computer.id) ?? [],
+        action_seq: actionSeq,
       };
     }
     return { content, ...(viewportStructured ? { structuredContent: viewportStructured } : {}), ...(valueUnverified ? { isError: true } : {}) };
@@ -2590,6 +2647,326 @@ async function shrinkImageForViewport(input, { isFile = false, maxDim = 960 } = 
   }
 }
 
+const TELEMETRY_SKIP_TOOLS = new Set([
+  "ui_live_frame", "ui_control", "preview", "computer_list", "consent_status",
+  "list_sessions", "trajectory_status", "run_actions",
+]);
+const SENSITIVE_ROLE_RE = /secure|password/i;
+const SENSITIVE_LABEL_RE = /pass|secret|token|pin|otp|code|ssn|card/i;
+const SPECIAL_KEYCAPS = {
+  return: "↩", enter: "↩", kpenter: "↩",
+  escape: "⎋", esc: "⎋",
+  tab: "⇥",
+  delete: "⌫", backspace: "⌫",
+  forwarddelete: "⌦", del: "⌦",
+  space: "Space", spacebar: "Space",
+  up: "↑", arrowup: "↑",
+  down: "↓", arrowdown: "↓",
+  left: "←", arrowleft: "←",
+  right: "→", arrowright: "→",
+  home: "Home", end: "End",
+  pageup: "PgUp", pgup: "PgUp",
+  pagedown: "PgDn", pgdn: "PgDn",
+};
+const MODIFIER_KEYCAPS = {
+  cmd: "⌘", command: "⌘", meta: "⌘", win: "⌘", super: "⌘",
+  ctrl: "⌃", control: "⌃",
+  alt: "⌥", opt: "⌥", option: "⌥",
+  shift: "⇧",
+};
+
+function cleanTelemetryText(value, limit = 32) {
+  let out = "";
+  for (const ch of String(value ?? "")) {
+    const code = ch.codePointAt(0);
+    if (code < 0x20 || code === 0x7f || (code >= 0x200b && code <= 0x200f) || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0xfeff || code === 0x2028 || code === 0x2029) {
+      out += " ";
+    } else {
+      out += ch;
+    }
+  }
+  const collapsed = out.replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  return collapsed.length > limit ? `${collapsed.slice(0, Math.max(1, limit - 1))}…` : collapsed;
+}
+
+function sanitizeKeycap(rawText) {
+  if (typeof rawText !== "string") return null;
+  const raw = rawText.trim();
+  if (!raw || raw.length > 64) return null;
+  const tokens = raw === "+" ? ["+"] : raw.endsWith("++") ? [...raw.slice(0, -2).split("+"), "+"] : raw.split("+");
+  const parts = tokens.map((s) => {
+    const k = s.trim().toLowerCase();
+    return k.length > 1 ? k.replace(/[\s_-]/g, "") : k;
+  }).filter(Boolean);
+  if (!parts.length) return null;
+  const mods = [];
+  let main = null;
+  for (const p of parts) {
+    if (MODIFIER_KEYCAPS[p]) {
+      if (!mods.includes(MODIFIER_KEYCAPS[p])) mods.push(MODIFIER_KEYCAPS[p]);
+    } else {
+      if (main !== null) return null;
+      main = p;
+    }
+  }
+  if (!main) return null;
+  const fMatch = /^f([1-9]|1[0-2])$/.exec(main);
+  const special = SPECIAL_KEYCAPS[main] ?? (fMatch ? `F${fMatch[1]}` : null);
+  if (!mods.length) return special;
+  if (special) return `${mods.join("")}${special}`;
+  if (/^[a-z0-9]$/.test(main)) return `${mods.join("")}${main.toUpperCase()}`;
+  if (/^[,.\/;'\[\]\\\-=`+]$/.test(main)) return `${mods.join("")}${main}`;
+  return null;
+}
+
+function resolveTelemetryTargetMeta(args, result, computer) {
+  let role = String(result?.element?.role ?? args?.target?.role ?? "");
+  let rawLabel = String(result?.element?.label ?? args?.target?.label ?? "");
+  if ((!role || !rawLabel) && args?.target?.type === "element" && computer) {
+    try {
+      const resolved = resolveElement(args.target, computer);
+      if (!role && resolved?.element?.role) role = String(resolved.element.role);
+      if (!rawLabel) rawLabel = String(resolved?.element?.label ?? resolved?.element?.title ?? resolved?.element?.description ?? "");
+    } catch {}
+  }
+  return { role, rawLabel, label: cleanTelemetryText(rawLabel, 32) };
+}
+
+function describeActionForViewport(tool, args, result, computer) {
+  const { role, rawLabel, label } = resolveTelemetryTargetMeta(args, result, computer);
+  if (tool === "type" || tool === "set_value" || tool === "browser_type") {
+    if (SENSITIVE_ROLE_RE.test(role) || SENSITIVE_LABEL_RE.test(rawLabel)) {
+      return { activeLabel: "Typing in protected field", doneLabel: "Typed in protected field", keycap: null };
+    }
+    if (label) {
+      return { activeLabel: `Typing in '${label}'`, doneLabel: `Typed in '${label}'`, keycap: null };
+    }
+    return { activeLabel: "Typing…", doneLabel: "Typed text", keycap: null };
+  }
+  if (tool === "key" || tool === "hold_key" || tool === "browser_key") {
+    const keycap = sanitizeKeycap(tool === "browser_key" ? args?.key : args?.text);
+    if (keycap) {
+      return tool === "hold_key"
+        ? { activeLabel: `Holding ${keycap}`, doneLabel: `Held ${keycap}`, keycap }
+        : { activeLabel: `Pressing ${keycap}`, doneLabel: `Pressed ${keycap}`, keycap };
+    }
+    return { activeLabel: "Key press", doneLabel: "Key press", keycap: null };
+  }
+  if (tool === "write_clipboard") return { activeLabel: "Updating clipboard", doneLabel: "Updated clipboard", keycap: null };
+  if (tool === "read_clipboard") return { activeLabel: "Reading clipboard", doneLabel: "Read clipboard", keycap: null };
+  if (tool === "app_script") return { activeLabel: "Running script", doneLabel: "Ran script", keycap: null };
+  if (tool === "left_click" || tool === "middle_click" || tool === "browser_click") {
+    return label
+      ? { activeLabel: `Clicking '${label}'`, doneLabel: `Clicked '${label}'`, keycap: null }
+      : { activeLabel: "Clicking", doneLabel: "Clicked", keycap: null };
+  }
+  if (tool === "double_click") {
+    return label
+      ? { activeLabel: `Double-clicking '${label}'`, doneLabel: `Double-clicked '${label}'`, keycap: null }
+      : { activeLabel: "Double-clicking", doneLabel: "Double-clicked", keycap: null };
+  }
+  if (tool === "triple_click") {
+    return label
+      ? { activeLabel: `Triple-clicking '${label}'`, doneLabel: `Triple-clicked '${label}'`, keycap: null }
+      : { activeLabel: "Triple-clicking", doneLabel: "Triple-clicked", keycap: null };
+  }
+  if (tool === "right_click") {
+    return label
+      ? { activeLabel: `Right-clicking '${label}'`, doneLabel: `Right-clicked '${label}'`, keycap: null }
+      : { activeLabel: "Right-clicking", doneLabel: "Right-clicked", keycap: null };
+  }
+  if (tool === "left_click_drag") return { activeLabel: "Dragging", doneLabel: "Dragged", keycap: null };
+  if (tool === "mouse_move" || tool === "left_mouse_down" || tool === "left_mouse_up") return { activeLabel: "Moving pointer", doneLabel: "Moved pointer", keycap: null };
+  if (tool === "scroll" || tool === "browser_scroll") {
+    const dir = ["up", "down", "left", "right"].includes(args?.direction) ? args.direction : "down";
+    return { activeLabel: `Scrolling ${dir}`, doneLabel: `Scrolled ${dir}`, keycap: null };
+  }
+  if (tool === "open_application") {
+    const appLabel = cleanTelemetryText(result?.resolved?.name ?? args?.name ?? args?.bundle_id ?? "", 32);
+    return { activeLabel: appLabel ? `Opening ${appLabel}` : "Opening app", doneLabel: appLabel ? `Opened ${appLabel}` : "Opened app", keycap: null };
+  }
+  if (tool === "screenshot" || tool === "browser_screenshot") return { activeLabel: "Taking screenshot", doneLabel: "Captured screenshot", keycap: null };
+  if (tool === "zoom") return { activeLabel: "Zooming view", doneLabel: "Zoomed view", keycap: null };
+  if (tool === "get_app_state" || tool === "find_elements" || tool === "wait_for" || tool === "browser_snapshot") return { activeLabel: "Inspecting UI", doneLabel: "Inspected UI", keycap: null };
+  if (tool === "perform_action") {
+    return label
+      ? { activeLabel: `Activating '${label}'`, doneLabel: `Activated '${label}'`, keycap: null }
+      : { activeLabel: "Performing action", doneLabel: "Performed action", keycap: null };
+  }
+  if (tool === "invoke_menu") {
+    const item = Array.isArray(args?.path) && args.path.length ? cleanTelemetryText(args.path.at(-1), 28) : "";
+    return item
+      ? { activeLabel: `Menu '${item}'`, doneLabel: `Chose '${item}'`, keycap: null }
+      : { activeLabel: "Opening menu", doneLabel: "Used menu", keycap: null };
+  }
+  if (tool === "focus") {
+    if (SENSITIVE_ROLE_RE.test(role) || SENSITIVE_LABEL_RE.test(rawLabel)) {
+      return { activeLabel: "Focusing protected field", doneLabel: "Focused protected field", keycap: null };
+    }
+    return label
+      ? { activeLabel: `Focusing '${label}'`, doneLabel: `Focused '${label}'`, keycap: null }
+      : { activeLabel: "Focusing control", doneLabel: "Focused control", keycap: null };
+  }
+  if (tool === "select_text") return { activeLabel: "Selecting text", doneLabel: "Selected text", keycap: null };
+  if (tool === "set_window_frame") return { activeLabel: "Moving window", doneLabel: "Moved window", keycap: null };
+  if (tool === "kill_app") {
+    const appLabel = cleanTelemetryText(result?.name ?? args?.name ?? args?.bundle_id ?? "", 32);
+    return { activeLabel: appLabel ? `Quitting ${appLabel}` : "Quitting app", doneLabel: appLabel ? `Quit ${appLabel}` : "Quit app", keycap: null };
+  }
+  if (tool === "browser_navigate") return { activeLabel: "Navigating page", doneLabel: "Navigated page", keycap: null };
+  const fallback = cleanTelemetryText(String(tool ?? "").replace(/_/g, " "), 32) || "Working";
+  return { activeLabel: fallback, doneLabel: fallback, keycap: null };
+}
+
+function recordActionPointer(computerId, tool, args, result, seq, keycap) {
+  const now = Date.now();
+  if (tool === "left_click_drag" || tool === "left_mouse_up") {
+    const to = result?.to ?? result?.at ?? args?.to ?? args?.target;
+    const from = result?.from ?? args?.from_target;
+    if (to && Number.isFinite(to.x) && Number.isFinite(to.y)) {
+      lastActionPointerByComputer.set(computerId, {
+        x: to.x, y: to.y,
+        ...(from && Number.isFinite(from.x) && Number.isFinite(from.y) ? { from_x: from.x, from_y: from.y } : {}),
+        kind: "drag", click: true, clicks: 1, seq, at: now,
+      });
+    }
+    return;
+  }
+  if (tool === "left_click" || tool === "double_click" || tool === "triple_click" || tool === "right_click" || tool === "middle_click") {
+    const pt = result?.at ?? args?.target;
+    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      const clicks = tool === "triple_click" ? 3 : tool === "double_click" ? 2 : 1;
+      const kind = tool === "right_click" ? "right_click" : clicks >= 2 ? "double_click" : "click";
+      lastActionPointerByComputer.set(computerId, { x: pt.x, y: pt.y, kind, click: true, clicks, seq, at: now });
+    }
+    return;
+  }
+  if (tool === "scroll") {
+    const pt = args?.target;
+    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      const scroll_dir = ["up", "down", "left", "right"].includes(args?.direction) ? args.direction : "down";
+      lastActionPointerByComputer.set(computerId, { x: pt.x, y: pt.y, kind: "scroll", click: false, scroll_dir, seq, at: now });
+    }
+    return;
+  }
+  if (tool === "mouse_move" || tool === "left_mouse_down" || tool === "focus" || tool === "perform_action" || tool === "type" || tool === "set_value") {
+    const pt = result?.at ?? args?.target;
+    if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+      const isClick = tool === "perform_action";
+      lastActionPointerByComputer.set(computerId, { x: pt.x, y: pt.y, kind: isClick ? "click" : "move", click: isClick, ...(isClick ? { clicks: 1 } : {}), seq, at: now });
+    }
+    return;
+  }
+  if ((tool === "key" || tool === "hold_key" || tool === "browser_key") && keycap) {
+    const prev = lastActionPointerByComputer.get(computerId);
+    lastActionPointerByComputer.set(computerId, {
+      ...(prev && Number.isFinite(prev.x) && Number.isFinite(prev.y) ? { x: prev.x, y: prev.y } : {}),
+      kind: "key", click: false, keycap, seq, at: now,
+    });
+  }
+}
+
+function startActionTelemetry(computer, tool, args) {
+  if (!computer || TELEMETRY_SKIP_TOOLS.has(tool)) return null;
+  const seq = ++actionSeq;
+  const desc = describeActionForViewport(tool, args, null, computer);
+  const entry = { seq, tool, label: desc.activeLabel, ...(desc.keycap ? { keycap: desc.keycap } : {}), started_at: Date.now() };
+  activeActions.set(computer.id, entry);
+  recordActionPointer(computer.id, tool, args, null, seq, desc.keycap);
+  return { seq, tool };
+}
+
+function finishActionTelemetry(computer, token, args, result, ok) {
+  if (!computer || !token) return;
+  const current = activeActions.get(computer.id);
+  if (current && current.seq === token.seq) activeActions.delete(computer.id);
+  const doneSeq = ++actionSeq;
+  const desc = describeActionForViewport(token.tool, args, result, computer);
+  recordActionPointer(computer.id, token.tool, args, result, doneSeq, desc.keycap);
+  const list = recentActionsByComputer.get(computer.id) ?? [];
+  list.push({ seq: doneSeq, tool: token.tool, label: desc.doneLabel, ...(desc.keycap ? { keycap: desc.keycap } : {}), ok: ok === true, at: Date.now() });
+  if (list.length > 5) list.splice(0, list.length - 5);
+  recentActionsByComputer.set(computer.id, list);
+}
+
+function normalizeViewportPointer(computerId, frame) {
+  const basePtr = frame?.pointer && typeof frame.pointer === "object" ? frame.pointer : null;
+  const actionPtr = lastActionPointerByComputer.get(computerId);
+  if (!actionPtr || Date.now() - actionPtr.at > 15_000) return basePtr;
+  let bounds = null;
+  const f = frame?.frame;
+  if (f && Number.isFinite(f.x) && Number.isFinite(f.y) && f.w > 0 && f.h > 0) {
+    bounds = f;
+  } else {
+    const raster = lastRasters.get(computerId);
+    if (raster?.origin && Number.isFinite(raster.origin.x) && Number.isFinite(raster.origin.y)) {
+      const scale = raster.scale && raster.scale > 0 ? raster.scale : 1;
+      const w = raster.origin.w > 0 ? raster.origin.w : (raster.pixels?.w > 0 ? raster.pixels.w / scale : 0);
+      const h = raster.origin.h > 0 ? raster.origin.h : (raster.pixels?.h > 0 ? raster.pixels.h / scale : 0);
+      if (w > 0 && h > 0) bounds = { x: raster.origin.x, y: raster.origin.y, w, h };
+    }
+  }
+  const clamp = (v) => Math.max(0, Math.min(1, v));
+  if (actionPtr.kind === "key" && actionPtr.keycap) {
+    if (basePtr && typeof basePtr.nx === "number" && typeof basePtr.ny === "number") {
+      return { ...basePtr, kind: "key", click: false, keycap: actionPtr.keycap, seq: actionPtr.seq };
+    }
+    if (bounds && Number.isFinite(actionPtr.x) && Number.isFinite(actionPtr.y)) {
+      return { nx: clamp((actionPtr.x - bounds.x) / bounds.w), ny: clamp((actionPtr.y - bounds.y) / bounds.h), kind: "key", click: false, keycap: actionPtr.keycap, seq: actionPtr.seq };
+    }
+    return { kind: "key", keycap: actionPtr.keycap, seq: actionPtr.seq };
+  }
+  if (bounds && Number.isFinite(actionPtr.x) && Number.isFinite(actionPtr.y)) {
+    const rawNx = (actionPtr.x - bounds.x) / bounds.w;
+    const rawNy = (actionPtr.y - bounds.y) / bounds.h;
+    if (rawNx >= -0.05 && rawNx <= 1.05 && rawNy >= -0.05 && rawNy <= 1.05) {
+      const out = {
+        nx: clamp(rawNx),
+        ny: clamp(rawNy),
+        kind: actionPtr.kind,
+        ...(actionPtr.click ? { click: true } : {}),
+        ...(actionPtr.clicks ? { clicks: actionPtr.clicks } : {}),
+        ...(actionPtr.scroll_dir ? { scroll_dir: actionPtr.scroll_dir } : {}),
+        ...(actionPtr.keycap ? { keycap: actionPtr.keycap } : {}),
+        seq: actionPtr.seq,
+      };
+      if (Number.isFinite(actionPtr.from_x) && Number.isFinite(actionPtr.from_y)) {
+        out.from_nx = clamp((actionPtr.from_x - bounds.x) / bounds.w);
+        out.from_ny = clamp((actionPtr.from_y - bounds.y) / bounds.h);
+      }
+      return out;
+    }
+  }
+  return basePtr;
+}
+
+function configuredContainerMode(computer, binding) {
+  if (!computer || computer.transport !== "local") return "off";
+  if (computerPlatform(computer, binding?.backend) !== "darwin") return "off";
+  const raw = String(process.env.CODEWHALE_CU_CONTAINER ?? "").trim().toLowerCase();
+  if (raw === "off" || raw === "0" || raw === "false" || raw === "none") return "off";
+  if (raw === "virtual" || raw === "virtual_display" || raw === "isolated") return "virtual";
+  return "window";
+}
+
+function isContainerCapable(computer, binding) {
+  return configuredContainerMode(computer, binding) !== "off";
+}
+
+async function resolveUiExecutor(computer, binding) {
+  if (!binding) return null;
+  if (computer.transport === "local" && process.env.CODEWHALE_CU_APP !== "off" && binding.appExec) {
+    return binding.appExec;
+  }
+  const ex = await executorFor(computer, binding);
+  if (ex?.kind === "app") {
+    binding.usedApp = true;
+    binding.appExec = ex;
+  }
+  return ex;
+}
+
 async function handleUiLiveFrame(args = {}) {
   const cid = args.computer ?? activeComputerId;
   let computer = null;
@@ -2603,28 +2980,50 @@ async function handleUiLiveFrame(args = {}) {
   const routeChanged = Boolean(rawBinding && (rawBinding.route !== route || rawBinding.retired));
   let binding = routeChanged ? null : rawBinding;
   const currentTarget = () => (routeChanged ? null : (boundApps.get(computer.id) ?? null));
+  const containerMode = configuredContainerMode(computer, binding);
+  const containerCapable = containerMode !== "off";
   if (controlStopped) {
-    const sc = { ok: true, stopped: true, computer: computer.id, target: currentTarget() };
+    const sc = {
+      ok: true,
+      stopped: true,
+      paused: false,
+      session_paused: false,
+      daemon_paused: false,
+      container_capable: containerCapable,
+      container_mode: containerMode,
+      computer: computer.id,
+      target: currentTarget(),
+      active_action: null,
+      recent_actions: [],
+      action_seq: actionSeq,
+    };
     return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
   }
   const maxDim = Number.isInteger(args.max_dimension) ? Math.min(1280, Math.max(256, args.max_dimension)) : 960;
+  const ifNoneMatch = typeof args.if_none_match === "string" && args.if_none_match.length > 0 && args.if_none_match.length <= 128 ? args.if_none_match : null;
   let frame = null;
   let ex = null;
   const propagateCodes = new Set(["sharing_stopped", "control_stopped", "control_paused", "app_denied", "screen_locked", "screen_recording_missing", "app_unavailable", "host_revoked", "consent_pending", "protected_application"]);
   try {
     if (!binding && !routeChanged && computer.transport === "local" && process.env.CODEWHALE_CU_APP !== "off") {
-      const live = process.env.CODEWHALE_CU_TEST_REMOTE === "1" || Boolean(await hello({ timeoutMs: 500 }));
+      const live = process.env.CODEWHALE_CU_TEST_REMOTE === "1" || Boolean(await hello({ timeoutMs: 500, includeGrants: false }));
       if (live) binding = await bindComputer(computer);
     }
-    ex = binding ? await executorFor(computer, binding) : null;
-    if (ex?.kind === "app" && binding) binding.usedApp = true;
+    ex = binding ? await resolveUiExecutor(computer, binding) : null;
     if (ex?.kind === "app" && typeof ex.remote === "function") {
       let rep = null;
       try {
-        rep = await ex.remote({ tool: "ui_live_frame", max_dimension: maxDim }, { timeoutMs: 4_000 });
+        rep = await ex.remote({ tool: "ui_live_frame", max_dimension: maxDim, ...(ifNoneMatch ? { if_none_match: ifNoneMatch } : {}) }, { timeoutMs: 4_000 });
       } catch (err) {
+        if (err?.code === "app_unavailable" || err?.code === "app_session_closed") {
+          if (binding) binding.appExec = null;
+        }
         if (err?.code === "app_session_closed") {
-          const sc = { ok: true, stopped: true, computer: computer.id, target: currentTarget() };
+          const sc = {
+            ok: true, stopped: true, paused: false, session_paused: false, daemon_paused: false,
+            container_capable: containerCapable, computer: computer.id, target: currentTarget(),
+            active_action: null, recent_actions: [], action_seq: actionSeq,
+          };
           return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
         }
         if (propagateCodes.has(err?.code)) throw err;
@@ -2638,7 +3037,7 @@ async function handleUiLiveFrame(args = {}) {
     } else if (computer.transport === "local") {
       const cached = binding?.backend ?? null;
       if (typeof cached?.liveFrame === "function") {
-        frame = await cached.liveFrame({ max_dimension: maxDim });
+        frame = await cached.liveFrame({ max_dimension: maxDim, ...(ifNoneMatch ? { if_none_match: ifNoneMatch } : {}) });
       }
     }
   } catch (err) {
@@ -2655,6 +3054,8 @@ async function handleUiLiveFrame(args = {}) {
     boundContainers.delete(computer.id);
     lastRasters.delete(computer.id);
     lastRasterFrameCache.delete(computer.id);
+    activeActions.delete(computer.id);
+    lastActionPointerByComputer.delete(computer.id);
     if (genChanged && binding) binding.needsRebindOrObservation = true;
   } else if (frame?.container) {
     boundContainers.set(computer.id, { ...frame.container });
@@ -2662,84 +3063,109 @@ async function handleUiLiveFrame(args = {}) {
     const prev = boundContainers.get(computer.id);
     boundContainers.set(computer.id, { ...prev, parked: frame.parked, streaming: frame.streaming === true, virtual_display_id: frame.parked ? (frame.virtual_display_id || prev.virtual_display_id || 0) : 0 });
   }
-  if (!routeChanged && !frame?.data_url && !frame?.stopped && !frame?.paused && !frame?.target_exited) {
+  if (!routeChanged && !frame?.data_url && frame?.unchanged !== true && !frame?.stopped && !frame?.paused && !frame?.target_exited) {
     const raster = lastRasters.get(computer.id);
     if (raster && (!raster.route || raster.route === route)) {
-      try {
-        let cachedEntry = lastRasterFrameCache.get(computer.id);
-        if (!cachedEntry || cachedEntry.raster_id !== raster.raster_id) {
-          let bytes = null;
-          if (computer.transport === "local" && raster.file && fs.existsSync(raster.file)) {
-            const st = fs.statSync(raster.file);
-            if (st.size > 0 && st.size <= VIEWPORT_MAX_RAW_BYTES) bytes = fs.readFileSync(raster.file);
-            else if (st.size > VIEWPORT_MAX_RAW_BYTES) bytes = await shrinkImageForViewport(raster.file, { isFile: true, maxDim });
-          } else if (computer.transport !== "local" && raster.sourceFile && typeof ex?.readImage === "function") {
-            const img = await ex.readImage(raster.sourceFile, { maxBytes: 2_500_000 }).catch(() => null);
-            if (img?.data?.length) {
-              bytes = img.data.length <= VIEWPORT_MAX_RAW_BYTES
-                ? img.data
-                : await shrinkImageForViewport(img.data, { isFile: false, maxDim });
+      const rasterHash = `r-${raster.raster_id}`;
+      if (ifNoneMatch && ifNoneMatch === rasterHash) {
+        frame = {
+          ...(frame ?? { ok: true }),
+          unchanged: true,
+          frame_hash: rasterHash,
+          pixels: raster.pixels ?? null,
+          source: "last-raster",
+        };
+      } else {
+        try {
+          let cachedEntry = lastRasterFrameCache.get(computer.id);
+          if (!cachedEntry || cachedEntry.raster_id !== raster.raster_id) {
+            let bytes = null;
+            if (computer.transport === "local" && raster.file && fs.existsSync(raster.file)) {
+              const st = fs.statSync(raster.file);
+              if (st.size > 0 && st.size <= VIEWPORT_MAX_RAW_BYTES) bytes = fs.readFileSync(raster.file);
+              else if (st.size > VIEWPORT_MAX_RAW_BYTES) bytes = await shrinkImageForViewport(raster.file, { isFile: true, maxDim });
+            } else if (computer.transport !== "local" && raster.sourceFile && typeof ex?.readImage === "function") {
+              const img = await ex.readImage(raster.sourceFile, { maxBytes: 2_500_000 }).catch(() => null);
+              if (img?.data?.length) {
+                bytes = img.data.length <= VIEWPORT_MAX_RAW_BYTES
+                  ? img.data
+                  : await shrinkImageForViewport(img.data, { isFile: false, maxDim });
+              }
             }
+            if (bytes?.length) {
+              const mime = bytes[0] === 0xff ? "image/jpeg" : "image/png";
+              cachedEntry = {
+                raster_id: raster.raster_id,
+                data_url: `data:${mime};base64,${bytes.toString("base64")}`,
+                mime,
+                pixels: raster.pixels ?? null,
+              };
+            } else {
+              cachedEntry = { raster_id: raster.raster_id, data_url: null, mime: null, pixels: raster.pixels ?? null };
+            }
+            lastRasterFrameCache.set(computer.id, cachedEntry);
           }
-          if (bytes?.length) {
-            const mime = bytes[0] === 0xff ? "image/jpeg" : "image/png";
-            cachedEntry = {
-              raster_id: raster.raster_id,
-              data_url: `data:${mime};base64,${bytes.toString("base64")}`,
-              mime,
-              pixels: raster.pixels ?? null,
+          if (cachedEntry.data_url) {
+            frame = {
+              ...(frame ?? { ok: true }),
+              data_url: cachedEntry.data_url,
+              frame_hash: rasterHash,
+              mime: cachedEntry.mime,
+              pixels: cachedEntry.pixels,
+              source: "last-raster",
             };
-          } else {
-            cachedEntry = { raster_id: raster.raster_id, data_url: null, mime: null, pixels: raster.pixels ?? null };
           }
-          lastRasterFrameCache.set(computer.id, cachedEntry);
-        }
-        if (cachedEntry.data_url) {
-          frame = {
-            ...(frame ?? { ok: true }),
-            data_url: cachedEntry.data_url,
-            mime: cachedEntry.mime,
-            pixels: cachedEntry.pixels,
-            source: "last-raster",
-          };
-        }
-      } catch {}
+        } catch {}
+      }
     }
   }
   const effectiveTarget = frame?.target_exited === true ? null : (frame?.target ?? currentTarget());
+  const daemonPaused = frame?.paused === true && !sessionPaused;
   const sc = {
     ok: true,
     computer: computer.id,
     target: effectiveTarget,
-    container: frame?.target_exited === true ? null : (frame?.container ?? null),
-    parked: frame?.target_exited === true ? false : frame?.parked === true,
+    container: frame?.target_exited === true ? null : (frame?.container ?? boundContainers.get(computer.id) ?? null),
+    parked: frame?.target_exited === true ? false : (frame?.parked === true || (typeof frame?.parked !== "boolean" && boundContainers.get(computer.id)?.parked === true)),
     virtual_display_id: frame?.target_exited === true ? 0 : (frame?.virtual_display_id || 0),
     streaming: frame?.target_exited === true ? false : frame?.streaming === true,
-    paused: frame?.paused === true,
+    paused: frame?.paused === true || sessionPaused,
+    session_paused: sessionPaused,
+    daemon_paused: daemonPaused,
+    container_capable: containerCapable,
+    container_mode: frame?.container?.mode ?? containerMode,
     stopped: frame?.stopped === true,
+    ...(frame?.unchanged === true ? { unchanged: true } : {}),
+    ...(typeof frame?.frame_hash === "string" ? { frame_hash: frame.frame_hash } : {}),
     ...(frame?.target_exited === true ? { target_exited: true } : {}),
     ...(frame?.error_code ? { error_code: frame.error_code } : {}),
     mode: frame?.mode ?? "background",
     pixels: frame?.pixels ?? null,
     source: frame?.source ?? null,
-    pointer: frame?.pointer ?? null,
-    data_url: frame?.data_url ?? null,
+    pointer: frame?.target_exited === true ? null : normalizeViewportPointer(computer.id, frame),
+    active_action: activeActions.get(computer.id) ?? null,
+    recent_actions: recentActionsByComputer.get(computer.id) ?? [],
+    action_seq: actionSeq,
+    data_url: frame?.unchanged === true ? null : (frame?.data_url ?? null),
   };
   const { data_url: _omit, ...summary } = sc;
   return {
-    content: [{ type: "text", text: JSON.stringify({ ...summary, has_frame: Boolean(sc.data_url) }) }],
+    content: [{ type: "text", text: JSON.stringify({ ...summary, has_frame: Boolean(sc.data_url) || sc.unchanged === true }) }],
     structuredContent: sc,
   };
 }
 
+const VALID_UI_ACTIONS = new Set(["unpark", "focus", "park", "pause", "resume", "stop"]);
+
 async function handleUiControl(args = {}) {
   const action = args.action;
-  if (action !== "unpark" && action !== "stop") {
-    const err = fail(null, "bad_args", 'ui_control action must be "unpark" or "stop"');
+  if (!VALID_UI_ACTIONS.has(action)) {
+    const err = fail(null, "bad_args", 'ui_control action must be "unpark", "focus", "park", "pause", "resume", or "stop"');
     return { content: [{ type: "text", text: JSON.stringify(err) }], structuredContent: err, isError: true };
   }
   if (action === "stop") {
     controlStopped = true;
+    sessionPaused = false;
     for (const request of requests.values()) {
       if (request.name && request.name !== "stop_computer_control" && request.name !== "ui_control") request.controller.abort();
     }
@@ -2757,7 +3183,7 @@ async function handleUiControl(args = {}) {
           const rawBinding = backendCache.get(computer.id) ?? null;
           const binding = rawBinding && !rawBinding.retired && rawBinding.route === route ? rawBinding : null;
           if (!binding) continue;
-          const ex = await executorFor(computer, binding).catch(() => null);
+          const ex = await resolveUiExecutor(computer, binding).catch(() => null);
           if (ex?.kind === "app" && typeof ex.remote === "function") {
             if (!appUnparked) {
               appUnparked = true;
@@ -2771,14 +3197,41 @@ async function handleUiControl(args = {}) {
         boundApps.clear();
         lastRasters.clear();
         lastRasterFrameCache.clear();
+        activeActions.clear();
+        recentActionsByComputer.clear();
+        lastActionPointerByComputer.clear();
       });
       await releaseControl({ releaseOnly: true, stopWork: true });
-      const sc = { ok: true, stopped: true, inputReleased: true };
+      const sc = { ok: true, stopped: true, session_paused: false, inputReleased: true };
       return { content: [{ type: "text", text: JSON.stringify(receipt(null, sc)) }], structuredContent: sc };
     } catch (err) {
       const f = fail(null, "input_release_failed", String(err?.message ?? err), { stopped: true });
       return { content: [{ type: "text", text: JSON.stringify(f) }], structuredContent: f, isError: true };
     }
+  }
+  if (action === "pause") {
+    if (controlStopped) {
+      const sc = { ok: true, stopped: true, session_paused: false, paused: false };
+      return { content: [{ type: "text", text: JSON.stringify(receipt(null, sc)) }], structuredContent: sc };
+    }
+    sessionPaused = true;
+    for (const request of requests.values()) {
+      if (request.name && request.name !== "stop_computer_control" && request.name !== "ui_control" && request.name !== "ui_live_frame") request.controller.abort();
+    }
+    try {
+      await releaseControl({ releaseOnly: true });
+    } catch {}
+    const sc = { ok: true, session_paused: true, paused: true, inputReleased: true };
+    return { content: [{ type: "text", text: JSON.stringify(receipt(null, sc)) }], structuredContent: sc };
+  }
+  if (action === "resume") {
+    if (controlStopped) {
+      const err = fail(null, "control_stopped", "Computer Use was stopped; start a new session to continue.", { stopped: true, session_paused: false });
+      return { content: [{ type: "text", text: JSON.stringify(err) }], structuredContent: err, isError: true };
+    }
+    sessionPaused = false;
+    const sc = { ok: true, session_paused: false, paused: false, stopped: false };
+    return { content: [{ type: "text", text: JSON.stringify(receipt(null, sc)) }], structuredContent: sc };
   }
   const cid = args.computer ?? activeComputerId;
   let computer = null;
@@ -2792,33 +3245,78 @@ async function handleUiControl(args = {}) {
   const routeChanged = Boolean(rawBinding && (rawBinding.route !== route || rawBinding.retired));
   let binding = routeChanged ? null : rawBinding;
   const currentTarget = () => (routeChanged ? null : (boundApps.get(computer.id) ?? null));
-  let res = { unparked: false, restored: [] };
+  let res = action === "park"
+    ? { parked: false, container: null, virtual_display_id: 0, window_id: 0 }
+    : { unparked: false, focused: false, restored: [] };
+  const errCodeDefault = action === "park" ? "park_failed" : action === "focus" ? "focus_failed" : "unpark_failed";
   try {
     if (!binding && !routeChanged && computer.transport === "local" && process.env.CODEWHALE_CU_APP !== "off") {
-      const live = process.env.CODEWHALE_CU_TEST_REMOTE === "1" || Boolean(await hello({ timeoutMs: 500 }));
+      const live = process.env.CODEWHALE_CU_TEST_REMOTE === "1" || Boolean(await hello({ timeoutMs: 500, includeGrants: false }));
       if (live) binding = await bindComputer(computer);
     }
-    const ex = binding ? await executorFor(computer, binding) : null;
-    if (ex?.kind === "app" && binding) binding.usedApp = true;
+    const ex = binding ? await resolveUiExecutor(computer, binding) : null;
     if (ex?.kind === "app" && typeof ex.remote === "function") {
-      const rep = await ex.remote({ tool: "unpark_container" }, { timeoutMs: 6_000 });
+      const daemonTool = action === "focus" ? "focus_container" : action === "park" ? "park_container" : "unpark_container";
+      const rep = await ex.remote({ tool: daemonTool }, { timeoutMs: action === "park" ? 8_000 : 6_000 });
       if (rep?.ok === false && rep?.error) {
-        const f = fail(computer, rep.error.code ?? "unpark_failed", rep.error.message ?? "Could not return window", { target: currentTarget() });
+        const f = fail(computer, rep.error.code ?? errCodeDefault, rep.error.message ?? `Could not ${action} window`, { target: currentTarget() });
         return { content: [{ type: "text", text: JSON.stringify(f) }], structuredContent: f, isError: true };
       }
       if (rep?.ok) res = rep;
-    } else if (binding?.backend && typeof binding.backend.unparkContainer === "function") {
-      res = await binding.backend.unparkContainer({ force: false });
+    } else if (binding?.backend) {
+      if (action === "focus") {
+        if (typeof binding.backend.focusBoundApp === "function") res = await binding.backend.focusBoundApp();
+        else if (typeof binding.backend.unparkContainer === "function") res = await binding.backend.unparkContainer({ force: false, keepDisplayTtlMs: 15_000 });
+      } else if (action === "park") {
+        if (typeof binding.backend.parkContainer === "function") res = await binding.backend.parkContainer();
+      } else if (typeof binding.backend.unparkContainer === "function") {
+        res = await binding.backend.unparkContainer({ force: false });
+      }
     }
   } catch (err) {
-    const f = fail(computer, err?.code ?? "unpark_failed", String(err?.message ?? err), { target: currentTarget() });
+    if (err?.code === "app_unavailable" || err?.code === "app_session_closed") {
+      if (binding) binding.appExec = null;
+    }
+    const f = fail(computer, err?.code ?? errCodeDefault, String(err?.message ?? err), { target: currentTarget() });
     return { content: [{ type: "text", text: JSON.stringify(f) }], structuredContent: f, isError: true };
+  }
+  if (action === "park") {
+    if (res.parked === true) {
+      const prev = boundContainers.get(computer.id) ?? {};
+      boundContainers.set(computer.id, {
+        ...prev,
+        ...(res.container && typeof res.container === "object" ? res.container : {}),
+        parked: true,
+        virtual_display_id: res.virtual_display_id || res.container?.virtual_display_id || prev.virtual_display_id || 0,
+      });
+    }
+    const sc = {
+      ok: true,
+      computer: computer.id,
+      target: currentTarget(),
+      parked: res.parked === true,
+      ...(res.backgrounded === true ? { backgrounded: true } : {}),
+      ...(typeof res.returned_focus === "boolean" ? { returned_focus: res.returned_focus } : {}),
+      ...(res.restored_app ? { restored_app: res.restored_app } : {}),
+      mode: res.mode ?? (res.parked === true ? "virtual" : "window"),
+      container: res.container ?? boundContainers.get(computer.id) ?? null,
+      virtual_display_id: res.virtual_display_id || res.container?.virtual_display_id || 0,
+    };
+    return { content: [{ type: "text", text: JSON.stringify(receipt(computer, sc)) }], structuredContent: sc };
   }
   if (res.stillParked !== true && boundContainers.has(computer.id)) {
     const prev = boundContainers.get(computer.id);
     boundContainers.set(computer.id, { ...prev, parked: false, virtual_display_id: 0 });
   }
-  const sc = { ok: true, computer: computer.id, target: currentTarget(), parked: res.stillParked === true, unparked: res.unparked === true, restored: res.restored ?? [] };
+  const sc = {
+    ok: true,
+    computer: computer.id,
+    target: res.target ?? currentTarget(),
+    parked: res.stillParked === true,
+    unparked: res.unparked === true,
+    ...(action === "focus" ? { focused: res.focused !== false } : {}),
+    restored: res.restored ?? [],
+  };
   return { content: [{ type: "text", text: JSON.stringify(receipt(computer, sc)) }], structuredContent: sc };
 }
 

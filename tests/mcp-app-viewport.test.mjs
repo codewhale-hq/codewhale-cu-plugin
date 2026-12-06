@@ -82,9 +82,15 @@ test("MCP server advertises SEP-1865 ui:// viewport resource, tool _meta, aux_pa
   assert.match(html, /ui_control/);
   assert.match(html, /ui\/resource-teardown/);
   assert.equal(/https?:\/\//i.test(html), false);
+  assert.equal(/\.innerHTML\b/i.test(html), false);
+  assert.equal(/backdrop-filter/i.test(html), false);
 
   const tools = (await s.rpc("tools/list", {})).result.tools;
+  const modelTools = tools.filter((t) => !(t._meta?.ui?.visibility?.length === 1 && t._meta.ui.visibility[0] === "app"));
+  assert.ok(JSON.stringify(modelTools).length <= 32_000, `modelTools schema too large: ${JSON.stringify(modelTools).length}`);
   const byName = new Map(tools.map((x) => [x.name, x]));
+  assert.deepEqual(byName.get("ui_control")?.inputSchema?.properties?.action?.enum, ["unpark", "focus", "park", "pause", "resume", "stop"]);
+  assert.equal(byName.get("ui_live_frame")?.inputSchema?.properties?.if_none_match?.type, "string");
   assert.equal(byName.get("preview")?._meta?.ui?.resourceUri, "ui://codewhale-cu/viewport.html");
   assert.equal(byName.get("preview")?._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0]?.type, "aux_pane");
   assert.equal(byName.get("open_application")?._meta?.ui?.resourceUri, "ui://codewhale-cu/viewport.html");
@@ -144,9 +150,19 @@ test("preview empty-args launch, structuredContent, non-blocking ui_live_frame, 
   assert.equal(batchUi.result.isError, true);
   assert.match(batchUi.result.content[0].text, /bad_args/);
 
-  const badCtrl = await s.rpc("tools/call", { name: "ui_control", arguments: { action: "resume" } });
+  const badCtrl = await s.rpc("tools/call", { name: "ui_control", arguments: { action: "invalid_action" } });
   assert.equal(badCtrl.result.isError, true);
   assert.equal(badCtrl.result.structuredContent?.error?.code, "bad_args");
+
+  const pausedCtrl = await s.rpc("tools/call", { name: "ui_control", arguments: { action: "pause" } });
+  assert.equal(pausedCtrl.result.isError, undefined);
+  assert.equal(pausedCtrl.result.structuredContent?.session_paused, true);
+  const blockedWhilePaused = await s.rpc("tools/call", { name: "type", arguments: { text: "blocked" } });
+  assert.equal(blockedWhilePaused.result.isError, true);
+  assert.equal(JSON.parse(blockedWhilePaused.result.content[0].text).error.code, "session_paused");
+  const resumedCtrl = await s.rpc("tools/call", { name: "ui_control", arguments: { action: "resume" } });
+  assert.equal(resumedCtrl.result.isError, undefined);
+  assert.equal(resumedCtrl.result.structuredContent?.session_paused, false);
 
   const unparkRes = await s.rpc("tools/call", { name: "ui_control", arguments: { action: "unpark" } });
   assert.equal(unparkRes.result.isError, undefined);
@@ -168,6 +184,10 @@ test("ui_control stop stays allowed while a native approval dialog is open", (t)
   const prompt = createNativePrompt({ fs, dir, pid: process.pid, enabled: true, platform: "darwin", execFile: () => {}, isAlive: () => true });
   assert.equal(prompt.refusal("ui_control", { action: "stop" }), null);
   assert.equal(prompt.refusal("ui_control", { action: "unpark" })?.code, "consent_pending");
+  assert.equal(prompt.refusal("ui_control", { action: "focus" })?.code, "consent_pending");
+  assert.equal(prompt.refusal("ui_control", { action: "park" })?.code, "consent_pending");
+  assert.equal(prompt.refusal("ui_control", { action: "pause" })?.code, "consent_pending");
+  assert.equal(prompt.refusal("ui_control", { action: "resume" })?.code, "consent_pending");
 });
 
 test("capability grants enforce viewport permission for ui_live_frame and movement permission for ui_control unpark", async (t) => {
@@ -190,6 +210,18 @@ test("capability grants enforce viewport permission for ui_live_frame and moveme
   const deniedUnpark = await readOnly.rpc("tools/call", { name: "ui_control", arguments: { action: "unpark" } });
   assert.equal(deniedUnpark.result.isError, true);
   assert.match(deniedUnpark.result.content[0].text, /not_granted/);
+  const deniedFocus = await readOnly.rpc("tools/call", { name: "ui_control", arguments: { action: "focus" } });
+  assert.equal(deniedFocus.result.isError, true);
+  assert.match(deniedFocus.result.content[0].text, /not_granted/);
+  const deniedPark = await readOnly.rpc("tools/call", { name: "ui_control", arguments: { action: "park" } });
+  assert.equal(deniedPark.result.isError, true);
+  assert.match(deniedPark.result.content[0].text, /not_granted/);
+  const allowedPause = await readOnly.rpc("tools/call", { name: "ui_control", arguments: { action: "pause" } });
+  assert.equal(allowedPause.result.isError, undefined);
+  assert.equal(allowedPause.result.structuredContent?.session_paused, true);
+  const allowedResume = await readOnly.rpc("tools/call", { name: "ui_control", arguments: { action: "resume" } });
+  assert.equal(allowedResume.result.isError, undefined);
+  assert.equal(allowedResume.result.structuredContent?.session_paused, false);
   const allowedStop = await readOnly.rpc("tools/call", { name: "ui_control", arguments: { action: "stop" } });
   assert.equal(allowedStop.result.isError, undefined);
   assert.equal(allowedStop.result.structuredContent?.stopped, true);

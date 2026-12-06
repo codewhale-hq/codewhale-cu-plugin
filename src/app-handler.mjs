@@ -160,40 +160,105 @@ function isContainerModeEnabled() {
   return !["off", "0", "false", "none"].includes(String(process.env.CODEWHALE_CU_CONTAINER ?? "auto").trim().toLowerCase());
 }
 
-export function unparkSession(sessionId, { force = true } = {}, computerId = "local") {
+function syncUnparkedSessions(computerId, key, session, res) {
+  const pids = new Set();
+  const wids = new Set();
+  if (Number.isInteger(session?.target?.pid)) pids.add(session.target.pid);
+  if (Number.isInteger(session?.target?.windowId) && session.target.windowId > 0) wids.add(session.target.windowId);
+  for (const item of Array.isArray(res?.restored) ? res.restored : []) {
+    if (item?.kept === true) continue;
+    if (Number.isInteger(item?.pid) && item.pid > 0) pids.add(item.pid);
+    if (Number.isInteger(item?.window_id) && item.window_id > 0) wids.add(item.window_id);
+  }
+  for (const [sKey, s] of sessions) {
+    if (!sKey.startsWith(`${computerId}:`)) continue;
+    const matches = sKey === key
+      || (s.target && ((Number.isInteger(s.target.pid) && pids.has(s.target.pid)) || (s.target.windowId > 0 && wids.has(s.target.windowId))));
+    if (!matches) continue;
+    if (s.target) {
+      s.target = { ...s.target, parked: false, virtualDisplayId: 0 };
+      if (s.displayTarget?.pid === s.target.pid) {
+        s.displayTarget = { ...s.displayTarget, parked: false, virtualDisplayId: 0 };
+      }
+    }
+  }
+}
+
+export function unparkSession(sessionId, { force = true, keepDisplayTtlMs } = {}, computerId = "local") {
   const key = `${computerId}:${sessionId}`;
   return enqueue(async () => {
     const instance = backends.get(key);
     const session = sessions.get(key);
-    const res = instance?.unparkContainer ? await withSignal(null, () => instance.unparkContainer({ force })) : { unparked: false, restored: [] };
+    const res = instance?.unparkContainer
+      ? await withSignal(null, () => instance.unparkContainer({ force, ...(keepDisplayTtlMs !== undefined ? { keepDisplayTtlMs } : {}) }))
+      : { unparked: false, restored: [] };
     if (res?.stillParked !== true) {
-      const pids = new Set();
-      const wids = new Set();
-      if (Number.isInteger(session?.target?.pid)) pids.add(session.target.pid);
-      if (Number.isInteger(session?.target?.windowId) && session.target.windowId > 0) wids.add(session.target.windowId);
-      for (const item of Array.isArray(res?.restored) ? res.restored : []) {
-        if (item?.kept === true) continue;
-        if (Number.isInteger(item?.pid) && item.pid > 0) pids.add(item.pid);
-        if (Number.isInteger(item?.window_id) && item.window_id > 0) wids.add(item.window_id);
-      }
-      for (const [sKey, s] of sessions) {
-        if (!sKey.startsWith(`${computerId}:`)) continue;
-        const matches = sKey === key
-          || (s.target && ((Number.isInteger(s.target.pid) && pids.has(s.target.pid)) || (s.target.windowId > 0 && wids.has(s.target.windowId))));
-        if (!matches) continue;
-        if (s.target) {
-          s.target = { ...s.target, parked: false, virtualDisplayId: 0 };
-          if (s.displayTarget?.pid === s.target.pid) {
-            s.displayTarget = { ...s.displayTarget, parked: false, virtualDisplayId: 0 };
-          }
-        }
-      }
+      syncUnparkedSessions(computerId, key, session, res);
     }
     return res;
   });
 }
 
-export async function liveFrameSession(sessionId, { max_dimension = 960, signal, onStateChange } = {}, computerId = "local") {
+export function focusSession(sessionId, computerId = "local") {
+  const key = `${computerId}:${sessionId}`;
+  return enqueue(async () => {
+    const instance = backends.get(key);
+    const session = sessions.get(key);
+    let res;
+    if (typeof instance?.focusBoundApp === "function") {
+      res = await withSignal(null, () => instance.focusBoundApp());
+    } else if (typeof instance?.unparkContainer === "function") {
+      res = await withSignal(null, () => instance.unparkContainer({ force: false, keepDisplayTtlMs: 15_000 }));
+    } else {
+      res = { focused: false, unparked: false, restored: [] };
+    }
+    if (res?.stillParked !== true) {
+      syncUnparkedSessions(computerId, key, session, res);
+    }
+    return res;
+  });
+}
+
+export function parkSession(sessionId, computerId = "local") {
+  const key = `${computerId}:${sessionId}`;
+  return enqueue(async () => {
+    const instance = backends.get(key);
+    const session = sessions.get(key);
+    const res = typeof instance?.parkContainer === "function"
+      ? await withSignal(null, () => instance.parkContainer())
+      : { parked: false, container: null, virtual_display_id: 0, window_id: 0 };
+    if (res?.parked === true) {
+      const vdisp = res.virtual_display_id || res.container?.virtual_display_id || 0;
+      const wid = res.window_id || res.container?.window_id || 0;
+      const pid = session?.target?.pid ?? res.container?.pid ?? null;
+      for (const [sKey, s] of sessions) {
+        if (!sKey.startsWith(`${computerId}:`)) continue;
+        const matches = sKey === key
+          || (s.target && ((Number.isInteger(pid) && s.target.pid === pid) || (wid > 0 && s.target.windowId === wid)));
+        if (!matches) continue;
+        if (s.target) {
+          s.target = { ...s.target, ...(wid ? { windowId: wid } : {}), parked: true, virtualDisplayId: vdisp };
+          if (s.displayTarget?.pid === s.target.pid) {
+            s.displayTarget = { ...s.displayTarget, ...(wid ? { windowId: wid } : {}), parked: true, virtualDisplayId: vdisp };
+          }
+        }
+        if (sKey === key) s.mode = "background";
+      }
+    } else if (res?.backgrounded === true && session) {
+      const wid = res.window_id || res.container?.window_id || 0;
+      if (session.target) {
+        session.target = { ...session.target, ...(wid ? { windowId: wid } : {}), parked: false, virtualDisplayId: 0 };
+        if (session.displayTarget?.pid === session.target.pid) {
+          session.displayTarget = { ...session.displayTarget, ...(wid ? { windowId: wid } : {}), parked: false, virtualDisplayId: 0 };
+        }
+      }
+      session.mode = "background";
+    }
+    return res;
+  });
+}
+
+export async function liveFrameSession(sessionId, { max_dimension = 960, if_none_match, signal, onStateChange } = {}, computerId = "local") {
   const key = `${computerId}:${sessionId}`;
   const session = sessions.get(key);
   const instance = backends.get(key);
@@ -205,7 +270,10 @@ export async function liveFrameSession(sessionId, { max_dimension = 960, signal,
   }
   if (typeof instance?.liveFrame === "function") {
     try {
-      const frame = await withSignal(signal ?? null, () => instance.liveFrame({ max_dimension }));
+      const frame = await withSignal(signal ?? null, () => instance.liveFrame({
+        max_dimension,
+        ...(typeof if_none_match === "string" && if_none_match ? { if_none_match } : {}),
+      }));
       if (signal?.aborted || controlMode === "stopped" || session?.closed) {
         return { ok: true, stopped: true, target: session?.target ?? null };
       }

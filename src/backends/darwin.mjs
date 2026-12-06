@@ -226,16 +226,57 @@ export function windowChanges(armed, settled) {
 const AGENT_CURSOR_TOOLS = new Set(["bg_pointer", "hit_test", "click_element", "perform_action", "scroll_element", "focus_element", "set_value", "select_text", "type"]);
 const AGENT_CURSOR_GLIDE_MS = Math.min(600, Math.max(0, Number(process.env.CODEWHALE_CU_AGENT_CURSOR_GLIDE_MS ?? 180) || 0));
 const MOUSE_DOWN_TYPES = new Set(Object.values(MOUSE).map((m) => m.down));
-function agentCursorClick(tool, args) {
-  if (tool === "bg_pointer") return (args.steps ?? []).some((s) => MOUSE_DOWN_TYPES.has(s?.type));
-  if (tool === "hit_test") return !args.direction;
-  return tool === "click_element" || tool === "perform_action";
+function agentCursorMeta(tool, args) {
+  if (tool === "bg_pointer" || tool === "hid_pointer") {
+    const steps = Array.isArray(args.steps) ? args.steps : [];
+    const drag = steps.some((s) => s?.type === 6 || s?.type === 7 || s?.type === 27);
+    if (drag) {
+      const origin = steps.find((s) => MOUSE_DOWN_TYPES.has(s?.type) && Number.isFinite(s?.x) && Number.isFinite(s?.y))
+        ?? steps.find((s) => Number.isFinite(s?.x) && Number.isFinite(s?.y));
+      return { click: true, clicks: 1, kind: "drag", ...(origin ? { from_x: origin.x, from_y: origin.y } : {}) };
+    }
+    const scrollSteps = steps.filter((s) => Array.isArray(s?.scroll));
+    if (scrollSteps.length) {
+      let scroll_dx = 0;
+      let scroll_dy = 0;
+      for (const s of scrollSteps) {
+        scroll_dx += Number(s.scroll[0]) || 0;
+        scroll_dy += Number(s.scroll[1]) || 0;
+      }
+      return { click: false, kind: "scroll", scroll_dx, scroll_dy };
+    }
+    const downs = steps.filter((s) => MOUSE_DOWN_TYPES.has(s?.type));
+    if (downs.length) {
+      const clicks = Math.max(downs.length, ...downs.map((s) => Number(s.clickState) || 1));
+      const right = downs.some((s) => s.type === MOUSE.right.down || s.button === 1);
+      return { click: true, clicks, kind: right ? "right_click" : clicks >= 2 ? "double_click" : "click" };
+    }
+    return { click: false, kind: "move" };
+  }
+  if (tool === "hit_test") {
+    if (args.direction) {
+      const amt = Number(args.amount) || 1;
+      const scroll_dx = args.direction === "left" ? amt : args.direction === "right" ? -amt : 0;
+      const scroll_dy = args.direction === "up" ? amt : args.direction === "down" ? -amt : 0;
+      return { click: false, kind: "scroll", scroll_dx, scroll_dy };
+    }
+    return { click: true, clicks: 1, kind: args.operation === "context" ? "right_click" : "click" };
+  }
+  if (tool === "scroll_element") {
+    const amt = Number(args.amount) || 1;
+    const scroll_dx = args.direction === "left" ? amt : args.direction === "right" ? -amt : 0;
+    const scroll_dy = args.direction === "up" ? amt : args.direction === "down" ? -amt : 0;
+    return { click: false, kind: "scroll", scroll_dx, scroll_dy };
+  }
+  if (tool === "click_element") return { click: true, clicks: 1, kind: args.context ? "right_click" : "click" };
+  if (tool === "perform_action") return { click: true, clicks: 1, kind: "click" };
+  return { click: false, kind: "move" };
 }
 
 export function create({ exec }) {
   const runL = (cmd, args, opts) => exec.run(cmd, args, opts);
   const ownerId = crypto.randomUUID();
-  const state = { activeDisplay: 1, lastRaster: null, inputApp: null, foregroundInput: false, previewEnabled: false, pointer: null, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
+  const state = { activeDisplay: 1, lastRaster: null, inputApp: null, foregroundInput: false, priorFrontApp: null, previewEnabled: false, pointer: null, pointerMeta: null, pointerSeq: 0, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
   let containerAgentGen = 0;
   function syncContainerGeneration() {
     if (state.container && containerAgentGen && (!sharedAgent?.alive || containerAgentGen !== sharedAgentGen)) {
@@ -274,8 +315,8 @@ export function create({ exec }) {
   const containerMode = () => {
     const raw = String(process.env.CODEWHALE_CU_CONTAINER ?? "").trim().toLowerCase();
     if (raw === "off" || raw === "0" || raw === "false" || raw === "none") return "off";
-    if (raw === "window" || raw === "share") return "window";
-    return "virtual";
+    if (raw === "virtual" || raw === "virtual_display" || raw === "isolated") return "virtual";
+    return "window";
   };
   const currentYieldArgs = (foreground = false) => ({
     yield_gap_ms: process.env.CODEWHALE_CU_YIELD_GAP_MS !== undefined ? Number(process.env.CODEWHALE_CU_YIELD_GAP_MS) : (isStrict() || foreground ? 450 : 0),
@@ -407,6 +448,7 @@ export function create({ exec }) {
     state.sharingStoppedMessage = String(message || "sharing_stopped: Screen sharing was stopped by the user; no input was sent");
     state.inputApp = null;
     state.foregroundInput = false;
+    state.priorFrontApp = null;
     state.heldDrag = null;
   }
 
@@ -485,7 +527,7 @@ export function create({ exec }) {
     return info;
   }
 
-  async function unparkContainer({ keepDisplay = false, force = true } = {}) {
+  async function unparkContainer({ keepDisplay = false, force = true, keepDisplayTtlMs } = {}) {
     syncContainerGeneration();
     const pid = state.container?.pid ?? state.inputApp?.pid ?? 0;
     const windowId = state.container?.window_id ?? 0;
@@ -495,12 +537,14 @@ export function create({ exec }) {
       }
       return { unparked: true, restored: [] };
     }
+    const ttlMs = Number.isInteger(keepDisplayTtlMs) && keepDisplayTtlMs >= 0 ? Math.min(60_000, keepDisplayTtlMs) : undefined;
     const res = await sharedAgent.request("container_unpark", {
       ...(pid ? { pid } : {}),
       ...(windowId ? { window_id: windowId } : {}),
       owner_id: ownerId,
       force: force === true,
       keep_display: keepDisplay,
+      ...(ttlMs !== undefined ? { keep_display_ttl_ms: ttlMs } : {}),
     }, 6_000).catch(() => null);
     const restoredList = Array.isArray(res?.restored) ? res.restored : [];
     const itemStillParked = (r) => {
@@ -517,6 +561,97 @@ export function create({ exec }) {
       state.container = { ...state.container, parked: false, mode: "window", virtual_display_id: 0, virtual_bounds: null };
     }
     return { unparked: !stillParked, stillParked, restored: restoredList };
+  }
+
+  async function focusBoundApp() {
+    syncContainerGeneration();
+    assertSharingActive("app_info");
+    if (state.inputApp?.pid) {
+      const front = await native("input_owner", {}).catch(() => null);
+      if (front && Number.isInteger(front.pid) && front.pid > 0 && front.pid !== state.inputApp.pid && front.bundle_id !== "net.codewhale.computer-use") {
+        state.priorFrontApp = {
+          pid: front.pid,
+          ...(front.bundle_id ? { bundle_id: front.bundle_id } : {}),
+          ...(front.name ? { name: front.name } : {}),
+        };
+      }
+    }
+    let unparkRes = { unparked: false, stillParked: state.container?.parked === true, restored: [] };
+    if (state.container?.parked === true) {
+      unparkRes = await unparkContainer({ force: false, keepDisplayTtlMs: 15_000 });
+    }
+    const link = await agent();
+    if (link?.alive) await link.request("intent", {}, 2_000).catch(() => {});
+    let activated = false;
+    let app = state.inputApp ? { ...state.inputApp } : null;
+    if (state.inputApp) {
+      const info = await native("app_info", { app_ref: state.inputApp, activate: true });
+      if (info?.found) {
+        activated = true;
+        app = { name: info.name ?? state.inputApp.name, pid: info.pid ?? state.inputApp.pid, bundle_id: info.bundle_id ?? state.inputApp.bundle_id, frontmost: info.frontmost === true };
+      }
+    }
+    return {
+      focused: activated,
+      unparked: unparkRes.unparked === true,
+      stillParked: unparkRes.stillParked === true,
+      parked: unparkRes.stillParked === true,
+      mode: state.container?.mode ?? containerMode(),
+      restored: unparkRes.restored ?? [],
+      target: app,
+    };
+  }
+
+  async function parkContainer() {
+    syncContainerGeneration();
+    assertSharingActive("container");
+    if (!state.inputApp?.pid) return { parked: false, container: null, virtual_display_id: 0, window_id: 0, reason: "no_bound_app" };
+    const mode = containerMode();
+    state.foregroundInput = false;
+    if (mode === "virtual") {
+      const container = await attachContainer(state.inputApp.pid, { windowId: state.container?.window_id || 0, allowVirtual: true, retryNoWindow: true });
+      if (container?.parked === true) {
+        return {
+          parked: true,
+          mode: container.mode ?? "virtual",
+          container: { ...container },
+          virtual_display_id: container.virtual_display_id || 0,
+          window_id: container.window_id || 0,
+        };
+      }
+    }
+    const prior = state.priorFrontApp;
+    let returnedFocus = false;
+    let restoredApp = null;
+    if (prior?.pid && prior.pid !== state.inputApp.pid) {
+      const link = await agent();
+      if (link?.alive) await link.request("intent", {}, 2_000).catch(() => {});
+      const info = await native("app_info", { app_ref: { pid: prior.pid }, activate: true }).catch(() => null);
+      if (info?.found) {
+        returnedFocus = true;
+        restoredApp = {
+          pid: info.pid ?? prior.pid,
+          ...(info.name ? { name: info.name } : {}),
+          ...(info.bundle_id ? { bundle_id: info.bundle_id } : {}),
+        };
+      }
+    }
+    if (!state.container && mode === "window") {
+      await attachContainer(state.inputApp.pid, { windowId: 0, allowVirtual: false, retryNoWindow: true }).catch((err) => {
+        if (err?.code === "sharing_stopped") throw err;
+        return null;
+      });
+    }
+    return {
+      parked: false,
+      backgrounded: true,
+      mode: state.container?.mode ?? mode,
+      returned_focus: returnedFocus,
+      ...(restoredApp ? { restored_app: restoredApp } : {}),
+      container: state.container ? { ...state.container } : null,
+      virtual_display_id: 0,
+      window_id: state.container?.window_id || 0,
+    };
   }
 
   async function detachContainer({ keepDisplay = false } = {}) {
@@ -541,7 +676,7 @@ export function create({ exec }) {
     }
   }
 
-  async function liveFrame({ max_dimension = 960 } = {}) {
+  async function liveFrame({ max_dimension = 960, if_none_match } = {}) {
     syncContainerGeneration();
     await checkAgentSharingRevoked();
     if (state.inputApp) assertBoundNotDenied("window_info", { app_ref: state.inputApp });
@@ -602,7 +737,8 @@ export function create({ exec }) {
       return base;
     }
     const maxDim = Number.isInteger(max_dimension) ? Math.min(1280, Math.max(256, max_dimension)) : 960;
-    const res = await link.request("stream_frame", { window_id: wid, max_dimension: maxDim }, 4_000).catch(() => null);
+    const ifNoneMatch = typeof if_none_match === "string" && if_none_match.length > 0 && if_none_match.length <= 128 ? if_none_match : null;
+    const res = await link.request("stream_frame", { window_id: wid, max_dimension: maxDim, ...(ifNoneMatch ? { if_none_match: ifNoneMatch } : {}) }, 4_000).catch(() => null);
     if (res && !res.ok) {
       const errCode = liveErrorCode(res.error);
       if (errCode === "sharing_stopped") {
@@ -615,6 +751,54 @@ export function create({ exec }) {
       }
       if (errCode === "app_not_found") return exitedReply();
     }
+    const buildPointer = (f) => {
+      const p = state.pointer;
+      if (!f || !p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !(f.w > 0) || !(f.h > 0) ||
+          p.x < f.x || p.x > f.x + f.w || p.y < f.y || p.y > f.y + f.h) {
+        return null;
+      }
+      const out = { nx: (p.x - f.x) / f.w, ny: (p.y - f.y) / f.h };
+      const pm = state.pointerMeta;
+      if (pm && pm.x === p.x && pm.y === p.y) {
+        if (pm.kind) out.kind = pm.kind;
+        if (pm.click) out.click = true;
+        if (pm.clicks) out.clicks = pm.clicks;
+        if (pm.seq) out.seq = pm.seq;
+        if (Number.isFinite(pm.from_x) && Number.isFinite(pm.from_y)) {
+          out.from_nx = Math.max(0, Math.min(1, (pm.from_x - f.x) / f.w));
+          out.from_ny = Math.max(0, Math.min(1, (pm.from_y - f.y) / f.h));
+        }
+        if (pm.kind === "scroll") {
+          const dx = Number(pm.scroll_dx) || 0;
+          const dy = Number(pm.scroll_dy) || 0;
+          out.scroll_dir = Math.abs(dy) >= Math.abs(dx) ? (dy > 0 ? "up" : "down") : (dx > 0 ? "left" : "right");
+        }
+      }
+      return out;
+    };
+    if (res?.ok && res.unchanged === true) {
+      const liveParked = res.parked === true;
+      const liveVdisp = liveParked ? (res.virtual_display_id || 0) : 0;
+      if (state.container && state.container.window_id === (res.window_id || wid)) {
+        state.container.parked = liveParked;
+        state.container.virtual_display_id = liveVdisp;
+        state.container.streaming = res.streaming === true;
+      }
+      const f = res.frame ?? null;
+      return {
+        ...base,
+        container: state.container ? { ...state.container } : base.container,
+        unchanged: true,
+        frame_hash: typeof res.frame_hash === "string" ? res.frame_hash : null,
+        window_id: res.window_id || wid,
+        frame: f,
+        parked: liveParked,
+        virtual_display_id: liveVdisp,
+        streaming: res.streaming === true,
+        source: res.source ?? "stream",
+        pointer: buildPointer(f),
+      };
+    }
     if (!res?.ok || !res.data) {
       if (state.inputApp && !(await checkTargetAlive())) return exitedReply();
       return base;
@@ -626,17 +810,12 @@ export function create({ exec }) {
       state.container.virtual_display_id = liveVdisp;
       state.container.streaming = res.streaming === true;
     }
-    let pointer = null;
     const f = res.frame;
-    const p = state.pointer;
-    if (f && p && Number.isFinite(p.x) && Number.isFinite(p.y) && f.w > 0 && f.h > 0 &&
-        p.x >= f.x && p.x <= f.x + f.w && p.y >= f.y && p.y <= f.y + f.h) {
-      pointer = { nx: (p.x - f.x) / f.w, ny: (p.y - f.y) / f.h };
-    }
     return {
       ...base,
       container: state.container ? { ...state.container } : base.container,
       data_url: `data:${res.mime || "image/jpeg"};base64,${res.data}`,
+      frame_hash: typeof res.frame_hash === "string" ? res.frame_hash : null,
       mime: res.mime || "image/jpeg",
       pixels: res.pixels ?? null,
       window_id: res.window_id || wid,
@@ -645,13 +824,14 @@ export function create({ exec }) {
       virtual_display_id: liveVdisp,
       streaming: res.streaming === true,
       source: res.source ?? "stream",
-      pointer,
+      pointer: buildPointer(f),
     };
   }
 
   async function rollbackBinding() {
     state.inputApp = null;
     state.foregroundInput = false;
+    state.priorFrontApp = null;
     state.heldDrag = null;
     await detachContainer().catch(() => {});
   }
@@ -704,12 +884,18 @@ export function create({ exec }) {
     return { app: state.inputApp, ...(container ? { container } : {}) };
   }
 
-  async function captureWindowFile(windowId, file) {
+  async function captureWindowFile(windowId, file, maxDimension) {
     assertSharingActive("capture");
     const link = await agent();
     const format = /\.png$/i.test(file) ? "png" : "jpg";
-    const cap = link ? await link.request("capture", { window_id: windowId, file, format }, 12_000) : null;
-    if (cap?.ok) return { route: cap.route, on_current_space: cap.on_current_space };
+    const capArgs = {
+      window_id: windowId,
+      file,
+      format,
+      ...(Number.isInteger(maxDimension) && maxDimension > 0 ? { max_dimension: maxDimension } : {}),
+    };
+    const cap = link ? await link.request("capture", capArgs, 12_000) : null;
+    if (cap?.ok) return { route: cap.route, on_current_space: cap.on_current_space, ...(cap.pixels ? { pixels: cap.pixels } : {}) };
     if (cap?.error === "sharing_stopped" || nativeErrorCode(cap?.error) === "sharing_stopped") {
       const msg = cap?.message || cap?.error || "sharing_stopped: Screen sharing was stopped by the user; no input was sent";
       latchSharingStopped(msg);
@@ -773,13 +959,34 @@ export function create({ exec }) {
       const last = [...(safeArgs.steps ?? [])].reverse().find((s) => Number.isFinite(s?.x) && Number.isFinite(s?.y));
       if (last) point = { x: last.x, y: last.y };
     }
-    if (point) state.pointer = point;
+    const cursorMeta = point ? agentCursorMeta(tool, safeArgs) : null;
+    if (point) {
+      state.pointer = point;
+      state.pointerMeta = { ...cursorMeta, x: point.x, y: point.y, seq: ++state.pointerSeq, at: Date.now() };
+    }
     let agentPointer;
-    if (point && state.agentCursor && AGENT_CURSOR_TOOLS.has(tool) && (tool !== "hit_test" || safeArgs.perform) && (await native("input_capabilities"))?.agent_cursor === 1) {
-      const last = state.agentCursorAt;
-      const same = last && last.x === point.x && last.y === point.y;
-      if (!same || Date.now() - last.at > 500) agentPointer = { ...point, click: agentCursorClick(tool, safeArgs), glide_ms: same ? 0 : AGENT_CURSOR_GLIDE_MS };
-      state.agentCursorAt = { ...point, at: Date.now() };
+    if (point && state.agentCursor && AGENT_CURSOR_TOOLS.has(tool) && (tool !== "hit_test" || safeArgs.perform)) {
+      const caps = await native("input_capabilities");
+      if (caps?.agent_cursor === 1) {
+        const last = state.agentCursorAt;
+        const same = last && last.x === point.x && last.y === point.y;
+        const parkedNow = state.container?.parked === true;
+        if (!same || cursorMeta.click || cursorMeta.kind === "drag" || cursorMeta.kind === "scroll" || Date.now() - last.at > 500) {
+          agentPointer = {
+            ...point,
+            click: cursorMeta.click,
+            glide_ms: same || parkedNow ? 0 : AGENT_CURSOR_GLIDE_MS,
+            ...(caps?.container === 1 ? {
+              ...(cursorMeta.clicks ? { clicks: cursorMeta.clicks } : {}),
+              ...(cursorMeta.kind ? { kind: cursorMeta.kind } : {}),
+              ...(Number.isFinite(cursorMeta.from_x) && Number.isFinite(cursorMeta.from_y) ? { from_x: cursorMeta.from_x, from_y: cursorMeta.from_y } : {}),
+              ...(Number.isFinite(cursorMeta.scroll_dx) ? { scroll_dx: cursorMeta.scroll_dx } : {}),
+              ...(Number.isFinite(cursorMeta.scroll_dy) ? { scroll_dy: cursorMeta.scroll_dy } : {}),
+            } : {}),
+          };
+        }
+        state.agentCursorAt = { ...point, at: Date.now() };
+      }
     }
     if (safeArgs.observed_window && (await native("input_capabilities"))?.observed_window_input !== 1) throw Object.assign(new ExecError("Update Computer Use before acting on a captured window; this helper cannot preserve its identity"), { code: "app_upgrade_required" });
     const helper = await nativeHelper();
@@ -911,7 +1118,7 @@ export function create({ exec }) {
         const prefWid = preferredWindowIdFor(state.inputApp);
         const win = await native("window_info", { app_ref: state.inputApp, ...(prefWid ? { preferred_window_id: prefWid } : {}) });
         if (!current()) return { enabled: false };
-        await captureWindowFile(win.window_id, temp);
+        await captureWindowFile(win.window_id, temp, 1120);
         if (!current()) return { enabled: false };
         fs.renameSync(temp, file);
         const p = state.pointer;
@@ -1236,20 +1443,22 @@ export function create({ exec }) {
     }
     else if (disp && disp !== "all" && !window) args.push("-D", String(disp));
     args.push(file);
+    const dim = max_dimension !== undefined ? max_dimension : (/\.png$/i.test(file) ? undefined : defaultMaxDimension());
     let capture = null;
-    if (window) capture = await captureWindowFile(window.window_id, file);
+    if (window) capture = await captureWindowFile(window.window_id, file, dim);
     else {
       const r = await runL("screencapture", args, { timeoutMs: 20_000 });
       if (r.code !== 0) throw new ExecError(`screencapture exited ${r.code}: ${r.stderr.trim().slice(0, 300)}`, r);
     }
     await fitRasterToBudget(file);
-    const dim = max_dimension !== undefined ? max_dimension : (/\.png$/i.test(file) ? undefined : defaultMaxDimension());
-    await fitRasterToDimension(file, dim);
+    const capFits = capture?.pixels && Number.isFinite(capture.pixels.w) && Number.isFinite(capture.pixels.h)
+      && dim !== undefined && Math.max(capture.pixels.w, capture.pixels.h) <= dim;
+    if (!capFits) await fitRasterToDimension(file, dim);
     const stat = fs.statSync(file);
-    displays ??= await displayInfo();
+    if (!window?.points) displays ??= await displayInfo();
     const holds = (x) => x.points && region[0] + region[2] / 2 >= x.points.x && region[0] + region[2] / 2 < x.points.x + x.points.w
       && region[1] + region[3] / 2 >= x.points.y && region[1] + region[3] / 2 < x.points.y + x.points.h;
-    const d = (region && displays.find(holds)) ?? displays.find((x) => x.index === (disp === "all" ? 1 : disp)) ?? displays[0];
+    const d = displays ? ((region && displays.find(holds)) ?? displays.find((x) => x.index === (disp === "all" ? 1 : disp)) ?? displays[0]) : null;
     const scale = d?.scale ?? 1;
     const raster = {
       file,
@@ -1410,6 +1619,7 @@ export function create({ exec }) {
   }
 
   async function closeSession() {
+    state.priorFrontApp = null;
     await retirePreview(true).catch(() => {});
     await detachContainer().catch(() => {});
     await browser.close().catch(() => {});
@@ -1482,6 +1692,7 @@ export function create({ exec }) {
     // input, nor a buffered drag aimed at the previous binding.
     state.foregroundInput = false;
     state.inputApp = null;
+    state.priorFrontApp = null;
     state.heldDrag = null;
     // pid is the most specific identity and the only one that separates two
     // processes of the same bundle (e.g. a second Chrome on its own profile),
@@ -1681,7 +1892,7 @@ export function create({ exec }) {
     const bundles = perms.screen_capture === "ok" ? [] : process.execPath.split(path.sep).filter((part) => part.endsWith(".app"));
     const screenRecordingApp = bundles[0]?.slice(0, -4);
     const setup = screenRecordingApp ? { screen_recording_app: screenRecordingApp, setup_hint: `Ask the person to turn on ${screenRecordingApp} in System Settings > Privacy & Security > Screen & System Audio Recording${bundles.length > 1 ? `. macOS grants screen capture to ${screenRecordingApp} because Computer Use runs inside it` : ""}, then quit and reopen it.` } : {};
-    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: "macOS does not expose Screen-Recording TCC state to CLI; a black/empty screenshot means Screen Recording permission is missing. Background container mode is the default (virtual display parking + window-scoped ScreenCaptureKit sharing + background accessibility and window-routed input without taking over the user's pointer or foreground); foreground takeover requires explicit foreground consent or activate:true." };
+    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: "macOS does not expose Screen-Recording TCC state to CLI; a black/empty screenshot means Screen Recording permission is missing. Background window container mode is the default (window-scoped ScreenCaptureKit sharing + background accessibility and window-routed input without display reconfiguration or taking over the user's pointer or foreground; set CODEWHALE_CU_CONTAINER=virtual to opt into virtual display parking); foreground takeover requires explicit foreground consent or activate:true." };
   }
 
   const api = {
@@ -2066,6 +2277,8 @@ export function create({ exec }) {
     recordingList,
     closeSession,
     unparkContainer,
+    focusBoundApp,
+    parkContainer,
     liveFrame,
     rollbackBinding,
     containerStatus: async () => {

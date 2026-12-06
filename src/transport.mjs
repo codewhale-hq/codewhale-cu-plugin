@@ -73,7 +73,7 @@ const APP_SAFE_AFTER_RESTART = new Set([
   "platform", "probe", "list_displays", "switch_display", "list_apps", "list_windows", "list_sessions",
   "get_app_state", "resolve_element", "screenshot", "cursor_position", "read_clipboard",
   "recordingList", "recordingStatus", "open_application", "preview",
-  "ui_live_frame", "unpark_container", "close_session", "release_session_input",
+  "ui_live_frame", "unpark_container", "focus_container", "park_container", "close_session", "release_session_input",
   "consent_status", "consent_request", "consent_deny", "consent_revoke",
 ]);
 export function appExec(app, sessionId = SESSION_ID) {

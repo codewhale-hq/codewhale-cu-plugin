@@ -365,9 +365,9 @@ export async function appSessionRequest(request, options = {}) {
 }
 
 /** App identity if it is running, else null. Cheap: one connect. */
-export async function hello({ timeoutMs = 2_000 } = {}) {
+export async function hello({ timeoutMs = 2_000, includeGrants = true } = {}) {
   try {
-    const r = await appRequest({ tool: "hello" }, { timeoutMs });
+    const r = await appRequest({ tool: "hello", ...(includeGrants === false ? { include_grants: false } : {}) }, { timeoutMs });
     return r?.ok && r.app ? r.app : null;
   } catch { return null; }
 }
@@ -479,7 +479,7 @@ export function helperHealth(reg = readRegistration()) {
 
 export async function liveHelperHealth({ timeoutMs = 300 } = {}) {
   if (process.env.CODEWHALE_CU_APP === "off") return null;
-  if (await hello({ timeoutMs })) return null;
+  if (await hello({ timeoutMs, includeGrants: false })) return null;
   return helperHealth();
 }
 
@@ -497,7 +497,7 @@ function savedControlMode() {
 
 export async function ensureApp({ launch = true, allowDirectFallback = true } = {}) {
   if (process.env.CODEWHALE_CU_APP === "off") return { via: "direct", reason: "CODEWHALE_CU_APP=off" };
-  let app = await hello();
+  let app = await hello({ includeGrants: false });
   throwIfAborted();
   if (app?.managed?.phase && app.managed.phase !== "idle") throw Object.assign(new ExecError("Computer Use is waiting for its desktop updater to complete or recover an update"), { code: "managed_update_pending" });
   if (app) return { via: "app", app };
@@ -536,7 +536,7 @@ export async function ensureApp({ launch = true, allowDirectFallback = true } = 
   const deadline = Date.now() + 8_000;
   while (Date.now() < deadline) {
     await wait(250);
-    app = await hello({ timeoutMs: 1_000 });
+    app = await hello({ timeoutMs: 1_000, includeGrants: false });
     throwIfAborted();
     if (app) return { via: "app", app, launched: true };
   }

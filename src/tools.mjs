@@ -646,6 +646,7 @@ export const TOOLS = [
       type: "object",
       properties: {
         max_dimension: { type: "integer", minimum: 256, maximum: 1280 },
+        if_none_match: { type: "string", maxLength: 128 },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -653,13 +654,13 @@ export const TOOLS = [
   },
   {
     name: "ui_control",
-    description: "User-initiated viewport controls (unpark or stop) for the Computer Use MCP App.",
+    description: "User-initiated viewport controls (focus, unpark, park, pause, resume, or stop) for the Computer Use MCP App.",
     _meta: APP_ONLY_META,
     inputSchema: {
       type: "object",
       required: ["action"],
       properties: {
-        action: { enum: ["unpark", "stop"] },
+        action: { enum: ["unpark", "focus", "park", "pause", "resume", "stop"] },
         computer: computerParam,
       },
       additionalProperties: false,

@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { hostKeysLine, attestParams } from "./fixtures/host-decision.mjs";
 import { TOOLS } from "../src/tools.mjs";
 import { replaceMacBundle } from "../app/install-macos.mjs";
-import { APP_VERSION, appRequest, appSessionRequest, getLocalSessionEpoch, onAppSessionReconnect } from "../src/app-socket.mjs";
+import { APP_VERSION, appRequest, appSessionRequest, ensureApp, getLocalSessionEpoch, hello, onAppSessionReconnect } from "../src/app-socket.mjs";
 import { createBridgeServer } from "../src/bridge-server.mjs";
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
@@ -27,7 +27,7 @@ after(() => {
 
 const { create: createDarwin, nativeErrorCode } = await import("../src/backends/darwin.mjs");
 const consent = await import("../src/consent.mjs");
-const { handle: handleApp, controlStatus, unparkSession, liveFrameSession, closeSession } = await import("../src/app-handler.mjs");
+const { handle: handleApp, controlStatus, unparkSession, focusSession, parkSession, liveFrameSession, closeSession } = await import("../src/app-handler.mjs");
 
 const PNG_1X1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 
@@ -55,7 +55,7 @@ test("never-takeover canForegroundFallback, HID virtual-bounds guard, and foregr
   delete process.env.CODEWHALE_CU_APPROVAL;
   delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
   delete process.env.CODEWHALE_CU_YIELD_GAP_MS;
-  delete process.env.CODEWHALE_CU_CONTAINER;
+  process.env.CODEWHALE_CU_CONTAINER = "virtual";
 
   const sid = `takeover-${Date.now()}`;
   const fakeLink = {
@@ -157,7 +157,7 @@ test("preferred_window_id, window_index, openApplication reuse/switch/activate/r
   process.env.CODEWHALE_CU_HELPER_BIN = fakeBin;
   process.env.CODEWHALE_CU_RECORDINGS_DIR = path.join(tmpRoot, "rec-multi");
   delete process.env.CODEWHALE_CU_APPROVAL;
-  delete process.env.CODEWHALE_CU_CONTAINER;
+  process.env.CODEWHALE_CU_CONTAINER = "virtual";
 
   const agentReqs = [];
   let parkAttemptsFor502 = 0;
@@ -338,7 +338,7 @@ test("liveFrame propagates screen_locked/screen_recording_missing and reports ta
   fs.writeFileSync(fakeBin, "");
   process.env.CODEWHALE_CU_HELPER_BIN = fakeBin;
   delete process.env.CODEWHALE_CU_APPROVAL;
-  delete process.env.CODEWHALE_CU_CONTAINER;
+  process.env.CODEWHALE_CU_CONTAINER = "virtual";
 
   assert.equal(nativeErrorCode("screen_recording_missing: Screen Recording permission is missing"), "screen_recording_missing");
 
@@ -919,7 +919,7 @@ test("viewport.html state machine handles Antigravity layout, serverTools, stopp
   assert.equal(h.bodyEl.getAttribute("data-fill"), "true");
 
   h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: { bundle_id: "com.apple.Notes", activate: true, computer: "local" } } });
-  assert.equal(h.els.title.textContent, "com.apple.Notes");
+  assert.equal(h.els.title.textContent, "Codewhale is using com.apple.Notes");
   assert.equal(h.els.statusLine.textContent, "Activating com.apple.Notes…");
 
   h.sendFromParent({
@@ -1152,7 +1152,7 @@ test("recordingStart defaults app_ref to bound app with preferred_window_id and 
   process.env.CODEWHALE_CU_RECORDINGS_DIR = path.join(tmpRoot, "rec-default");
   process.env.CODEWHALE_CU_PREVIEW_REFRESH_MS = "50";
   delete process.env.CODEWHALE_CU_APPROVAL;
-  delete process.env.CODEWHALE_CU_CONTAINER;
+  process.env.CODEWHALE_CU_CONTAINER = "virtual";
 
   const fakeLink = {
     alive: true,
@@ -1203,3 +1203,1003 @@ test("recordingStart defaults app_ref to bound app with preferred_window_id and 
   await backend.closeSession();
 });
 
+
+test("daemon skips readMacGrants on hello(includeGrants:false), caches full grants for 15s, keeps 1.5s TTL when partial, and deduplicates FD3 status pushes", { timeout: 25_000 }, async (t) => {
+  saveEnv(t, ["CODEWHALE_CU_APP_SOCKET"]);
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "daemon-grants-"));
+  const sock = process.platform === "win32" ? endpoint("daemon-grants") : path.join(dir, "app.sock");
+  const hitsLog = path.join(dir, "grants-hits.log");
+  const modeFile = path.join(dir, "grants-mode.json");
+  fs.writeFileSync(modeFile, JSON.stringify({ trusted: true, screen_recording: true }));
+
+  const fakeBundle = path.join(dir, "Codewhale Computer Use.app");
+  const fakeMacOs = path.join(fakeBundle, "Contents", "MacOS");
+  fs.mkdirSync(fakeMacOs, { recursive: true });
+  const fakeHelper = path.join(fakeMacOs, "accessibility");
+  if (process.platform !== "win32") {
+    fs.writeFileSync(fakeHelper, `#!/bin/sh
+echo hit >> ${JSON.stringify(hitsLog)}
+cat ${JSON.stringify(modeFile)}
+`, { mode: 0o755 });
+  }
+
+  const env = {
+    ...process.env,
+    CODEWHALE_CU_STATE_DIR: dir,
+    CODEWHALE_CU_APP_SOCKET: sock,
+    CODEWHALE_CU_APP_WARM: "off",
+    CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests/fixtures/session-backend.mjs"),
+    CU_SESSION_CALLS: path.join(dir, "calls.jsonl"),
+    CODEWHALE_CU_CONTROL_FD: "3",
+    ...(process.platform === "darwin" ? { CODEWHALE_CU_APP_BUNDLE: fakeBundle } : {}),
+  };
+  const daemon = spawn(process.execPath, [path.join(ROOT, "app/daemon.mjs")], { env, stdio: ["ignore", "ignore", "pipe", "overlapped"] });
+  const exited = new Promise((resolve) => daemon.once("exit", resolve));
+  process.env.CODEWHALE_CU_APP_SOCKET = sock;
+  const openSockets = [];
+  t.after(async () => {
+    for (const s of openSockets) s.destroy();
+    daemon.stdio[3].destroy();
+    if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill("SIGTERM");
+    await Promise.race([exited, delay(3_000)]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  let fdBuf = "";
+  const pendingCtrl = new Map();
+  const unsolicitedPushes = [];
+  let seq = 0;
+  daemon.stdio[3].setEncoding("utf8");
+  daemon.stdio[3].on("data", (chunk) => {
+    fdBuf += chunk;
+    let nl;
+    while ((nl = fdBuf.indexOf("\n")) >= 0) {
+      const line = fdBuf.slice(0, nl);
+      fdBuf = fdBuf.slice(nl + 1);
+      try {
+        const msg = JSON.parse(line);
+        if (msg.id != null && pendingCtrl.has(msg.id)) {
+          pendingCtrl.get(msg.id)(msg);
+          pendingCtrl.delete(msg.id);
+        } else if (msg.id == null) {
+          unsolicitedPushes.push(msg);
+        }
+      } catch {}
+    }
+  });
+  const sendCtrl = (payload) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => { pendingCtrl.delete(id); reject(new Error(`FD3 timeout: ${payload.command}`)); }, 5_000);
+    pendingCtrl.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    daemon.stdio[3].write(JSON.stringify({ id, ...payload }) + "\n");
+  });
+
+  await Promise.all([
+    sendCtrl({ command: "host_trust_state", hosts: [] }),
+    sendCtrl({ command: "capabilities", consent: 1, hostTrust: 1 }),
+  ]);
+  for (let i = 0; i < 200 && !fs.existsSync(path.join(dir, "app-run.json")); i += 1) await delay(25);
+  assert.ok(fs.existsSync(path.join(dir, "app-run.json")));
+
+  const hitCount = () => fs.existsSync(hitsLog) ? fs.readFileSync(hitsLog, "utf8").trim().split("\n").filter(Boolean).length : 0;
+
+  const hNoGrants = await hello({ timeoutMs: 3_000, includeGrants: false });
+  assert.ok(hNoGrants);
+  assert.equal(hNoGrants.grants, undefined);
+  const ensured = await ensureApp({ timeoutMs: 3_000 });
+  assert.ok(ensured);
+  if (process.platform === "darwin") {
+    assert.equal(hitCount(), 0, "hello(includeGrants:false) and ensureApp() must never spawn the grants helper");
+
+    const h1 = await hello({ timeoutMs: 3_000 });
+    assert.deepEqual(h1?.grants, { accessibility: true, screen_recording: true });
+    assert.equal(hitCount(), 1);
+
+    await delay(1_700);
+    const h2 = await hello({ timeoutMs: 3_000 });
+    assert.deepEqual(h2?.grants, { accessibility: true, screen_recording: true });
+    assert.equal(hitCount(), 1, "both grants true must stay cached for 15s without respawning");
+  }
+
+  const pushesBefore = unsolicitedPushes.length;
+  const s1 = await sendCtrl({ command: "status" });
+  const s2 = await sendCtrl({ command: "status" });
+  assert.equal(s1.mode, "ready");
+  assert.equal(s2.mode, "ready");
+  const opened = await appRequest({ tool: "open_session", sessionId: "s-dedup" }, { keepOpen: true, timeoutMs: 5_000 });
+  openSockets.push(opened.socket);
+  await sendCtrl({ command: "unpark_session", sessionId: "s-dedup" });
+  await sendCtrl({ command: "unpark_session", sessionId: "s-dedup" });
+  assert.equal(unsolicitedPushes.length, pushesBefore, "identical notifyControlState status pushes must be deduplicated");
+
+  if (process.platform === "darwin") {
+    const dir2 = fs.mkdtempSync(path.join(tmpRoot, "daemon-grants-partial-"));
+    const sock2 = path.join(dir2, "app.sock");
+    const hits2 = path.join(dir2, "hits.log");
+    const bundle2 = path.join(dir2, "Codewhale Computer Use.app");
+    fs.mkdirSync(path.join(bundle2, "Contents", "MacOS"), { recursive: true });
+    const helper2 = path.join(bundle2, "Contents", "MacOS", "accessibility");
+    fs.writeFileSync(helper2, `#!/bin/sh
+echo hit >> ${JSON.stringify(hits2)}
+echo '{"trusted":true,"screen_recording":false}'
+`, { mode: 0o755 });
+    const d2 = spawn(process.execPath, [path.join(ROOT, "app/daemon.mjs")], {
+      env: {
+        ...process.env,
+        CODEWHALE_CU_STATE_DIR: dir2,
+        CODEWHALE_CU_APP_SOCKET: sock2,
+        CODEWHALE_CU_APP_WARM: "off",
+        CODEWHALE_CU_APP_BUNDLE: bundle2,
+        CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests/fixtures/session-backend.mjs"),
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const ex2 = new Promise((resolve) => d2.once("exit", resolve));
+    t.after(async () => {
+      if (d2.exitCode === null && d2.signalCode === null) d2.kill("SIGTERM");
+      await Promise.race([ex2, delay(3_000)]);
+      fs.rmSync(dir2, { recursive: true, force: true });
+    });
+    process.env.CODEWHALE_CU_APP_SOCKET = sock2;
+    for (let i = 0; i < 200 && !fs.existsSync(path.join(dir2, "app-run.json")); i += 1) await delay(25);
+    const p1 = await hello({ timeoutMs: 3_000 });
+    assert.deepEqual(p1?.grants, { accessibility: true, screen_recording: false });
+    const c1 = fs.readFileSync(hits2, "utf8").trim().split("\n").filter(Boolean).length;
+    assert.equal(c1, 1);
+    await delay(1_650);
+    const p2 = await hello({ timeoutMs: 3_000 });
+    assert.deepEqual(p2?.grants, { accessibility: true, screen_recording: false });
+    const c2 = fs.readFileSync(hits2, "utf8").trim().split("\n").filter(Boolean).length;
+    assert.equal(c2, 2, "partial grants must keep 1.5s TTL so freshly granted TCC updates promptly");
+  }
+});
+
+test("zero-bandwidth if_none_match/unchanged, cached appExec, and darwin capture/cursor perf optimizations", async (t) => {
+  saveEnv(t, ["CODEWHALE_CU_APPROVAL", "CODEWHALE_CU_HELPER_BIN", "CODEWHALE_CU_CONTAINER", "CODEWHALE_CU_RECORDINGS_DIR", "CODEWHALE_CU_PREVIEW_REFRESH_MS"]);
+  const fakeBin = path.join(tmpRoot, "fake-bin-perf");
+  fs.writeFileSync(fakeBin, "");
+  process.env.CODEWHALE_CU_HELPER_BIN = fakeBin;
+  process.env.CODEWHALE_CU_RECORDINGS_DIR = path.join(tmpRoot, "rec-perf");
+  process.env.CODEWHALE_CU_CONTAINER = "virtual";
+  delete process.env.CODEWHALE_CU_APPROVAL;
+
+  const agentReqs = [];
+  const fakeLink = {
+    alive: true,
+    nativeRpc: false,
+    request: async (cmd, payload) => {
+      agentReqs.push({ cmd, payload });
+      if (cmd === "hello") return { agent: 1, native_rpc: 0, container: 1, virtual_display: 1, window_stream: 1, stream_frame: 1 };
+      if (cmd === "container_park") {
+        return { ok: true, parked: true, mode: "virtual", window_id: 9501, virtual_display_id: 6, virtual_bounds: { x: 2560, y: 1440, w: 1440, h: 900 } };
+      }
+      if (cmd === "stream_attach") return { ok: true, streaming: true, window_id: payload.window_id, pid: payload.pid };
+      if (cmd === "capture") {
+        const hdr = Buffer.from(PNG_1X1);
+        hdr.writeUInt32BE(1200, 16);
+        hdr.writeUInt32BE(900, 20);
+        fs.writeFileSync(payload.file, hdr);
+        return { ok: true, route: "sck", pixels: { w: 640, h: 480 } };
+      }
+      if (cmd === "stream_frame") {
+        if (payload.if_none_match === "fh-abc") {
+          return { ok: true, unchanged: true, frame_hash: "fh-abc", window_id: 9501, frame: { x: 2600, y: 1500, w: 800, h: 600 }, parked: true, virtual_display_id: 6, streaming: true, source: "stream" };
+        }
+        return { ok: true, data: PNG_1X1.toString("base64"), mime: "image/jpeg", frame_hash: "fh-abc", pixels: { w: 640, h: 480 }, window_id: 9501, frame: { x: 2600, y: 1500, w: 800, h: 600 }, parked: true, virtual_display_id: 6, streaming: true, source: "stream" };
+      }
+      return { ok: true };
+    },
+    close: () => { fakeLink.alive = false; },
+  };
+  t.after(() => { fakeLink.alive = false; });
+
+  const runLog = [];
+  const backend = createDarwin({
+    exec: {
+      startAgent: () => fakeLink,
+      run: async (cmd, argv) => {
+        if (cmd === "/usr/bin/sips" || cmd === "sips") {
+          runLog.push({ cmd, argv });
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        const req = JSON.parse(argv[0]);
+        runLog.push(req);
+        if (req.tool === "input_capabilities") {
+          return { code: 0, stdout: JSON.stringify({ agent_cursor: 1, container: 1, window_record: 1, pid_input: 1, hid_pointer: 1, input_owner: 1, background_actions: 1, background_focus_guard: 1 }), stderr: "" };
+        }
+        if (req.tool === "app_info") {
+          return { code: 0, stdout: JSON.stringify({ found: true, name: "PerfApp", pid: 707, bundle_id: "com.test.perf", frontmost: false }), stderr: "" };
+        }
+        if (req.tool === "window_info") {
+          return { code: 0, stdout: JSON.stringify({ window_id: 9501, window_index: 0, pid: 707, name: "PerfApp", points: { x: 2600, y: 1500, w: 800, h: 600 } }), stderr: "" };
+        }
+        if (req.tool === "hit_test") return { code: 0, stdout: JSON.stringify({ found: false }), stderr: "" };
+        if (req.tool === "displays") return { code: 0, stdout: JSON.stringify([{ index: 1, id: 1, scale: 1, points: { x: 0, y: 0, w: 1440, h: 900 } }]), stderr: "" };
+        return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "pid-routed", x: 0, y: 0 }), stderr: "" };
+      },
+    },
+  });
+
+  await backend.open_application({ name: "PerfApp", activate: false });
+
+  await backend.double_click({ target: { type: "coordinate", x: 2700, y: 1600 } });
+  const dblPtr = runLog.findLast((r) => r.tool === "bg_pointer")?.args?.agent_pointer;
+  assert.equal(dblPtr?.glide_ms, 0, "parked window skips 180ms hardware glide");
+  assert.equal(dblPtr?.kind, "double_click");
+  assert.equal(dblPtr?.clicks, 2);
+
+  await backend.left_click_drag({ from_target: { type: "coordinate", x: 2650, y: 1550 }, to: { type: "coordinate", x: 2800, y: 1700 } });
+  const dragPtr = runLog.findLast((r) => r.tool === "bg_pointer")?.args?.agent_pointer;
+  assert.equal(dragPtr?.glide_ms, 0);
+  assert.equal(dragPtr?.kind, "drag");
+  assert.equal(dragPtr?.from_x, 2650);
+  assert.equal(dragPtr?.from_y, 1550);
+
+  await backend.scroll({ target: { type: "coordinate", x: 2720, y: 1620 }, direction: "down", amount: 3 });
+  const scrollPtr = runLog.findLast((r) => r.tool === "bg_pointer")?.args?.agent_pointer;
+  assert.equal(scrollPtr?.kind, "scroll");
+  assert.equal(scrollPtr?.scroll_dy, -3);
+
+  const appInfoBefore = runLog.filter((r) => r.tool === "app_info").length;
+  const f1 = await backend.liveFrame({ max_dimension: 800 });
+  assert.equal(f1.frame_hash, "fh-abc");
+  assert.ok(f1.data_url?.startsWith("data:image/jpeg;base64,"));
+  assert.equal(f1.pointer?.kind, "scroll");
+  assert.equal(f1.pointer?.scroll_dir, "down");
+
+  const f2 = await backend.liveFrame({ max_dimension: 800, if_none_match: "fh-abc" });
+  assert.equal(f2.unchanged, true);
+  assert.equal(f2.frame_hash, "fh-abc");
+  assert.equal(f2.data_url, null);
+  assert.equal(runLog.filter((r) => r.tool === "app_info").length, appInfoBefore, "unchanged liveFrame must not invoke checkTargetAlive/app_info");
+
+  const displaysBefore = runLog.filter((r) => r.tool === "displays").length;
+  const sipsBefore = runLog.filter((r) => r.cmd === "/usr/bin/sips" || r.cmd === "sips").length;
+  const shot = await backend.screenshot({ max_dimension: 800 });
+  assert.equal(shot.pixels?.w, 1200);
+  assert.equal(agentReqs.findLast((r) => r.cmd === "capture")?.payload?.max_dimension, 800);
+  assert.equal(runLog.filter((r) => r.tool === "displays").length, displaysBefore, "window screenshot with points skips redundant displayInfo()");
+  assert.equal(runLog.filter((r) => r.cmd === "/usr/bin/sips" || r.cmd === "sips").length, sipsBefore, "screenshot skips sips when capture pixels already fit max_dimension");
+
+  await backend.preview({ enabled: true });
+  assert.equal(agentReqs.findLast((r) => r.cmd === "capture")?.payload?.max_dimension, 1120);
+  await backend.closeSession();
+
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "mcp-etags-"));
+  const recDir = fs.mkdtempSync(path.join(tmpRoot, "rec-etags-"));
+  const sock = process.platform === "win32" ? endpoint("mcp-etags") : path.join(dir, "app.sock");
+  const shotFile = path.join(recDir, "shot.png");
+  fs.writeFileSync(shotFile, PNG_1X1);
+
+  let helloCalls = 0;
+  const liveReqs = [];
+  const conns = new Set();
+  const mockDaemon = net.createServer((conn) => {
+    conns.add(conn);
+    conn.once("close", () => conns.delete(conn));
+    let buf = "";
+    conn.setEncoding("utf8");
+    conn.on("data", (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const req = JSON.parse(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+        if (req.tool === "hello") {
+          helloCalls += 1;
+          conn.write(JSON.stringify({ ok: true, app: { id: "net.codewhale.computer-use", name: "Codewhale Computer Use", version: APP_VERSION, sessionProtocol: 2, backgroundProtocol: 1, controlProtocol: 2, consentProtocol: 0, hostTrustProtocol: 0, pid: process.pid, platform: process.platform, socket: sock } }) + "\n");
+        } else if (req.tool === "open_session") {
+          conn.write(JSON.stringify({ ok: true, leaseToken: "tok-etag" }) + "\n");
+        } else if (req.tool === "screenshot") {
+          conn.write(JSON.stringify({ ok: true, platform: process.platform, tool: "screenshot", data: { file: shotFile, path: shotFile, bytes: PNG_1X1.length, points: { x: 0, y: 0, w: 100, h: 100 }, pixels: { w: 1, h: 1 }, scale: 1 } }) + "\n");
+        } else if (req.tool === "ui_live_frame") {
+          liveReqs.push(req);
+          if (req.if_none_match === "stream-v1") {
+            conn.write(JSON.stringify({ ok: true, unchanged: true, frame_hash: "stream-v1", target: { name: "Notes", pid: 42 }, source: "stream" }) + "\n");
+          } else {
+            conn.write(JSON.stringify({ ok: true, data_url: `data:image/png;base64,${PNG_1X1.toString("base64")}`, frame_hash: "stream-v1", target: { name: "Notes", pid: 42 }, source: "stream" }) + "\n");
+          }
+        } else {
+          conn.write(JSON.stringify({ ok: true, platform: process.platform, tool: req.tool, data: { ok: true } }) + "\n");
+        }
+      }
+    });
+  });
+  await new Promise((resolve) => mockDaemon.listen(sock, resolve));
+
+  const mcp = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
+    env: { ...process.env, CODEWHALE_CU_STATE_DIR: dir, CODEWHALE_CU_RECORDINGS_DIR: recDir, CODEWHALE_CU_APP_SOCKET: sock, CODEWHALE_CU_APP_WARM: "off" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  mcp.stdin.write(hostKeysLine());
+  t.after(async () => {
+    mcp.kill("SIGTERM");
+    for (const c of conns) c.destroy();
+    await new Promise((resolve) => mockDaemon.close(() => resolve()));
+    if (process.platform !== "win32") try { fs.unlinkSync(sock); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(recDir, { recursive: true, force: true });
+  });
+
+  const pending = new Map();
+  let nextId = 1;
+  let mbuf = "";
+  mcp.stdout.setEncoding("utf8");
+  mcp.stdout.on("data", (c) => {
+    mbuf += c;
+    let i;
+    while ((i = mbuf.indexOf("\n")) !== -1) {
+      const line = mbuf.slice(0, i).trim();
+      mbuf = mbuf.slice(i + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    }
+  });
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`timeout ${method}`)); }, 15_000);
+    pending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: attestParams(method, params) }) + "\n");
+  });
+
+  await rpc("initialize", { protocolVersion: "2025-06-18" });
+  await rpc("tools/call", { name: "screenshot", arguments: {} });
+  const lf1 = await rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(lf1.result.structuredContent?.frame_hash, "stream-v1");
+  const hellosAfterFirstPoll = helloCalls;
+
+  const lf2 = await rpc("tools/call", { name: "ui_live_frame", arguments: { if_none_match: "stream-v1" } });
+  const lf3 = await rpc("tools/call", { name: "ui_live_frame", arguments: { if_none_match: "stream-v1" } });
+  assert.equal(lf2.result.structuredContent?.unchanged, true);
+  assert.equal(lf2.result.structuredContent?.data_url, null, "unchanged stream frame must skip last-raster fallback");
+  assert.equal(lf2.result.structuredContent?.frame_hash, "stream-v1");
+  assert.equal(lf3.result.structuredContent?.unchanged, true);
+  assert.equal(helloCalls, hellosAfterFirstPoll, "cached binding.appExec skips hello round-trips on consecutive polls");
+
+  const dirDirect = fs.mkdtempSync(path.join(tmpRoot, "mcp-raster-etag-"));
+  const recDirect = fs.mkdtempSync(path.join(tmpRoot, "rec-raster-etag-"));
+  const mcpDirect = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
+    env: {
+      ...process.env,
+      CODEWHALE_CU_APP: "off",
+      CODEWHALE_CU_APP_WARM: "off",
+      CODEWHALE_CU_STATE_DIR: dirDirect,
+      CODEWHALE_CU_RECORDINGS_DIR: recDirect,
+      CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests/fixtures/fake-backend.mjs"),
+      FAKE_BACKEND_CALLS: path.join(dirDirect, "calls.jsonl"),
+      FAKE_BACKEND_CONTROL: path.join(dirDirect, "control.json"),
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  mcpDirect.stdin.write(hostKeysLine());
+  t.after(() => {
+    mcpDirect.kill("SIGTERM");
+    fs.rmSync(dirDirect, { recursive: true, force: true });
+    fs.rmSync(recDirect, { recursive: true, force: true });
+  });
+  const dPending = new Map();
+  let dId = 1;
+  let dbuf = "";
+  mcpDirect.stdout.setEncoding("utf8");
+  mcpDirect.stdout.on("data", (c) => {
+    dbuf += c;
+    let i;
+    while ((i = dbuf.indexOf("\n")) !== -1) {
+      const line = dbuf.slice(0, i).trim();
+      dbuf = dbuf.slice(i + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && dPending.has(msg.id)) { dPending.get(msg.id)(msg); dPending.delete(msg.id); }
+    }
+  });
+  const drpc = (method, params) => new Promise((resolve, reject) => {
+    const id = dId++;
+    const timer = setTimeout(() => { dPending.delete(id); reject(new Error(`timeout ${method}`)); }, 15_000);
+    dPending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    mcpDirect.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: attestParams(method, params) }) + "\n");
+  });
+  await drpc("initialize", { protocolVersion: "2025-06-18" });
+  await drpc("tools/call", { name: "screenshot", arguments: {} });
+  const r1 = await drpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(r1.result.structuredContent?.source, "last-raster");
+  assert.match(r1.result.structuredContent?.frame_hash ?? "", /^r-/);
+  assert.ok(r1.result.structuredContent?.data_url?.startsWith("data:image/"));
+  const r2 = await drpc("tools/call", { name: "ui_live_frame", arguments: { if_none_match: r1.result.structuredContent.frame_hash } });
+  assert.equal(r2.result.structuredContent?.unchanged, true);
+  assert.equal(r2.result.structuredContent?.frame_hash, r1.result.structuredContent.frame_hash);
+  assert.equal(r2.result.structuredContent?.data_url, null);
+  assert.equal(r2.result.structuredContent?.source, "last-raster");
+});
+
+test("app-handler focus/park sync and daemon FD3 Pause/Stop cannot be bypassed by MCP ui_control resume", { timeout: 25_000 }, async (t) => {
+  saveEnv(t, ["CODEWHALE_CU_TEST_BACKEND", "CODEWHALE_CU_APPROVAL", "CODEWHALE_CU_APP_SOCKET"]);
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "focus-park-sec-"));
+  const recDir = fs.mkdtempSync(path.join(tmpRoot, "rec-focus-park-"));
+  const customBackend = path.join(dir, "backend.mjs");
+  fs.writeFileSync(customBackend, `
+export function create() {
+  let parked = true;
+  return {
+    platform: "darwin",
+    async probe() { return { platform: "darwin", capabilities: { screenshot: true } }; },
+    async list_apps() { return { apps: [{ name: "Notes", pid: 4110, bundle_id: "com.apple.Notes" }] }; },
+    async get_app_state() { return { found: true, pid: 4110, name: "Notes", bundle_id: "com.apple.Notes", elements: [] }; },
+    async open_application(args) {
+      parked = args?.name !== "WindowModeApp";
+      return {
+        launched: false,
+        activate: false,
+        isolated_desktop: parked,
+        container: parked
+          ? { mode: "virtual", window_id: 8200, parked: true, virtual_display_id: 7 }
+          : { mode: "window", window_id: 8201, parked: false, virtual_display_id: 0 },
+        resolved: { name: args?.name || "Notes", pid: 4110, bundle_id: "com.apple.Notes", frontmost: false },
+      };
+    },
+    async type() { return { action_sent: true }; },
+    async focusBoundApp() {
+      parked = false;
+      return { focused: true, unparked: true, stillParked: false, parked: false, restored: [{ window_id: 8200, pid: 4110, restored: true }], target: { name: "Notes", pid: 4110 } };
+    },
+    async parkContainer() {
+      if (parked === false) {
+        return { parked: false, backgrounded: true, mode: "window", returned_focus: true, restored_app: { pid: 999, name: "Codewhale" }, window_id: 8201, virtual_display_id: 0 };
+      }
+      parked = true;
+      return { parked: true, mode: "virtual", container: { mode: "virtual", window_id: 8200, parked: true, virtual_display_id: 7 }, virtual_display_id: 7, window_id: 8200 };
+    },
+    async unparkContainer() { parked = false; return { unparked: true, stillParked: false, restored: [] }; },
+    async liveFrame() { return { ok: true, data_url: null, target: { name: "Notes", pid: 4110 }, parked, source: "stream" }; },
+    async releaseInput() {},
+    async closeSession() {},
+  };
+}
+`);
+  process.env.CODEWHALE_CU_TEST_BACKEND = customBackend;
+  delete process.env.CODEWHALE_CU_APPROVAL;
+  const sa = `fp-a-${Date.now()}`;
+  const sb = `fp-b-${Date.now()}`;
+  t.after(async () => {
+    await closeSession(sa).catch(() => {});
+    await closeSession(sb).catch(() => {});
+  });
+
+  await handleApp({ tool: "open_application", args: { name: "Notes", activate: false } }, { computerId: "local", sessionId: sa });
+  await handleApp({ tool: "open_application", args: { name: "Notes", activate: false } }, { computerId: "local", sessionId: sb });
+  assert.equal(controlStatus().sessions.find((s) => s.sessionId === sa)?.target?.parked, true);
+  assert.equal(controlStatus().sessions.find((s) => s.sessionId === sb)?.target?.parked, true);
+
+  const focused = await focusSession(sa);
+  assert.equal(focused.focused, true);
+  assert.equal(controlStatus().sessions.find((s) => s.sessionId === sa)?.target?.parked, false);
+  assert.equal(controlStatus().sessions.find((s) => s.sessionId === sb)?.target?.parked, false);
+
+  const parkedBg = await parkSession(sa);
+  assert.equal(parkedBg.backgrounded, true);
+  assert.equal(parkedBg.returned_focus, true);
+  assert.equal(controlStatus().sessions.find((s) => s.sessionId === sa)?.mode, "background");
+
+  const sock = process.platform === "win32" ? endpoint("daemon-fd3-sec") : path.join(dir, "app.sock");
+  process.env.CODEWHALE_CU_APP_SOCKET = sock;
+  const daemon = spawn(process.execPath, [path.join(ROOT, "app/daemon.mjs")], {
+    env: {
+      ...process.env,
+      CODEWHALE_CU_STATE_DIR: dir,
+      CODEWHALE_CU_APP_SOCKET: sock,
+      CODEWHALE_CU_APP_WARM: "off",
+      CODEWHALE_CU_TEST_BACKEND: customBackend,
+      CODEWHALE_CU_CONTROL_FD: "3",
+    },
+    stdio: ["ignore", "ignore", "pipe", "overlapped"],
+  });
+  const daemonExited = new Promise((resolve) => daemon.once("exit", resolve));
+  const openSockets = [];
+
+  let fdBuf = "";
+  const pendingCtrl = new Map();
+  let seq = 0;
+  daemon.stdio[3].setEncoding("utf8");
+  daemon.stdio[3].on("data", (chunk) => {
+    fdBuf += chunk;
+    let nl;
+    while ((nl = fdBuf.indexOf("\n")) >= 0) {
+      const line = fdBuf.slice(0, nl);
+      fdBuf = fdBuf.slice(nl + 1);
+      try {
+        const msg = JSON.parse(line);
+        if (msg.id != null && pendingCtrl.has(msg.id)) { pendingCtrl.get(msg.id)(msg); pendingCtrl.delete(msg.id); }
+      } catch {}
+    }
+  });
+  const sendCtrl = (payload) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => { pendingCtrl.delete(id); reject(new Error(`FD3 timeout: ${payload.command}`)); }, 5_000);
+    pendingCtrl.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    daemon.stdio[3].write(JSON.stringify({ id, ...payload }) + "\n");
+  });
+
+  const mcp = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
+    env: { ...process.env, CODEWHALE_CU_STATE_DIR: dir, CODEWHALE_CU_RECORDINGS_DIR: recDir, CODEWHALE_CU_APP_SOCKET: sock, CODEWHALE_CU_APP_WARM: "off" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  mcp.stdin.write(hostKeysLine());
+
+  t.after(async () => {
+    mcp.kill("SIGTERM");
+    for (const s of openSockets) s.destroy();
+    daemon.stdio[3].destroy();
+    if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill("SIGTERM");
+    await Promise.race([daemonExited, delay(3_000)]);
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(recDir, { recursive: true, force: true });
+  });
+
+  await Promise.all([
+    sendCtrl({ command: "host_trust_state", hosts: [] }),
+    sendCtrl({ command: "capabilities", consent: 1, hostTrust: 0 }),
+  ]);
+  for (let i = 0; i < 200 && !fs.existsSync(path.join(dir, "app-run.json")); i += 1) await delay(25);
+  assert.ok(fs.existsSync(path.join(dir, "app-run.json")));
+
+  const restricted = await appRequest({ tool: "open_session", sessionId: "s-ro", grant: ["screenshot"] }, { keepOpen: true, timeoutMs: 5_000 });
+  openSockets.push(restricted.socket);
+  const roFocus = await appRequest({ tool: "focus_container", sessionId: "s-ro", leaseToken: restricted.reply.leaseToken });
+  assert.equal(roFocus.ok, false);
+  assert.equal(roFocus.error?.code, "not_granted");
+  const roPark = await appRequest({ tool: "park_container", sessionId: "s-ro", leaseToken: restricted.reply.leaseToken });
+  assert.equal(roPark.ok, false);
+  assert.equal(roPark.error?.code, "not_granted");
+
+  const pending = new Map();
+  let nextId = 1;
+  let mbuf = "";
+  mcp.stdout.setEncoding("utf8");
+  mcp.stdout.on("data", (c) => {
+    mbuf += c;
+    let i;
+    while ((i = mbuf.indexOf("\n")) !== -1) {
+      const line = mbuf.slice(0, i).trim();
+      mbuf = mbuf.slice(i + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    }
+  });
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`timeout ${method}`)); }, 15_000);
+    pending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: attestParams(method, params) }) + "\n");
+  });
+
+  await rpc("initialize", { protocolVersion: "2025-06-18" });
+  const openRes = await rpc("tools/call", { name: "open_application", arguments: { name: "Notes" } });
+  assert.equal(openRes.result.isError, undefined);
+
+  const stBefore = await sendCtrl({ command: "status" });
+  const liveSid = stBefore.sessions?.[0]?.sessionId;
+  assert.ok(liveSid);
+  const afterFd3Focus = await sendCtrl({ command: "focus_session", sessionId: liveSid });
+  assert.equal(afterFd3Focus.sessions.find((s) => s.sessionId === liveSid)?.target?.parked, false);
+  const afterFd3Park = await sendCtrl({ command: "park_session", sessionId: liveSid });
+  assert.equal(afterFd3Park.sessions.find((s) => s.sessionId === liveSid)?.mode, "background");
+
+  await sendCtrl({ command: "pause" });
+  const blockedFocusWhilePaused = await rpc("tools/call", { name: "ui_control", arguments: { action: "focus" } });
+  assert.equal(blockedFocusWhilePaused.result.isError, true);
+  assert.equal(blockedFocusWhilePaused.result.structuredContent?.error?.code, "control_paused");
+
+  await rpc("tools/call", { name: "ui_control", arguments: { action: "resume" } });
+  const typeWhileDaemonPaused = await rpc("tools/call", { name: "type", arguments: { text: "must-stay-blocked" } });
+  assert.equal(typeWhileDaemonPaused.result.isError, true);
+  assert.equal(JSON.parse(typeWhileDaemonPaused.result.content[0].text).error.code, "control_paused", "ui_control resume must NEVER bypass FD3 daemon pause");
+  const frameWhileDaemonPaused = await rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(frameWhileDaemonPaused.result.structuredContent?.paused, true);
+  assert.equal(frameWhileDaemonPaused.result.structuredContent?.daemon_paused, true);
+
+  await sendCtrl({ command: "stop" });
+  await rpc("tools/call", { name: "ui_control", arguments: { action: "resume" } });
+  const typeWhileDaemonStopped = await rpc("tools/call", { name: "type", arguments: { text: "must-stay-stopped" } });
+  assert.equal(typeWhileDaemonStopped.result.isError, true);
+  assert.equal(JSON.parse(typeWhileDaemonStopped.result.content[0].text).error.code, "control_stopped", "ui_control resume must NEVER bypass FD3 daemon stop");
+  const frameWhileDaemonStopped = await rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(frameWhileDaemonStopped.result.structuredContent?.stopped, true);
+
+  await sendCtrl({ command: "resume" });
+  await rpc("tools/call", { name: "open_application", arguments: { name: "Notes" } });
+  await rpc("tools/call", { name: "get_app_state", arguments: {} });
+  const sessPause = await rpc("tools/call", { name: "ui_control", arguments: { action: "pause" } });
+  assert.equal(sessPause.result.structuredContent?.session_paused, true);
+  const blockedBySessPause = await rpc("tools/call", { name: "type", arguments: { text: "blocked-local" } });
+  assert.equal(JSON.parse(blockedBySessPause.result.content[0].text).error.code, "session_paused");
+  const roWhileSessPaused = await rpc("tools/call", { name: "request_access", arguments: {} });
+  assert.equal(roWhileSessPaused.result.isError, undefined, "read-only tools stay allowed during session pause");
+  await rpc("tools/call", { name: "ui_control", arguments: { action: "resume" } });
+  const okAfterSessResume = await rpc("tools/call", { name: "type", arguments: { text: "works-again" } });
+  assert.equal(okAfterSessResume.result.isError, undefined);
+});
+
+test("privacy-safe viewport telemetry strips typed secrets, bare keys, clipboard/script text, and normalizes rich pointer events", async (t) => {
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "mcp-telemetry-"));
+  const recDir = fs.mkdtempSync(path.join(tmpRoot, "rec-telemetry-"));
+  const shotFile = path.join(recDir, "shot.png");
+  fs.writeFileSync(shotFile, PNG_1X1);
+  const customBackend = path.join(dir, "backend.mjs");
+  fs.writeFileSync(customBackend, `
+const ELS = [
+  { index: 0, role: "AXSecureTextField", label: "Password", windowIndex: 0, path: [0], position: { x: 10, y: 10 }, size: { w: 120, h: 24 } },
+  { index: 1, role: "AXTextField", label: "Search", windowIndex: 0, path: [1], position: { x: 10, y: 40 }, size: { w: 120, h: 24 } },
+  { index: 2, role: "AXTextField", label: "API Token", windowIndex: 0, path: [2], position: { x: 10, y: 70 }, size: { w: 120, h: 24 } },
+];
+export function create() {
+  return {
+    platform: "darwin",
+    async open_application(args) {
+      return { launched: false, activate: false, resolved: { name: args.name || "Notes", pid: 500, bundle_id: "com.apple.Notes", frontmost: false }, container: { mode: "window", window_id: 50, parked: false, streaming: true } };
+    },
+    async screenshot() {
+      return { file: ${JSON.stringify(shotFile)}, path: ${JSON.stringify(shotFile)}, bytes: ${PNG_1X1.length}, points: { x: 100, y: 200, w: 1000, h: 500 }, pixels: { w: 1000, h: 500 }, scale: 1 };
+    },
+    async get_app_state() {
+      return { found: true, pid: 500, name: "Notes", bundle_id: "com.apple.Notes", elements: ELS };
+    },
+    async resolve_element(req) {
+      const el = ELS[req?.path?.[0] ?? 0] ?? ELS[0];
+      return { found: true, element: { role: el.role, label: el.label, position: el.position, size: el.size }, reason: null };
+    },
+    async focus() { return { action_sent: true, focused: true }; },
+    async type(args) { return { action_sent: true, verified: true, element: args.target }; },
+    async set_value(args) { return { action_sent: true, verified: true, element: args.target }; },
+    async key() { return { action_sent: true }; },
+    async hold_key() { return { action_sent: true }; },
+    async write_clipboard() { return { written: 20 }; },
+    async read_clipboard() { return { text: "ClipboardSecretValue", encoding: "utf8" }; },
+    async app_script() { return { stdout: "SecretOutput" }; },
+    async left_click() { return { action_sent: true }; },
+    async double_click() { return { action_sent: true }; },
+    async right_click() { return { action_sent: true }; },
+    async left_click_drag() { return { action_sent: true }; },
+    async scroll() { return { action_sent: true }; },
+    async releaseInput() {},
+    async closeSession() {},
+  };
+}
+`);
+  const mcp = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
+    env: { ...process.env, CODEWHALE_CU_APP: "off", CODEWHALE_CU_APP_WARM: "off", CODEWHALE_CU_STATE_DIR: dir, CODEWHALE_CU_RECORDINGS_DIR: recDir, CODEWHALE_CU_TEST_BACKEND: customBackend },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  mcp.stdin.write(hostKeysLine());
+  t.after(() => {
+    mcp.kill("SIGTERM");
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(recDir, { recursive: true, force: true });
+  });
+
+  const pending = new Map();
+  let nextId = 1;
+  let mbuf = "";
+  mcp.stdout.setEncoding("utf8");
+  mcp.stdout.on("data", (c) => {
+    mbuf += c;
+    let i;
+    while ((i = mbuf.indexOf("\n")) !== -1) {
+      const line = mbuf.slice(0, i).trim();
+      mbuf = mbuf.slice(i + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    }
+  });
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`timeout ${method}`)); }, 15_000);
+    pending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: attestParams(method, params) }) + "\n");
+  });
+
+  await rpc("initialize", { protocolVersion: "2025-06-18" });
+  await rpc("tools/call", { name: "open_application", arguments: { name: "Notes" } });
+  const stateRes = await rpc("tools/call", { name: "get_app_state", arguments: {} });
+  const stateBody = JSON.parse(stateRes.result.content[0].text);
+  const pwRef = stateBody.elements[0].ref;
+  const searchRef = stateBody.elements[1].ref;
+  const tokRef = stateBody.elements[2].ref;
+
+  await rpc("tools/call", { name: "type", arguments: { target: pwRef, text: "SuperSecretPassword!99" } });
+  const fPw = (await rpc("tools/call", { name: "ui_live_frame", arguments: {} })).result.structuredContent;
+  assert.equal(JSON.stringify(fPw).includes("SuperSecretPassword!99"), false);
+  assert.equal(fPw.recent_actions.at(-2)?.label, "Focused protected field");
+  assert.equal(fPw.recent_actions.at(-1)?.label, "Typed in protected field");
+
+  await rpc("tools/call", { name: "type", arguments: { target: searchRef, text: "PrivateQuery99" } });
+  await rpc("tools/call", { name: "set_value", arguments: { target: tokRef, value: "SecretApiToken42" } });
+  await rpc("tools/call", { name: "write_clipboard", arguments: { text: "TopSecretClipboard99" } });
+  await rpc("tools/call", { name: "app_script", arguments: { script: 'return "SecretScript77"' } });
+
+  const fSec = (await rpc("tools/call", { name: "ui_live_frame", arguments: {} })).result.structuredContent;
+  const dumpedSec = JSON.stringify(fSec);
+  for (const secret of ["SuperSecretPassword!99", "PrivateQuery99", "SecretApiToken42", "TopSecretClipboard99", "SecretScript77", "ClipboardSecretValue"]) {
+    assert.equal(dumpedSec.includes(secret), false, `secret leaked in telemetry: ${secret}`);
+  }
+  assert.equal(fSec.recent_actions.length, 5);
+  assert.deepEqual(
+    fSec.recent_actions.map((a) => a.label),
+    ["Focused 'Search'", "Typed in 'Search'", "Typed in protected field", "Updated clipboard", "Ran script"],
+  );
+
+  await rpc("tools/call", { name: "key", arguments: { text: "a" } });
+  await rpc("tools/call", { name: "key", arguments: { text: "5" } });
+  await rpc("tools/call", { name: "key", arguments: { text: "cmd+k" } });
+  await rpc("tools/call", { name: "key", arguments: { text: "return" } });
+  await rpc("tools/call", { name: "hold_key", arguments: { text: "x", duration: 0.05 } });
+
+  const fKeys = (await rpc("tools/call", { name: "ui_live_frame", arguments: {} })).result.structuredContent;
+  assert.deepEqual(
+    fKeys.recent_actions.map((a) => ({ label: a.label, keycap: a.keycap ?? null })),
+    [
+      { label: "Key press", keycap: null },
+      { label: "Key press", keycap: null },
+      { label: "Pressed ⌘K", keycap: "⌘K" },
+      { label: "Pressed ↩", keycap: "↩" },
+      { label: "Key press", keycap: null },
+    ],
+  );
+  assert.equal(fKeys.pointer?.keycap, "↩");
+
+  await rpc("tools/call", { name: "screenshot", arguments: {} });
+  await rpc("tools/call", { name: "double_click", arguments: { target: { type: "coordinate", space: "screen", x: 600, y: 450 } } });
+  const fDbl = (await rpc("tools/call", { name: "ui_live_frame", arguments: {} })).result.structuredContent;
+  assert.equal(fDbl.pointer?.kind, "double_click");
+  assert.equal(fDbl.pointer?.clicks, 2);
+  assert.ok(Math.abs(fDbl.pointer.nx - 0.5) < 0.01 && Math.abs(fDbl.pointer.ny - 0.5) < 0.01);
+
+  await rpc("tools/call", { name: "drag", arguments: { from_target: { type: "coordinate", space: "screen", x: 300, y: 300 }, to: { type: "coordinate", space: "screen", x: 800, y: 500 } } });
+  const fDrag = (await rpc("tools/call", { name: "ui_live_frame", arguments: {} })).result.structuredContent;
+  assert.equal(fDrag.pointer?.kind, "drag");
+  assert.ok(Math.abs(fDrag.pointer.from_nx - 0.2) < 0.01 && Math.abs(fDrag.pointer.nx - 0.7) < 0.01);
+
+  await rpc("tools/call", { name: "scroll", arguments: { target: { type: "coordinate", space: "screen", x: 500, y: 400 }, direction: "up", amount: 2 } });
+  const fScroll = (await rpc("tools/call", { name: "ui_live_frame", arguments: {} })).result.structuredContent;
+  assert.equal(fScroll.pointer?.kind, "scroll");
+  assert.equal(fScroll.pointer?.scroll_dir, "up");
+});
+
+test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+virtual focus/park, GPU cursor/drag/scroll/keycap, unchanged ETag, and Steps list", async () => {
+  const html = fs.readFileSync(path.join(ROOT, "src/ui/viewport.html"), "utf8").replace(/__CODEWHALE_CU_VERSION__/g, APP_VERSION);
+  assert.equal(/https?:\/\//i.test(html), false);
+  assert.equal(/\.innerHTML\b/i.test(html), false);
+  assert.equal(/backdrop-filter/i.test(html), false);
+  assert.ok(html.includes("M215.77 40.96C208.55 41.41"), "embeds exact Codewhale C-curl whale mark");
+  assert.ok(html.includes("M0 0 L90 68 L48 74 L29 112 Z"), "embeds exact Codewhale pointer arrow");
+
+  const scriptStart = html.indexOf("<script>");
+  const scriptEnd = html.lastIndexOf("</script>");
+  const scriptSource = html.slice(scriptStart + "<script>".length, scriptEnd);
+
+  function makeEl(id, tag = "div") {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classes = new Set();
+    const styleMap = new Map();
+    const children = [];
+    const el = {
+      id,
+      tagName: tag.toUpperCase(),
+      className: "",
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      alt: "",
+      naturalWidth: 800,
+      naturalHeight: 600,
+      offsetWidth: 10,
+      children,
+      _src: "",
+      _srcSets: 0,
+      get src() { return el._src; },
+      set src(v) { el._src = v; el._srcSets += 1; },
+      get firstChild() { return children[0] ?? null; },
+      appendChild: (c) => { children.push(c); return c; },
+      removeChild: (c) => { const idx = children.indexOf(c); if (idx >= 0) children.splice(idx, 1); return c; },
+      classList: {
+        add: (...xs) => xs.forEach((x) => classes.add(x)),
+        remove: (...xs) => xs.forEach((x) => classes.delete(x)),
+        contains: (x) => classes.has(x),
+      },
+      style: {
+        setProperty: (k, v) => styleMap.set(k, v),
+        removeProperty: (k) => styleMap.delete(k),
+        getPropertyValue: (k) => styleMap.get(k) ?? "",
+        transform: "",
+        left: "",
+        top: "",
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: (ev, payload = {}) => {
+        for (const fn of listeners.get(ev) ?? []) fn(payload);
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 220 }),
+    };
+    return el;
+  }
+
+  const ids = [
+    "shell", "title", "modeBadge", "computerBadge", "hideBtn", "bodyWrap",
+    "returnBtn", "returnIconUp", "returnIconDown", "returnLabel", "monitorBtn",
+    "pauseBtn", "liveBtn", "refreshBtn", "sizeBtn", "sizeLabel", "stopBtn",
+    "stage", "frameImg", "cursor", "wakeTrail", "dragSvg", "dragLine",
+    "dragStart", "dragHead", "scrollPulse", "actionPill", "actionPillText",
+    "keycapBadge", "zoomPill", "emptyState", "emptyTitle", "emptySub",
+    "statusLine", "dimLine", "stepsBtn", "stepsPanel", "stepsList",
+  ];
+  const els = Object.fromEntries(ids.map((id) => [id, makeEl(id)]));
+  els.stepsPanel.hidden = true;
+  const docEl = makeEl("html");
+  const bodyEl = makeEl("body");
+  bodyEl.setAttribute("data-mode", "inline");
+  bodyEl.setAttribute("data-fill", "false");
+
+  const posted = [];
+  const winListeners = new Map();
+  const parent = { postMessage: (msg) => posted.push(msg) };
+  const win = {
+    parent,
+    matchMedia: () => ({ matches: false }),
+    addEventListener: (ev, fn) => {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+  };
+  const doc = {
+    hidden: false,
+    documentElement: docEl,
+    body: bodyEl,
+    getElementById: (id) => els[id] ?? null,
+    createElement: (tag) => makeEl("", tag),
+    addEventListener: () => {},
+  };
+  const timers = new Set();
+  vm.runInNewContext(scriptSource, {
+    window: win,
+    document: doc,
+    setTimeout: (fn, ms) => { const t = setTimeout(() => { timers.delete(t); fn(); }, Math.min(ms, 40)); timers.add(t); return t; },
+    clearTimeout: (t) => { timers.delete(t); clearTimeout(t); },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    Date, Math, Number, String, Boolean, Array, Object, Set, Map, Promise, Error, JSON, RegExp,
+  });
+  const sendFromParent = (data) => {
+    for (const fn of winListeners.get("message") ?? []) fn({ source: parent, data });
+  };
+  const initReq = posted.find((m) => m.method === "ui/initialize");
+  sendFromParent({ jsonrpc: "2.0", id: initReq.id, result: { hostCapabilities: { serverTools: true }, hostContext: { displayMode: "inline", containerDimensions: { maxHeight: 420 } } } });
+  await delay(10);
+
+  const imgUrl = `data:image/png;base64,${PNG_1X1.toString("base64")}`;
+  sendFromParent({
+    jsonrpc: "2.0",
+    method: "ui/notifications/tool-result",
+    params: {
+      structuredContent: {
+        ok: true,
+        target: { name: "Notes", pid: 42 },
+        parked: false,
+        streaming: true,
+        container_capable: true,
+        container_mode: "window",
+        frame_hash: "h-win-1",
+        data_url: imgUrl,
+        pointer: { nx: 0.5, ny: 0.5, kind: "double_click", click: true, clicks: 2, seq: 1 },
+        active_action: { seq: 1, tool: "double_click", label: "Double-clicking 'Note'" },
+        recent_actions: [{ seq: 1, tool: "double_click", label: "Double-clicked 'Note'", ok: true, at: Date.now() }],
+        action_seq: 1,
+      },
+    },
+  });
+
+  assert.equal(els.title.textContent, "Codewhale is using Notes");
+  assert.equal(els.modeBadge.textContent, "Background");
+  assert.equal(els.returnBtn.getAttribute("aria-label"), "Bring to front");
+  assert.equal(els.frameImg._srcSets, 1);
+  assert.match(els.cursor.style.transform, /^translate3d\(/);
+  assert.equal(els.cursor.style.left, "", "cursor must use GPU transform, never style.left");
+  assert.equal(els.cursor.classList.contains("double-click"), true);
+  assert.equal(els.actionPill.classList.contains("visible"), true);
+  assert.equal(els.actionPillText.textContent, "Double-clicking 'Note'");
+  assert.equal(els.stepsBtn.textContent, "Steps (1)");
+  assert.equal(els.stepsList.children.length, 1);
+
+  els.stepsBtn.dispatch("click");
+  assert.equal(els.stepsPanel.hidden, false);
+  els.sizeBtn.dispatch("click");
+  assert.equal(els.shell.getAttribute("data-view"), "expanded");
+  els.sizeBtn.dispatch("click");
+  assert.equal(els.shell.getAttribute("data-view"), "compact");
+
+  els.hideBtn.dispatch("click");
+  assert.equal(els.bodyWrap.hidden, true);
+  assert.equal(els.hideBtn.textContent, "Show preview");
+  assert.ok(posted.some((m) => m.method === "ui/notifications/size-changed" && m.params?.height === 42));
+  els.hideBtn.dispatch("click");
+  assert.equal(els.bodyWrap.hidden, false);
+
+  els.stage.dispatch("click");
+  const focusCall = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_control");
+  assert.equal(focusCall.params.arguments.action, "focus");
+  sendFromParent({ jsonrpc: "2.0", id: focusCall.id, result: { structuredContent: { ok: true, focused: true, parked: false } } });
+  await delay(10);
+  assert.equal(els.modeBadge.textContent, "On screen");
+  assert.equal(els.returnBtn.getAttribute("aria-label"), "Send to background");
+
+  els.returnBtn.dispatch("click");
+  const parkBgCall = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_control");
+  assert.equal(parkBgCall.params.arguments.action, "park");
+  sendFromParent({ jsonrpc: "2.0", id: parkBgCall.id, result: { structuredContent: { ok: true, parked: false, backgrounded: true, returned_focus: true } } });
+  await delay(10);
+  assert.equal(els.modeBadge.textContent, "Background");
+  assert.equal(els.returnBtn.getAttribute("aria-label"), "Bring to front");
+
+  sendFromParent({
+    jsonrpc: "2.0",
+    method: "ui/notifications/tool-result",
+    params: {
+      structuredContent: {
+        ok: true,
+        unchanged: true,
+        frame_hash: "h-win-1",
+        target: { name: "Notes", pid: 42 },
+        parked: false,
+        container_capable: true,
+        container_mode: "window",
+        pointer: { nx: 0.75, ny: 0.75, from_nx: 0.25, from_ny: 0.25, kind: "drag", click: true, seq: 2, keycap: "⌘K" },
+        action_seq: 2,
+      },
+    },
+  });
+  assert.equal(els.frameImg._srcSets, 1, "unchanged:true must preserve existing frameImg.src without rewriting");
+  assert.equal(els.dragSvg.classList.contains("visible"), true);
+  assert.equal(els.keycapBadge.textContent, "⌘K");
+  assert.equal(els.keycapBadge.classList.contains("visible"), true);
+
+  await delay(60);
+  const etagPoll = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  assert.equal(etagPoll?.params?.arguments?.if_none_match, "h-win-1");
+
+  els.pauseBtn.dispatch("click");
+  const pauseCall = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_control");
+  assert.equal(pauseCall.params.arguments.action, "pause");
+  sendFromParent({ jsonrpc: "2.0", id: pauseCall.id, result: { structuredContent: { ok: true, session_paused: true, paused: true } } });
+  await delay(10);
+  assert.equal(els.pauseBtn.textContent, "Resume");
+
+  sendFromParent({
+    jsonrpc: "2.0",
+    method: "ui/notifications/tool-result",
+    params: { structuredContent: { ok: true, paused: true, daemon_paused: true, session_paused: false, target: { name: "Notes", pid: 42 } } },
+  });
+  assert.equal(els.pauseBtn.disabled, true, "daemon pause disables viewport Resume button");
+
+  sendFromParent({
+    jsonrpc: "2.0",
+    method: "ui/notifications/tool-result",
+    params: { structuredContent: { ok: true, target: { name: "Notes", pid: 42 }, parked: true, container_capable: true, container_mode: "virtual", data_url: imgUrl } },
+  });
+  assert.equal(els.modeBadge.textContent, "Isolated");
+  assert.equal(els.returnBtn.getAttribute("aria-label"), "Open on screen");
+  els.returnBtn.dispatch("click");
+  const vFocus = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_control");
+  assert.equal(vFocus.params.arguments.action, "focus");
+  sendFromParent({ jsonrpc: "2.0", id: vFocus.id, result: { structuredContent: { ok: true, focused: true, parked: false } } });
+  await delay(10);
+  assert.equal(els.returnBtn.getAttribute("aria-label"), "Return to container");
+
+  for (const t of timers) clearTimeout(t);
+  timers.clear();
+});

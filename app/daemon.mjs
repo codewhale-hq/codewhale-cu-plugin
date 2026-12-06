@@ -18,7 +18,7 @@ import net from "node:net";
 import crypto from "node:crypto";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSession, unparkSession, liveFrameSession, ALLOWED, controlStatus, setControlMode, summarizeSessions, createConsentController } from "../src/app-handler.mjs";
+import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSession, unparkSession, focusSession, parkSession, liveFrameSession, ALLOWED, controlStatus, setControlMode, summarizeSessions, createConsentController } from "../src/app-handler.mjs";
 import { runBackgroundCheck } from "./background-check.mjs";
 import { checkForUpdate, prepareUpdate, restartWithUpdate, readUpdateResult } from "./updates.mjs";
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, socketPath, runInfoPath, readRegistration, writeRegistration, defaultLaunch, hello, runtimeFingerprint, hostPublicKey, managedBundleIdentity } from "../src/app-socket.mjs";
@@ -73,13 +73,15 @@ function saveManaged(next) {
 }
 
 const GRANTS_CACHE_MS = 1_500;
+const GRANTS_GRANTED_CACHE_MS = 15_000;
 const GRANTS_TIMEOUT_MS = 750;
 let cachedGrants = null;
 let pendingGrants = null;
 
 function readMacGrants() {
   if (process.platform !== "darwin" || !bundle) return Promise.resolve(null);
-  if (cachedGrants && Date.now() - cachedGrants.at < GRANTS_CACHE_MS) return Promise.resolve(cachedGrants.value);
+  const ttl = cachedGrants?.value?.accessibility === true && cachedGrants?.value?.screen_recording === true ? GRANTS_GRANTED_CACHE_MS : GRANTS_CACHE_MS;
+  if (cachedGrants && Date.now() - cachedGrants.at < ttl) return Promise.resolve(cachedGrants.value);
   if (pendingGrants) return pendingGrants;
   const helper = path.join(bundle, "Contents", "MacOS", "accessibility");
   if (!fs.existsSync(helper)) return Promise.resolve(null);
@@ -119,7 +121,7 @@ function appInfo() {
   return { id: APP_ID, name: APP_NAME, version: APP_VERSION, build, pluginRoot: PLUGIN_ROOT, sessionProtocol: 2, backgroundProtocol: 1, controlProtocol: 2, consentProtocol: consentController.helperConsent ? 1 : 0, hostTrustProtocol: hostTrustEnabled || managed ? 1 : 0, managedUpdateProtocol: managed ? 1 : 0, managed: managedStatus(), approval: approvalMode(), controlOwner, pid: process.pid, platform: process.platform, node: process.version, bundle, startedAt, socket: socketPath() };
 }
 
-if (await hello({ timeoutMs: 1_500 })) {
+if (await hello({ timeoutMs: 1_500, includeGrants: false })) {
   log(`already running on ${socketPath()}; exiting`);
   process.exit(0);
 }
@@ -319,9 +321,20 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
   const status = () => ({ ...controlStatus(), approval: approvalMode(), version: APP_VERSION, checking, backgroundCheck, error: controlError,
     consent: consentController.activePromptPayload(),
     update: update ? { available: update.available, version: update.version, message: update.message, busy: updating } : null });
+  let lastPushedStatus = null;
   const send = (id, error) => {
     if (error) controlError = String(error.message ?? error).slice(0, 400);
-    if (!control.destroyed) control.write(JSON.stringify({ id, ...status() }) + "\n");
+    if (control.destroyed) return;
+    const payload = status();
+    const serialized = JSON.stringify(payload);
+    if (id === undefined) {
+      if (serialized === lastPushedStatus) return;
+      lastPushedStatus = serialized;
+      control.write(serialized + "\n");
+      return;
+    }
+    lastPushedStatus = serialized;
+    control.write(JSON.stringify({ id, ...payload }) + "\n");
   };
   notifyControlState = () => send(undefined);
   notifyHostExclusion = (publicKey, keys) => {
@@ -376,6 +389,14 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
       else if (command === "unpark_session") {
         if (!leases.has(request.sessionId)) { send(id); continue; }
         unparkSession(request.sessionId).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
+      }
+      else if (command === "focus_session") {
+        if (!leases.has(request.sessionId)) { send(id); continue; }
+        focusSession(request.sessionId).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
+      }
+      else if (command === "park_session") {
+        if (!leases.has(request.sessionId)) { send(id); continue; }
+        parkSession(request.sessionId).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
       }
       else if (["pause", "resume", "stop"].includes(command)) {
         const mode = { pause: "paused", resume: "ready", stop: "stopped" }[command];
@@ -477,12 +498,12 @@ async function serve(conn) {
         let reply;
         if (shuttingDown) reply = { ok: false, error: { code: "app_shutting_down", message: "Computer Use helper is shutting down" } };
         else if (req?.tool === "hello") {
-          const grants = await readMacGrants();
+          const grants = req.include_grants === false ? null : await readMacGrants();
           reply = { ok: true, app: grants ? { ...appInfo(), grants } : appInfo() };
         }
         else if (req?.tool === "platform") reply = await handle(req);
         else if (managed?.update && !["managed_update", "open_session", "authenticate_session", "close_session", "release_session_input", "unpark_container", "consent_deny", "consent_revoke", "consent_status"].includes(req?.tool)) reply = managedRefusal("managed_update_pending", "The containing desktop must finish or recover its Computer Use update before admitting work");
-        else if (!ALLOWED.has(req?.tool) && !["managed_update", "open_session", "authenticate_session", "close_session", "release_session_input", "ui_live_frame", "unpark_container", "consent_request", "consent_deny", "consent_revoke", "consent_status"].includes(req?.tool)) reply = await handle(req);
+        else if (!ALLOWED.has(req?.tool) && !["managed_update", "open_session", "authenticate_session", "close_session", "release_session_input", "ui_live_frame", "unpark_container", "focus_container", "park_container", "consent_request", "consent_deny", "consent_revoke", "consent_status"].includes(req?.tool)) reply = await handle(req);
         else if (typeof req?.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(req.sessionId)) {
           reply = { ok: false, error: { code: "session_required", message: "Update the MCP server: every computer request must carry its session identity." } };
         } else if (req.tool === "open_session") {
@@ -521,7 +542,7 @@ async function serve(conn) {
           reply = valid ? { ok: true, authenticated: true } : { ok: false, error: { code: "host_auth_failed", message: "The connection could not prove its pairing key. Restart the MCP connection." } };
         } else if (req.tool === "managed_update") {
           reply = await manageUpdate(req);
-        } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "zoom", "open_application", "preview"].some((t) => leases.get(req.sessionId).grant.has(t))) && !(req.tool === "unpark_container" && ["open_application", "set_window_frame", "ui_control"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
+        } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "zoom", "open_application", "preview"].some((t) => leases.get(req.sessionId).grant.has(t))) && !(["unpark_container", "focus_container", "park_container"].includes(req.tool) && ["open_application", "set_window_frame", "ui_control"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
           // Cleanup must never be blocked by a grant; everything else is.
           reply = { ok: false, error: { code: "not_granted", message: `this session's capability grant does not include "${req.tool}"` } };
         } else if (req.tool === "consent_status") {
@@ -546,7 +567,7 @@ async function serve(conn) {
           reply = { ok: true, ...res };
         } else if (req.tool === "ui_live_frame") {
           const lease = leases.get(req.sessionId);
-          reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension, signal: AbortSignal.any([controller.signal, lease.controller.signal]), onStateChange: notifyControlState }));
+          reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension, if_none_match: req.if_none_match, signal: AbortSignal.any([controller.signal, lease.controller.signal]), onStateChange: notifyControlState }));
           if (reply?.ok) {
             reply = { ...reply, session_gen: lease.resetGen ?? 0 };
             if (lease.stopped && lease.stopReason === "user_stopped_sharing" && reply.stopped) {
@@ -591,6 +612,21 @@ async function serve(conn) {
             const keys = req.scope === "foreground" ? ["scope:foreground"] : (reply.keys ?? []).filter(key => !key.startsWith("pid:"));
             try { reply.persisted = await persistExclusions(host.publicKey, keys); }
             catch (error) { reply = { ok: false, error: { code: "host_trust_unavailable", message: error.message } }; }
+          }
+        } else if (req.tool === "focus_container" || req.tool === "park_container") {
+          const mode = controlStatus().mode;
+          if (mode !== "ready") {
+            reply = { ok: false, error: { code: `control_${mode}`, message: `Computer Use is ${mode} by the user.` } };
+          } else if (consentController.pending) {
+            reply = { ok: false, error: { code: "consent_pending", message: "A Computer Use approval dialog is open on this computer; wait for the person to answer it." } };
+          } else {
+            try {
+              const res = await consent.withSession(req.sessionId, () => req.tool === "focus_container" ? focusSession(req.sessionId) : parkSession(req.sessionId));
+              notifyControlState();
+              reply = { ok: true, ...res };
+            } catch (err) {
+              reply = { ok: false, error: { code: err?.code ?? "container_error", message: String(err?.message ?? err) } };
+            }
           }
         } else reply = await consent.withSession(req.sessionId, () => handle(req, {
           computerId: "local", sessionId: req.sessionId, signal: AbortSignal.any([controller.signal, leases.get(req.sessionId).controller.signal]), persistentInputOwner: true,
