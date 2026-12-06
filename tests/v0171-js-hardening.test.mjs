@@ -2163,8 +2163,11 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   assert.equal(els.bodyWrap.hidden, true);
   assert.equal(els.hideBtn.textContent, "Show");
   assert.ok(posted.some((m) => m.method === "ui/notifications/size-changed" && m.params?.height === 42));
-  els.hideBtn.dispatch("click");
-  assert.equal(els.bodyWrap.hidden, false);
+  sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { displayMode: "inline", containerDimensions: {} } });
+  assert.equal(els.bodyWrap.hidden, false, "entering fill layout restores collapsed body so preview is never trapped hidden");
+  assert.equal(els.hideBtn.hidden, true);
+  sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { displayMode: "inline", containerDimensions: { maxHeight: 420 } } });
+  assert.equal(els.hideBtn.hidden, false);
   assert.equal(els.hideBtn.textContent, "Hide");
 
   els.stage.dispatch("click");
@@ -2257,6 +2260,48 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   await delay(10);
   assert.equal(els.modeBadge.textContent, "Switched", "inline card retires itself cleanly when session switches to another app");
   assert.equal(els.reconnectBtn.hidden, false);
+
+  sendFromParent({
+    jsonrpc: "2.0",
+    method: "ui/notifications/tool-result",
+    params: { structuredContent: { ok: true, viewport: true, tool: "preview", target: { name: "Safari", pid: 99 }, parked: false, container_mode: "window", data_url: imgUrl } },
+  });
+  await delay(60);
+  const previewPoll = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  assert.ok(previewPoll);
+  sendFromParent({
+    jsonrpc: "2.0",
+    id: previewPoll.id,
+    result: { structuredContent: { ok: true, target: { name: "Mail", pid: 120 }, parked: false, container_mode: "window", data_url: imgUrl } },
+  });
+  await delay(10);
+  assert.equal(els.titleApp.textContent, "Mail", "preview viewport follows app switches even in inline maxHeight hosts");
+  assert.equal(els.modeBadge.textContent, "Background");
+
+  sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { displayMode: "inline", containerDimensions: {} } });
+  sendFromParent({
+    jsonrpc: "2.0",
+    method: "ui/notifications/tool-result",
+    params: { structuredContent: { ok: true, tool: "open_application", target: { name: "Mail" }, parked: false, container_mode: "window", data_url: imgUrl } },
+  });
+  await delay(60);
+  const fixedHeightPoll1 = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  sendFromParent({
+    jsonrpc: "2.0",
+    id: fixedHeightPoll1.id,
+    result: { structuredContent: { ok: true, target: { name: "Mail", pid: 120 }, parked: false, container_mode: "window", data_url: imgUrl } },
+  });
+  await delay(10);
+  assert.equal(els.modeBadge.textContent, "Background", "late PID resolution for the same app must not falsely retire the card");
+  await delay(60);
+  const fixedHeightPoll2 = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  sendFromParent({
+    jsonrpc: "2.0",
+    id: fixedHeightPoll2.id,
+    result: { structuredContent: { ok: true, target: { name: "Terminal", pid: 222 }, parked: false, container_mode: "window", data_url: imgUrl } },
+  });
+  await delay(10);
+  assert.equal(els.modeBadge.textContent, "Switched", "fixed-height inline open_application card still retires on app switch");
 
   for (const t of timers) clearTimeout(t);
   timers.clear();

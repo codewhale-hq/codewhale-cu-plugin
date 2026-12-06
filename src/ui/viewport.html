@@ -1029,7 +1029,8 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
   let currentTargetName = null;
   let currentComputer = null;
   let lastTargetKey = null;
-  let pinnedInlineTargetKey = null;
+  let pinnedInlineTarget = null;
+  let sessionPaneView = false;
   let inlineSuperseded = false;
   let lastDataUrl = null;
   let lastFrameHash = null;
@@ -1113,12 +1114,14 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
   function applyLayoutMode() {
     const mode = document.body.getAttribute("data-mode") || "inline";
     const fill = document.body.getAttribute("data-fill") === "true";
+    const canCollapse = !fill && mode === "inline";
+    if (!canCollapse && collapsed) collapsed = false;
     const isExpanded = fill || mode !== "inline" || expandedView;
     shell.setAttribute("data-view", isExpanded ? "expanded" : "compact");
     shell.setAttribute("data-collapsed", collapsed ? "true" : "false");
     if (bodyWrap) bodyWrap.hidden = collapsed;
     if (hideBtn) {
-      hideBtn.hidden = fill || mode !== "inline";
+      hideBtn.hidden = !canCollapse;
       hideBtn.textContent = collapsed ? "Show" : "Hide";
       hideBtn.setAttribute("aria-expanded", String(!collapsed));
     }
@@ -1506,6 +1509,14 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
     return null;
   }
 
+  function samePinnedTarget(pinned, next) {
+    if (!pinned || !next) return true;
+    if (pinned.computer && next.computer && pinned.computer !== next.computer) return false;
+    if (pinned.pid != null && next.pid != null) return pinned.pid === next.pid;
+    if (pinned.name && next.name) return pinned.name.toLowerCase() === next.name.toLowerCase();
+    return true;
+  }
+
   function renderFrameData(data, opts) {
     if (!data || typeof data !== "object") return;
     const fromPoll = Boolean(opts && opts.fromPoll);
@@ -1534,22 +1545,47 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
     const targetName = (data.target && data.target.name) || data.app_name || null;
     const targetPid = (data.target && Number.isInteger(data.target.pid)) ? data.target.pid : null;
     const nextTargetKey = targetName || targetPid ? (currentComputer || "") + "|" + (targetPid || "") + "|" + (targetName || "") : null;
+    const nextTargetInfo = targetName || targetPid ? { computer: currentComputer || "", pid: targetPid, name: targetName || "" } : null;
 
-    if (!isFillLayout() && fromPoll && pinnedInlineTargetKey && nextTargetKey && nextTargetKey !== pinnedInlineTargetKey) {
-      inlineSuperseded = true;
-      pollHalted = true;
-      clearPoll();
-      shell.setAttribute("data-state", "idle");
-      shell.setAttribute("data-working", "false");
-      modeBadge.textContent = "Switched";
-      statusLine.textContent = targetName ? ("Session moved to " + targetName) : "Session moved to another app";
-      updateActionButtons();
-      updateStageClickTarget();
-      reportSize();
-      return;
+    if (!fromPoll) {
+      if (data.viewport === true || data.tool === "preview") {
+        sessionPaneView = true;
+        pinnedInlineTarget = null;
+        if (inlineSuperseded) {
+          inlineSuperseded = false;
+          pollHalted = false;
+          consecutiveErrors = 0;
+        }
+      } else if (data.tool === "open_application") {
+        sessionPaneView = false;
+        if (inlineSuperseded) {
+          inlineSuperseded = false;
+          pollHalted = false;
+          consecutiveErrors = 0;
+        }
+      }
     }
-    if (!isFillLayout() && !fromPoll && nextTargetKey) {
-      pinnedInlineTargetKey = nextTargetKey;
+    const isInlineAppCard = !sessionPaneView && (document.body.getAttribute("data-mode") || "inline") === "inline";
+    if (isInlineAppCard && fromPoll && pinnedInlineTarget && nextTargetInfo) {
+      if (!samePinnedTarget(pinnedInlineTarget, nextTargetInfo)) {
+        inlineSuperseded = true;
+        pollHalted = true;
+        clearPoll();
+        shell.setAttribute("data-state", "idle");
+        shell.setAttribute("data-working", "false");
+        modeBadge.textContent = "Switched";
+        statusLine.textContent = targetName ? ("Session moved to " + targetName) : "Session moved to another app";
+        updateActionButtons();
+        updateStageClickTarget();
+        reportSize();
+        return;
+      }
+      if (pinnedInlineTarget.pid == null && nextTargetInfo.pid != null) {
+        pinnedInlineTarget = nextTargetInfo;
+      }
+    }
+    if (isInlineAppCard && !fromPoll && nextTargetInfo) {
+      pinnedInlineTarget = nextTargetInfo;
       inlineSuperseded = false;
     }
 
@@ -1968,7 +2004,7 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
       consecutiveErrors = 0;
       pollHalted = false;
       inlineSuperseded = false;
-      pinnedInlineTargetKey = null;
+      pinnedInlineTarget = null;
       lastFrameHash = null;
       statusLine.textContent = "Reconnecting…";
       void pollOnce({ forceProbe: true });
