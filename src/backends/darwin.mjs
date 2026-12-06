@@ -1566,7 +1566,14 @@ export function create({ exec }) {
       if (activate) {
         if (state.container) await detachContainer().catch(() => {});
       } else if (sameParked) {
-        container = state.container;
+        container = await attachContainer(p.pid, {
+          windowId: prevContainer.window_id,
+          allowVirtual: true,
+          retryNoWindow: true,
+        }).catch((err) => {
+          if (err?.code === "sharing_stopped") throw err;
+          return state.container;
+        });
       } else {
         const keepDisplay = mode === "virtual" && prevContainer?.parked === true && prevContainer.pid !== p.pid;
         if (state.container) await detachContainer({ keepDisplay }).catch(() => {});
@@ -1706,7 +1713,7 @@ export function create({ exec }) {
         clampedToContainer = x !== frame.x || y !== frame.y || w !== frame.w || h !== frame.h;
       }
       const r = await native("set_window_frame", { app_ref: targetAppRef, window_id, frame: effectiveFrame });
-      if (clampedToContainer && state.container) {
+      if (vb && matchesContainerPid(targetAppRef) && state.container) {
         state.container.parked_frame = r?.after ?? effectiveFrame;
       }
       return { ...r, ...(clampedToContainer ? { parked_clamped: true } : {}), verified: r?.verified === true, note: r?.note ?? "the after frame is the app's own readback; cross-check with list_windows before relying on it" };

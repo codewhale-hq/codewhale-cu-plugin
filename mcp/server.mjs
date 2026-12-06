@@ -2558,8 +2558,9 @@ async function shrinkImageForViewport(input, { isFile = false, maxDim = 960 } = 
       if (process.platform === "darwin") {
         ok = await execAsync("/usr/bin/sips", ["-s", "format", "jpeg", "-s", "formatOptions", String(quality), "-Z", String(dim), src, "--out", out]);
       } else {
-        ok = await execAsync("ffmpeg", ["-y", "-loglevel", "error", "-i", src, "-vf", `scale='min(${dim},iw)':-2`, "-q:v", quality > 60 ? "6" : "10", out]);
-        if (!ok) ok = await execAsync("convert", [src, "-resize", `${dim}x${dim}>`, "-quality", String(quality), out]);
+        ok = await execAsync("ffmpeg", ["-y", "-loglevel", "error", "-i", src, "-vf", `scale='min(${dim},iw)':'min(${dim},ih)':force_original_aspect_ratio=decrease`, "-q:v", quality > 60 ? "6" : "10", out]);
+        if (!ok && process.platform !== "win32") ok = await execAsync("convert", [src, "-resize", `${dim}x${dim}>`, "-quality", String(quality), out]);
+        if (!ok && process.platform === "win32") ok = await execAsync("magick", [src, "-resize", `${dim}x${dim}>`, "-quality", String(quality), out]);
       }
       if (ok && fs.existsSync(out)) {
         const shrunk = fs.readFileSync(out);

@@ -261,7 +261,8 @@ test("preferred_window_id, window_index, openApplication reuse/switch/activate/r
   agentReqs.length = 0;
   const rebindSame = await backend.open_application({ name: "AppA", activate: false });
   assert.equal(rebindSame.container?.window_id, 13881);
-  assert.equal(agentReqs.some((r) => r.cmd === "container_unpark" || r.cmd === "container_park"), false);
+  assert.equal(agentReqs.some((r) => r.cmd === "container_unpark"), false);
+  assert.equal(agentReqs.find((r) => r.cmd === "container_park")?.payload?.window_id, 13881);
 
   const shot = await backend.screenshot({});
   assert.equal(shot.window_index, 1);
@@ -430,7 +431,7 @@ test("daemon stop_session sharing_stopped, resume recovery, ui_live_frame exempt
     sendCtrl({ command: "capabilities", consent: 1, hostTrust: 1 }),
   ]);
 
-  for (let i = 0; i < 100 && !fs.existsSync(path.join(dir, "app-run.json")); i += 1) await delay(25);
+  for (let i = 0; i < 200 && !fs.existsSync(path.join(dir, "app-run.json")); i += 1) await delay(25);
   assert.ok(fs.existsSync(path.join(dir, "app-run.json")), `daemon did not listen: ${stderr}`);
 
   const opened = await appRequest({ tool: "open_session", sessionId: "s-share" }, { keepOpen: true, timeoutMs: 5_000 });
@@ -492,7 +493,9 @@ test("app-socket reconnects on session_owner_required, increments localSessionEp
           forceOwnerRequiredOnce = false;
           conn.write(JSON.stringify({ ok: false, error: { code: "session_owner_required", message: "stale" } }) + "\n");
         } else if (!activeTokens.has(req.leaseToken)) {
-          conn.write(JSON.stringify({ ok: false, error: { code: "session_owner_required", message: "unknown" } }) + "\n");
+          const reply = JSON.stringify({ ok: false, error: { code: "session_owner_required", message: "unknown" } }) + "\n";
+          if (req.tool === "kill_app") setTimeout(() => { if (!conn.destroyed) conn.write(reply); }, 60);
+          else conn.write(reply);
         } else {
           receivedTools.push(req.tool);
           conn.write(JSON.stringify({ ok: true, data: { tool: req.tool } }) + "\n");
@@ -526,6 +529,14 @@ test("app-socket reconnects on session_owner_required, increments localSessionEp
     (err) => err.code === "remote_session_restarted",
   );
   assert.equal(receivedTools.includes("type"), false);
+
+  activeTokens.clear();
+  const concurrentProbe = appSessionRequest({ tool: "ui_live_frame", sessionId: sid }, { safeAfterRestart: new Set(["probe", "ui_live_frame"]) });
+  const concurrentMutation = appSessionRequest({ tool: "kill_app", args: { pid: 99 }, sessionId: sid }, { safeAfterRestart: new Set(["probe", "ui_live_frame"]) });
+  const probeOutcome = await concurrentProbe;
+  assert.equal(probeOutcome.ok, true);
+  await assert.rejects(() => concurrentMutation, (err) => err.code === "remote_session_restarted");
+  assert.equal(receivedTools.includes("kill_app"), false);
 });
 
 test("app-handler preserves parked target in controlStatus, syncs unpark/kill_app across sessions, enforces appWriters, and isolates reaping errors", async (t) => {
@@ -928,6 +939,24 @@ test("viewport.html state machine handles Antigravity layout, serverTools, stopp
   h.sendFromParent({ jsonrpc: "2.0", id: probeReq.id, result: { structuredContent: { ok: true, target: { name: "Notes", pid: 2 } } } });
   await delay(10);
   assert.equal(h.els.shell.getAttribute("data-state"), "active");
+  assert.equal(h.els.liveBtn.textContent, "Live");
+
+  h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ok: true, stopped: true } } });
+  assert.equal(h.els.liveBtn.textContent, "Paused feed");
+  const callsBeforeResumeAction = h.posted.filter((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame").length;
+  h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: { name: "Safari" } } });
+  assert.equal(h.els.liveBtn.textContent, "Live");
+  assert.equal(h.els.liveBtn.getAttribute("aria-pressed"), "true");
+  h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ok: true, target: { name: "Safari", pid: 3 }, parked: true } } });
+  await delay(260);
+  const callsAfterResumeAction = h.posted.filter((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame").length;
+  assert.ok(callsAfterResumeAction > callsBeforeResumeAction, "viewport resumes polling ui_live_frame after stop -> tool-input -> open_application");
+
+  h.els.liveBtn.dispatch("click");
+  assert.equal(h.els.liveBtn.textContent, "Paused feed");
+  h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ok: true, stopped: true } } });
+  h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: { name: "Notes" } } });
+  assert.equal(h.els.liveBtn.textContent, "Paused feed");
 
   h.sendFromParent({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
   assert.equal(h.isRoDisconnected(), true);

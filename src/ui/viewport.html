@@ -323,6 +323,7 @@ body[data-fill="true"] .viewport-img, body[data-mode="panel"] .viewport-img, bod
   let hostCapabilities = {};
   let canCallTools = false;
   let liveEnabled = true;
+  let userPausedFeed = false;
   let pollTimer = null;
   let pollInFlight = false;
   let stopped = false;
@@ -534,9 +535,12 @@ body[data-fill="true"] .viewport-img, body[data-mode="panel"] .viewport-img, bod
     paused = false;
     stopped = false;
     stopBtn.disabled = false;
-    if (wasStopped && liveEnabled) {
-      liveBtn.setAttribute("aria-pressed", "true");
-      liveBtn.textContent = "Live";
+    if (wasStopped) {
+      pollHalted = false;
+      consecutiveErrors = 0;
+      liveEnabled = !userPausedFeed;
+      liveBtn.setAttribute("aria-pressed", String(liveEnabled));
+      liveBtn.textContent = liveEnabled ? "Live" : "Paused feed";
     }
 
     const parked = data.parked === true || (data.container && data.container.parked === true);
@@ -713,6 +717,7 @@ body[data-fill="true"] .viewport-img, body[data-mode="panel"] .viewport-img, bod
 
   liveBtn.addEventListener("click", () => {
     if (stopped) {
+      userPausedFeed = false;
       liveEnabled = true;
       liveBtn.setAttribute("aria-pressed", "true");
       liveBtn.textContent = "Live";
@@ -724,6 +729,7 @@ body[data-fill="true"] .viewport-img, body[data-mode="panel"] .viewport-img, bod
       return;
     }
     liveEnabled = !liveEnabled;
+    userPausedFeed = !liveEnabled;
     liveBtn.setAttribute("aria-pressed", String(liveEnabled));
     liveBtn.textContent = liveEnabled ? "Live" : "Paused feed";
     if (liveEnabled) {
@@ -779,7 +785,14 @@ body[data-fill="true"] .viewport-img, body[data-mode="panel"] .viewport-img, bod
           || (a.app_ref && typeof a.app_ref === "object" && (a.app_ref.name || a.app_ref.bundle_id || (Number.isInteger(a.app_ref.pid) ? "pid " + a.app_ref.pid : null)))
           || null;
         if (appLabel) {
-          stopped = false;
+          if (stopped) {
+            stopped = false;
+            pollHalted = false;
+            consecutiveErrors = 0;
+            liveEnabled = !userPausedFeed;
+            liveBtn.setAttribute("aria-pressed", String(liveEnabled));
+            liveBtn.textContent = liveEnabled ? "Live" : "Paused feed";
+          }
           stopBtn.disabled = false;
           if (shell.getAttribute("data-state") === "stopped") shell.setAttribute("data-state", "active");
           titleEl.textContent = appLabel;

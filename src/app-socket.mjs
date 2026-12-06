@@ -353,10 +353,9 @@ export async function appSessionRequest(request, options = {}) {
       }
       lease.closed = true;
       lease.socket.destroy();
-      const preRetryEpoch = localSessionEpoch;
       lease = await openAppSession(sessionId);
       if (lease.closed) throw Object.assign(new ExecError("Computer session lease could not be re-established with the helper; retry the request"), { code: "app_session_closed" });
-      if (localSessionEpoch !== preRetryEpoch && safeAfterRestart && !safeAfterRestart.has(request.tool)) {
+      if (safeAfterRestart && !safeAfterRestart.has(request.tool)) {
         throw Object.assign(new ExecError("the local helper session restarted — rebind with open_application and observe before acting"), { code: "remote_session_restarted" });
       }
       reply = await appRequest({ ...request, leaseToken: lease.token }, options);

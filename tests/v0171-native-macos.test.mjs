@@ -316,6 +316,7 @@ test("live accessibility agent reports window_index, list_windows metadata, remo
   assert.equal(firstWin.capturable, true);
 
   const prac2 = await startPractice();
+  await sendAgent("wait_window", { pid: prac2.pid, timeout_ms: 3000 });
   const parked2 = await sendAgent("container_park", { pid: prac2.pid, virtual_display: true, owner_id: "o2" });
   assert.equal(parked2.parked, true, JSON.stringify(parked2));
 
@@ -338,6 +339,7 @@ test("live accessibility agent reports window_index, list_windows metadata, remo
   assert.equal(deadUnpark.virtual_display_active, false);
 
   const prac3 = await startPractice();
+  await sendAgent("wait_window", { pid: prac3.pid, timeout_ms: 3000 });
   const parked3 = await sendAgent("container_park", { pid: prac3.pid, virtual_display: true, owner_id: "o3" });
   assert.equal(parked3.parked, true, JSON.stringify(parked3));
   await new Promise((resolve) => { prac3.once("exit", resolve); prac3.kill("SIGKILL"); });

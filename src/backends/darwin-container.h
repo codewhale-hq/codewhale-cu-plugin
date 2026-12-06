@@ -756,6 +756,13 @@ static NSDictionary *cuContainerPark(NSDictionary *req) {
       return @{ @"ok": @YES, @"parked": @NO, @"window_id": @(wid), @"mode": @"window", @"frame": cuRectDict(before) };
     }
     if(!wid) {
+      for(int attempt = 0; attempt < 6 && !wid; attempt++) {
+        cuCheckCancelled();
+        usleep(40000);
+        cuElementWindow(winObj, pid, &wid, NULL, NULL);
+      }
+    }
+    if(!wid) {
       return @{ @"ok": @YES, @"parked": @NO, @"window_id": @0, @"mode": @"window", @"frame": cuRectDict(before), @"reason": @"window_id_unavailable" };
     }
 

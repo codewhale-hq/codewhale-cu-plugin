@@ -276,9 +276,14 @@ API_AVAILABLE(macos(14.0))
   if(srcRect.size.width < 1 || srcRect.size.height < 1) return;
   CGFloat backing = self.panel.backingScaleFactor > 0 ? self.panel.backingScaleFactor : 2.0;
   CGSize viewSize = self.videoView.bounds.size;
-  size_t targetW = (size_t)MAX(2, llround(MAX(srcRect.size.width, viewSize.width) * backing));
-  size_t targetH = (size_t)MAX(2, llround(MAX(srcRect.size.height, viewSize.height) * backing));
-  if(targetW > 1600) { targetH = (size_t)MAX(2, llround((double)targetH * 1600.0 / (double)targetW)); targetW = 1600; }
+  CGFloat fitScale = MAX(1.0, MIN(viewSize.width / srcRect.size.width, viewSize.height / srcRect.size.height));
+  size_t targetW = (size_t)MAX(2, llround(srcRect.size.width * fitScale * backing));
+  size_t targetH = (size_t)MAX(2, llround(srcRect.size.height * fitScale * backing));
+  if(targetW > 1600 || targetH > 1600) {
+    double down = 1600.0 / (double)MAX(targetW, targetH);
+    targetW = (size_t)MAX(2, llround((double)targetW * down));
+    targetH = (size_t)MAX(2, llround((double)targetH * down));
+  }
   if(self.streamConfig.width == targetW && self.streamConfig.height == targetH) return;
   self.streamConfig.width = targetW;
   self.streamConfig.height = targetH;
