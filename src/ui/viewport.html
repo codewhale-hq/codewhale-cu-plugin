@@ -730,7 +730,7 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
     try {
       const init = await rpcRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "codewhale-cu-viewport", version: "0.16.4" },
+        appInfo: { name: "codewhale-cu-viewport", version: "0.17.0" },
         appCapabilities: {},
       });
       hostCapabilities = (init && init.hostCapabilities) || {};
