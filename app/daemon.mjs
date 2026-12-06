@@ -18,7 +18,7 @@ import net from "node:net";
 import crypto from "node:crypto";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSession, unparkSession, focusSession, parkSession, liveFrameSession, ALLOWED, controlStatus, setControlMode, summarizeSessions, createConsentController } from "../src/app-handler.mjs";
+import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSession, unparkSession, focusSession, parkSession, liveFrameSession, ALLOWED, controlStatus, setControlMode, summarizeSessions, createConsentController, setCursorEventListener } from "../src/app-handler.mjs";
 import { runBackgroundCheck } from "./background-check.mjs";
 import { checkForUpdate, prepareUpdate, restartWithUpdate, readUpdateResult } from "./updates.mjs";
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, socketPath, runInfoPath, readRegistration, writeRegistration, defaultLaunch, hello, runtimeFingerprint, hostPublicKey, managedBundleIdentity } from "../src/app-socket.mjs";
@@ -37,6 +37,11 @@ let notifyHostExclusion = () => {};
 let notifyControlState = () => {};
 const consentController = createConsentController({ onStateChange: () => notifyControlState() });
 const log = (msg) => process.stderr.write(`${new Date().toISOString()} ${APP_NAME}: ${msg}\n`);
+if (process.platform === "win32") {
+  const existing = String(process.env.CODEWHALE_CU_PROTECTED_PIDS || "").split(",").map((s) => s.trim()).filter((s) => /^\d+$/.test(s));
+  if (!existing.includes(String(process.pid))) existing.push(String(process.pid));
+  process.env.CODEWHALE_CU_PROTECTED_PIDS = existing.join(",");
+}
 let build = null;
 try { build = runtimeFingerprint(); } catch (error) { log(`could not fingerprint the runtime: ${error.message}`); }
 const bootstrapOwner = process.env.CODEWHALE_CU_DESKTOP_OWNER_KEY;
@@ -295,11 +300,13 @@ try {
 } catch (error) { if (error.code !== "ENOENT") await setControlMode("stopped"); }
 
 let controlReady = Promise.resolve();
-// An inherited socketpair joins the menu-bar owner and its child. This has
-// no filesystem endpoint, no reusable credential and no MCP equivalent.
-// Losing the human control process fails closed before accepting more work.
-if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
-  const control = new net.Socket({ fd: 3, readable: true, writable: true });
+// An inherited socketpair (fd 3) or parent-child stdio pipe joins the native
+// control owner and its daemon child. Losing it fails closed before new work.
+const controlChannelMode = process.env.CODEWHALE_CU_CONTROL_FD;
+if (controlChannelMode === "3" || controlChannelMode === "stdio") {
+  const isStdio = controlChannelMode === "stdio";
+  const controlIn = isStdio ? process.stdin : new net.Socket({ fd: 3, readable: true, writable: true });
+  const controlOut = isStdio ? process.stdout : controlIn;
   controlOwner = true;
   delete process.env.CODEWHALE_CU_CONTROL_FD;
   let sawCapabilities = false;
@@ -318,32 +325,37 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
     controlReadyTimer = setTimeout(markControlReady, 500);
   });
   let input = "";
-  control.setEncoding("utf8");
+  controlIn.setEncoding("utf8");
+  if (isStdio) controlIn.resume();
+  const canWrite = () => !controlOut.destroyed && !controlOut.writableEnded;
   const status = () => ({ ...controlStatus(), approval: approvalMode(), settings: readSettings(), version: APP_VERSION, checking, backgroundCheck, error: controlError,
     consent: consentController.activePromptPayload(),
     update: update ? { available: update.available, version: update.version, message: update.message, busy: updating } : null });
   let lastPushedStatus = null;
   const send = (id, error) => {
     if (error) controlError = String(error.message ?? error).slice(0, 400);
-    if (control.destroyed) return;
+    if (!canWrite()) return;
     const payload = status();
     const serialized = JSON.stringify(payload);
     if (id === undefined) {
       if (serialized === lastPushedStatus) return;
       lastPushedStatus = serialized;
-      control.write(serialized + "\n");
+      controlOut.write(serialized + "\n");
       return;
     }
     lastPushedStatus = serialized;
-    control.write(JSON.stringify({ id, ...payload }) + "\n");
+    controlOut.write(JSON.stringify({ id, ...payload }) + "\n");
   };
   notifyControlState = () => send(undefined);
   notifyHostExclusion = (publicKey, keys) => {
-    if (!control.destroyed) control.write(JSON.stringify({ host_exclusion: { publicKey, keys } }) + "\n");
+    if (canWrite()) controlOut.write(JSON.stringify({ host_exclusion: { publicKey, keys } }) + "\n");
   };
-  control.on("data", chunk => {
+  setCursorEventListener((cursor) => {
+    if (canWrite()) controlOut.write(JSON.stringify({ cursor }) + "\n");
+  });
+  controlIn.on("data", chunk => {
     input += chunk;
-    if (input.length > 65536) { control.destroy(); return; }
+    if (input.length > 65536) { controlIn.destroy(); return; }
     let newline;
     while ((newline = input.indexOf("\n")) >= 0) {
       const line = input.slice(0, newline); input = input.slice(newline + 1);
@@ -418,6 +430,14 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
         if (!leases.has(request.sessionId)) { send(id); continue; }
         parkSession(request.sessionId).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
       }
+      else if (command === "quit") {
+        disconnected = true;
+        setCursorEventListener(null);
+        markControlReady();
+        controlOwner = false;
+        send(id);
+        shutdown("user quit");
+      }
       else if (["pause", "resume", "stop"].includes(command)) {
         const mode = { pause: "paused", resume: "ready", stop: "stopped" }[command];
         if (mode === "stopped") {
@@ -470,8 +490,11 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
       } else send(id, new Error("Unknown or unavailable control command"));
     }
   });
-  control.on("error", () => {});
-  control.on("close", () => {
+  let disconnected = false;
+  const onControlDisconnect = () => {
+    if (disconnected) return;
+    disconnected = true;
+    setCursorEventListener(null);
     markControlReady();
     controlOwner = false;
     if (!shuttingDown) {
@@ -484,7 +507,14 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
       userControl("stopped").catch(error => log(`control owner cleanup: ${error.message}`));
     }
     shutdown("control owner disconnected");
-  });
+  };
+  controlIn.on("error", () => {});
+  if (isStdio) {
+    controlOut.on("error", onControlDisconnect);
+    controlOut.on("close", onControlDisconnect);
+  }
+  controlIn.on("end", onControlDisconnect);
+  controlIn.on("close", onControlDisconnect);
 }
 async function serve(conn) {
   let buf = "";

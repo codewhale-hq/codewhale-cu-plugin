@@ -204,18 +204,15 @@ const BY_PLATFORM = {
 export async function installApp({ dist = path.join(ROOT, "dist"), login = false, open = true, platform = process.platform } = {}) {
   const impl = BY_PLATFORM[platform];
   if (!impl) throw new Error(`no desktop app layout for ${platform}`);
+  let replaced = null;
+  if (open && platform === "win32") {
+    replaced = await stopRunningApp();
+  }
   const r = impl.install({ dist, login });
   writeRegistration({ id: APP_ID, path: r.path, launch: r.launch });
   let running = null;
-  let replaced = null;
   if (open) {
-    // A daemon that is already up keeps the modules it loaded at start, so
-    // leaving it running would make every later check report the *previous*
-    // build's behavior. Take over instead: stop it, then launch the new bundle.
-    replaced = await stopRunningApp();
-    // A freshly replaced bundle is not always launchable on the first ask
-    // (LaunchServices is still re-reading it), so retry rather than report a
-    // false "not running".
+    if (!replaced) replaced = await stopRunningApp();
     const deadline = Date.now() + 20_000;
     let nextLaunch = 0;
     while (!running && Date.now() < deadline) {
@@ -227,13 +224,22 @@ export async function installApp({ dist = path.join(ROOT, "dist"), login = false
   return { ...r, pluginRoot: impl.pluginRoot(r.path), registration: registrationPath(), running, replaced };
 }
 
-function findMacLauncherPid(daemonPid) {
-  if (process.platform !== "darwin" || !Number.isInteger(daemonPid) || daemonPid <= 1) return null;
-  const ppidRes = sh("ps", ["-o", "ppid=", "-p", String(daemonPid)]);
-  const ppid = Number(ppidRes.out.trim());
-  if (!Number.isInteger(ppid) || ppid <= 1) return null;
-  const commRes = sh("ps", ["-o", "comm=", "-p", String(ppid)]);
-  return /codewhale-cu/i.test(commRes.out) ? ppid : null;
+function findLauncherPid(daemonPid) {
+  if (!Number.isInteger(daemonPid) || daemonPid <= 1) return null;
+  if (process.platform === "darwin") {
+    const ppidRes = sh("ps", ["-o", "ppid=", "-p", String(daemonPid)]);
+    const ppid = Number(ppidRes.out.trim());
+    if (!Number.isInteger(ppid) || ppid <= 1) return null;
+    const commRes = sh("ps", ["-o", "comm=", "-p", String(ppid)]);
+    return /codewhale-cu/i.test(commRes.out) ? ppid : null;
+  }
+  if (process.platform === "win32") {
+    const ps = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${daemonPid}" -ErrorAction SilentlyContinue; if ($p -and $p.ParentProcessId -gt 1) { $par = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" -ErrorAction SilentlyContinue; if ($par -and ($par.Name -like '*Codewhale Computer Use*' -or ($par.Name -like 'powershell*' -and $par.CommandLine -like '*-STA*'))) { Write-Output $par.ProcessId } }`;
+    const r = sh("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps]);
+    const ppid = Number(r.out.trim());
+    return Number.isInteger(ppid) && ppid > 1 ? ppid : null;
+  }
+  return null;
 }
 
 async function waitForPidExit(targetPid, timeoutMs = 5_000) {
@@ -246,14 +252,19 @@ async function waitForPidExit(targetPid, timeoutMs = 5_000) {
   try { process.kill(targetPid, 0); return false; } catch (error) { return error?.code === "ESRCH"; }
 }
 
-/** Stop a running daemon so the freshly installed bundle is what answers next. */
 async function stopRunningApp() {
   const app = await hello();
   if (!app) return null;
   let pid = app.pid ?? null;
   try { pid = pid ?? JSON.parse(fs.readFileSync(runInfoPath(), "utf8")).pid; } catch {}
   if (!pid) return { stopped: false, reason: "running app did not report a pid" };
-  const launcherPid = findMacLauncherPid(pid);
+  const launcherPid = findLauncherPid(pid);
+  if (process.platform === "win32" && launcherPid) {
+    sh("taskkill", ["/PID", String(launcherPid), "/T", "/F"]);
+    await waitForPidExit(launcherPid, 4_000);
+    await waitForPidExit(pid, 4_000);
+    if (!(await hello({ timeoutMs: 700 }))) return { stopped: true, pid, launcherPid, signal: "taskkill" };
+  }
   for (const signal of ["SIGTERM", "SIGKILL"]) {
     try { process.kill(pid, signal); } catch { break; }
     const deadline = Date.now() + (signal === "SIGTERM" ? 5_000 : 2_000);
@@ -311,7 +322,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
       console.log(r.running ? `  running:      pid ${r.running.pid} on ${r.running.socket}` : "  running:      not yet — open the app to start its helper");
       if (r.backup) console.log(`  previous app: ${r.backup}`);
       if (process.platform === "darwin") console.log(`\nOpen ${APP_NAME} from its whale menu to review permissions and run the background check.`);
-      const bundledNode = path.join(r.path, "Contents", "MacOS", "node");
+      if (process.platform === "win32") console.log(`\nOpen ${APP_NAME} from the system tray whale icon to manage Quick Settings, Focus, Pause, or Stop.`);
+      const bundledNode = process.platform === "win32" ? path.join(r.path, "node.exe") : path.join(r.path, "Contents", "MacOS", "node");
       console.log(mcpSnippets(path.join(r.pluginRoot, "mcp", "server.mjs"), fs.existsSync(bundledNode) ? bundledNode : "node"));
     }
   } catch (err) {

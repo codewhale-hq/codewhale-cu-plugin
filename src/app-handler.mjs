@@ -41,15 +41,22 @@ const INPUT_MUTATIONS = new Set([
   "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll", "type", "key", "hold_key", "set_value", "focus", "select_text", "perform_action", "invoke_menu",
 ]);
 let queue = Promise.resolve();
+let cursorEventListener = null;
+
+export function setCursorEventListener(fn) {
+  cursorEventListener = typeof fn === "function" ? fn : null;
+}
 
 async function backend(computerId, sessionId, persistentInputOwner) {
   const key = `${computerId}:${sessionId}`;
   if (!backends.has(key)) {
-    // Same test hook as src/transport.mjs, so the out-of-process route can be
-    // driven end to end against a recording backend (never set in production).
     const test = process.env.CODEWHALE_CU_TEST_BACKEND;
     const mod = await import(test ? url.pathToFileURL(test).href : `./backends/${process.platform}.mjs`);
-    backends.set(key, mod.create({ exec: { ...exec, persistentInputOwner }, computer: { id: computerId, transport: "local", platform: process.platform } }));
+    backends.set(key, mod.create({
+      exec: { ...exec, persistentInputOwner },
+      computer: { id: computerId, transport: "local", platform: process.platform },
+      onCursorEvent: (evt) => { try { cursorEventListener?.(evt); } catch {} },
+    }));
   }
   return backends.get(key);
 }

@@ -3,7 +3,7 @@
 //
 //   dist/macos/Codewhale Computer Use.app       .app bundle (Info.plist, AppIcon.icns, sh launcher)
 //   dist/linux/codewhale-computer-use/          launcher + .desktop + hicolor icons
-//   dist/windows/Codewhale Computer Use/        hidden PowerShell launcher + icon.ico
+//   dist/windows/Codewhale Computer Use/        native WinForms tray app, win32-agent, launcher + icon.ico
 //
 // Every bundle carries a complete runtime copy of the plugin under `plugin/`
 // (Contents/Resources/plugin on macOS), so a host can also point its MCP
@@ -22,6 +22,7 @@ import url from "node:url";
 import { spawnSync } from "node:child_process";
 import { APP_ID, APP_NAME, APP_VERSION } from "../src/app-socket.mjs";
 import { ICON_NAME, buildIcons } from "./build-icons.mjs";
+import { compileCSharp, findWinCsc } from "../src/win32-compile.mjs";
 
 const ROOT = path.dirname(path.dirname(url.fileURLToPath(import.meta.url)));
 export const RUNTIME_ENTRIES = ["plugin.json", "mcp.json", "package.json", "package-lock.json", ".dockerignore", "LICENSE", "agent.mjs", "app", "mcp", "src", "commands", "skills", "docker"];
@@ -251,8 +252,7 @@ export function buildLinux(out) {
 }
 
 // ---------- Windows ----------
-const WIN_LAUNCHER = `# ${APP_NAME} — launcher. Starts the app daemon hidden.
-$ErrorActionPreference = "Stop"
+const WIN_LAUNCHER = `$ErrorActionPreference = "Stop"
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LogDir = Join-Path $env:LOCALAPPDATA "${APP_NAME}"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -276,6 +276,40 @@ if (-not $Node) {
   exit 1
 }
 $env:CODEWHALE_CU_APP_BUNDLE = $Here
+$env:CODEWHALE_CU_NODE = $Node
+$AgentExe = Join-Path $Here "win32-agent.exe"
+if (Test-Path $AgentExe) {
+  $agentSig = Get-AuthenticodeSignature -FilePath $AgentExe -ErrorAction SilentlyContinue
+  if ($agentSig -and $agentSig.Status -eq 'Valid') {
+    $env:CODEWHALE_CU_WIN32_AGENT_BIN = $AgentExe
+  }
+}
+$NativeApp = Join-Path $Here "${APP_NAME}.exe"
+if (Test-Path $NativeApp) {
+  $sig = Get-AuthenticodeSignature -FilePath $NativeApp -ErrorAction SilentlyContinue
+  if ($sig -and $sig.Status -eq 'Valid') {
+    Start-Process -FilePath $NativeApp -WorkingDirectory $Here
+    exit 0
+  }
+}
+$LauncherCs = Join-Path $Here "plugin\\app\\windows\\launcher.cs"
+if (Test-Path $LauncherCs) {
+  $qHere = $Here.Replace("'", "''")
+  $qNode = $Node.Replace("'", "''")
+  $qCs = $LauncherCs.Replace("'", "''")
+  $hostScript = @(
+    '$ErrorActionPreference = ''Stop''',
+    '$ProgressPreference = ''SilentlyContinue''',
+    ('$env:CODEWHALE_CU_APP_BUNDLE = ''' + $qHere + ''''),
+    ('$env:CODEWHALE_CU_NODE = ''' + $qNode + ''''),
+    ('$src = Get-Content -Raw -Encoding UTF8 -LiteralPath ''' + $qCs + ''''),
+    'Add-Type -TypeDefinition $src -ReferencedAssemblies @(''System.Windows.Forms'', ''System.Drawing'', ''System.Web.Extensions'')',
+    ('[CodewhaleComputerUseApp.Program]::Run(''' + $qHere + ''')')
+  ) -join "\`n"
+  $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($hostScript))
+  Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-STA", "-EncodedCommand", $enc) -WindowStyle Hidden -WorkingDirectory $Here
+  exit 0
+}
 $Daemon = Join-Path $Here "plugin\\app\\daemon.mjs"
 Start-Process -FilePath $Node -ArgumentList @('"' + $Daemon + '"') -WindowStyle Hidden -WorkingDirectory $Here \`
   -RedirectStandardError (Join-Path $LogDir "app.log") -RedirectStandardOutput (Join-Path $LogDir "app.out.log")
@@ -287,13 +321,31 @@ powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~d
 `;
 
 export function buildWindows(out, { nodeRuntime } = {}) {
+  const iconSrc = path.join(ROOT, "assets", "icon.ico");
+  if (!fs.existsSync(iconSrc)) ensureIcons();
   const dir = path.join(out, "windows", WIN_DIR);
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "launch.ps1"), WIN_LAUNCHER);
   fs.writeFileSync(path.join(dir, `${APP_NAME}.cmd`), WIN_CMD);
-  fs.copyFileSync(path.join(ROOT, "assets", "icon.ico"), path.join(dir, "icon.ico"));
+  const iconDest = path.join(dir, "icon.ico");
+  fs.copyFileSync(iconSrc, iconDest);
   copyRuntime(path.join(dir, "plugin"));
+  if (process.platform === "win32" && findWinCsc()) {
+    compileCSharp({
+      source: path.join(ROOT, "app", "windows", "win32-agent.cs"),
+      output: path.join(dir, "win32-agent.exe"),
+      target: "exe",
+      uia: true,
+    });
+    compileCSharp({
+      source: path.join(ROOT, "app", "windows", "launcher.cs"),
+      output: path.join(dir, `${APP_NAME}.exe`),
+      target: "winexe",
+      icon: iconDest,
+      uia: false,
+    });
+  }
   if (nodeRuntime) {
     const runtime = path.resolve(nodeRuntime);
     const header = fs.openSync(runtime, "r");

@@ -2945,8 +2945,10 @@ function normalizeViewportPointer(computerId, frame) {
 
 function configuredContainerMode(computer, binding) {
   if (!computer || computer.transport !== "local") return "off";
-  if (computerPlatform(computer, binding?.backend) !== "darwin") return "off";
-  return effectiveContainerMode();
+  const plat = computerPlatform(computer, binding?.backend);
+  if (plat === "darwin") return effectiveContainerMode();
+  if (plat === "win32") return effectiveContainerMode() === "off" ? "off" : "window";
+  return "off";
 }
 
 function isContainerCapable(computer, binding) {
