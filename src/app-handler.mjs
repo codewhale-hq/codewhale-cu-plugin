@@ -130,8 +130,8 @@ export function unparkSession(sessionId, computerId = "local") {
   return enqueue(async () => {
     const instance = backends.get(key);
     const session = sessions.get(key);
-    const res = instance?.unparkContainer ? await withSignal(null, () => instance.unparkContainer()) : { unparked: false, restored: [] };
-    if (session?.target) {
+    const res = instance?.unparkContainer ? await withSignal(null, () => instance.unparkContainer({ force: true })) : { unparked: false, restored: [] };
+    if (session?.target && res?.stillParked !== true) {
       session.target = { ...session.target, parked: false, virtualDisplayId: 0 };
       if (session.displayTarget?.pid === session.target.pid) {
         session.displayTarget = { ...session.displayTarget, parked: false, virtualDisplayId: 0 };
@@ -139,6 +139,27 @@ export function unparkSession(sessionId, computerId = "local") {
     }
     return res;
   });
+}
+
+export async function liveFrameSession(sessionId, { max_dimension = 960 } = {}, computerId = "local") {
+  const key = `${computerId}:${sessionId}`;
+  const session = sessions.get(key);
+  const instance = backends.get(key);
+  if (controlMode === "stopped" || session?.closed) {
+    return { ok: true, stopped: true, target: session?.target ?? null };
+  }
+  if (controlMode === "paused") {
+    return { ok: true, paused: true, target: session?.target ?? null };
+  }
+  if (typeof instance?.liveFrame === "function") {
+    try {
+      const frame = await withSignal(null, () => instance.liveFrame({ max_dimension }));
+      return { ...frame, ...(session?.target && !frame.target ? { target: session.target } : {}) };
+    } catch (error) {
+      return { ok: false, error: { code: error?.code ?? "frame_failed", message: String(error?.message ?? error) } };
+    }
+  }
+  return { ok: true, data_url: null, target: session?.target ?? null, mode: session?.mode ?? "background" };
 }
 
 export function closeSession(sessionId, computerId = "local") {
@@ -980,6 +1001,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         session.target = {
           name: String(data.resolved.name ?? "Application").slice(0, 128),
           pid: data.resolved.pid,
+          containerEnabled: Boolean(data.container),
           ...(windowId ? { windowId } : {}),
           ...(parked ? { parked: true } : {}),
           ...(virtualDisplayId ? { virtualDisplayId } : {}),
@@ -998,6 +1020,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         session.target = {
           name: String(data.auto_bound.name ?? "Application").slice(0, 128),
           pid: data.auto_bound.pid,
+          containerEnabled: Boolean(data.container),
           ...(windowId ? { windowId } : {}),
         };
         session.displayTarget = session.target;
@@ -1006,9 +1029,13 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       }
       if (tool === "get_app_state" && data?.found && Number.isInteger(data.pid) && data.pid > 0) {
         const carry = session.target?.pid === data.pid ? session.target : null;
+        const containerEnabled = carry?.containerEnabled !== undefined
+          ? carry.containerEnabled
+          : !["off", "0", "false", "none"].includes(String(process.env.CODEWHALE_CU_CONTAINER ?? "auto").trim().toLowerCase());
         session.displayTarget = {
           name: String(data.name ?? "Application").slice(0, 128),
           pid: data.pid,
+          containerEnabled,
           ...(carry?.windowId ? { windowId: carry.windowId } : {}),
           ...(carry?.parked ? { parked: true } : {}),
           ...(carry?.virtualDisplayId ? { virtualDisplayId: carry.virtualDisplayId } : {}),

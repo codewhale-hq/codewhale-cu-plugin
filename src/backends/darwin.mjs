@@ -233,6 +233,7 @@ function agentCursorClick(tool, args) {
 
 export function create({ exec }) {
   const runL = (cmd, args, opts) => exec.run(cmd, args, opts);
+  const ownerId = crypto.randomUUID();
   const state = { activeDisplay: 1, lastRaster: null, inputApp: null, foregroundInput: false, previewEnabled: false, pointer: null, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
   const awakeSeconds = displayAwakeSeconds();
   const settleMs = Math.max(0, Number(process.env.CODEWHALE_CU_SETTLE_MS ?? 300) || 0);
@@ -352,6 +353,7 @@ export function create({ exec }) {
       link.container = hello.container === 1;
       link.virtualDisplay = hello.virtual_display === 1;
       link.windowStream = hello.window_stream === 1;
+      link.streamFrame = hello.stream_frame === 1;
       sharedAgent = link;
       agentRetryAt = 0;
       return link;
@@ -407,7 +409,7 @@ export function create({ exec }) {
     if (mode === "off" || !Number.isInteger(pid) || pid <= 0) return null;
     const link = await agent();
     if (!link?.container) return null;
-    const res = await link.request("container_park", { pid, window_id: windowId || 0, virtual_display: allowVirtual && mode === "virtual" }, 8_000).catch(() => null);
+    const res = await link.request("container_park", { pid, window_id: windowId || 0, virtual_display: allowVirtual && mode === "virtual", owner_id: ownerId }, 8_000).catch(() => null);
     if (!res?.ok) return null;
     const info = {
       pid,
@@ -437,7 +439,7 @@ export function create({ exec }) {
     return info;
   }
 
-  async function unparkContainer({ keepDisplay = false } = {}) {
+  async function unparkContainer({ keepDisplay = false, force = true } = {}) {
     const pid = state.container?.pid ?? state.inputApp?.pid ?? 0;
     const windowId = state.container?.window_id ?? 0;
     if (!sharedAgent?.alive || !sharedAgent?.container || (!pid && !windowId)) {
@@ -449,12 +451,16 @@ export function create({ exec }) {
     const res = await sharedAgent.request("container_unpark", {
       ...(pid ? { pid } : {}),
       ...(windowId ? { window_id: windowId } : {}),
+      owner_id: ownerId,
+      force: force === true,
       keep_display: keepDisplay,
     }, 6_000).catch(() => null);
-    if (state.container) {
+    const restoredList = Array.isArray(res?.restored) ? res.restored : [];
+    const stillParked = restoredList.length > 0 && restoredList.every((r) => r.restored === false) && res?.virtual_display_active === true;
+    if (state.container && !stillParked) {
       state.container = { ...state.container, parked: false, mode: "window", virtual_display_id: 0, virtual_bounds: null };
     }
-    return { unparked: true, restored: res?.restored ?? [] };
+    return { unparked: !stillParked, stillParked, restored: restoredList };
   }
 
   async function detachContainer() {
@@ -470,9 +476,71 @@ export function create({ exec }) {
         await sharedAgent.request("container_unpark", {
           ...(c.pid ? { pid: c.pid } : {}),
           ...(c.window_id ? { window_id: c.window_id } : {}),
+          owner_id: ownerId,
         }, 6_000).catch(() => {});
       }
     }
+  }
+
+  async function liveFrame({ max_dimension = 960 } = {}) {
+    await checkAgentSharingRevoked();
+    if (state.inputApp) assertBoundNotDenied("window_info", { app_ref: state.inputApp });
+    const base = {
+      ok: true,
+      data_url: null,
+      target: state.inputApp ? { ...state.inputApp } : null,
+      container: state.container ? { ...state.container } : null,
+      parked: state.container?.parked === true,
+      virtual_display_id: state.container?.virtual_display_id || 0,
+      streaming: state.container?.streaming === true,
+      mode: state.foregroundInput ? "foreground" : "background",
+      pointer: null,
+    };
+    if (!state.container?.window_id && !state.residentStreamWindowId && !state.inputApp) return base;
+    const link = await agent();
+    if (!link?.streamFrame) return base;
+    let wid = state.container?.window_id || state.residentStreamWindowId || 0;
+    if (!wid && state.inputApp) {
+      const win = await native("window_info", { app_ref: state.inputApp, allow_off_space: true }).catch(() => null);
+      if (win?.window_id > 0) wid = win.window_id;
+    }
+    if (!wid) return base;
+    const maxDim = Number.isInteger(max_dimension) ? Math.min(1280, Math.max(256, max_dimension)) : 960;
+    const res = await link.request("stream_frame", { window_id: wid, max_dimension: maxDim }, 4_000).catch(() => null);
+    if (res && !res.ok && nativeErrorCode(res.error) === "sharing_stopped") {
+      latchSharingStopped(res.error);
+      await withSignal(null, () => detachContainer()).catch(() => {});
+      throw Object.assign(new ExecError(res.error), { code: "sharing_stopped" });
+    }
+    if (!res?.ok || !res.data) return base;
+    const liveParked = res.parked === true;
+    const liveVdisp = liveParked ? (res.virtual_display_id || 0) : 0;
+    if (state.container && state.container.window_id === (res.window_id || wid)) {
+      state.container.parked = liveParked;
+      state.container.virtual_display_id = liveVdisp;
+      state.container.streaming = res.streaming === true;
+    }
+    let pointer = null;
+    const f = res.frame;
+    const p = state.pointer;
+    if (f && p && Number.isFinite(p.x) && Number.isFinite(p.y) && f.w > 0 && f.h > 0 &&
+        p.x >= f.x && p.x <= f.x + f.w && p.y >= f.y && p.y <= f.y + f.h) {
+      pointer = { nx: (p.x - f.x) / f.w, ny: (p.y - f.y) / f.h };
+    }
+    return {
+      ...base,
+      container: state.container ? { ...state.container } : base.container,
+      data_url: `data:${res.mime || "image/jpeg"};base64,${res.data}`,
+      mime: res.mime || "image/jpeg",
+      pixels: res.pixels ?? null,
+      window_id: res.window_id || wid,
+      frame: f ?? null,
+      parked: liveParked,
+      virtual_display_id: liveVdisp,
+      streaming: res.streaming === true,
+      source: res.source ?? "stream",
+      pointer,
+    };
   }
 
   async function rollbackBinding() {
@@ -482,12 +550,31 @@ export function create({ exec }) {
     await detachContainer().catch(() => {});
   }
 
-  async function autoBindPoint(x, y) {
+  async function autoBindPoint(x, y, target = null) {
     assertSharingActive("input_owner");
     if (state.inputApp || isStrict() || !Number.isFinite(x) || !Number.isFinite(y)) return null;
-    const caps = await native("input_capabilities");
-    if (caps?.input_owner !== 1) return null;
-    const owner = await native("input_owner", { kind: "pointer", point: { x, y } });
+    let owner = null;
+    const observed = target?.coordinate_space === "raster" && state.lastRaster?.app_ref ? state.lastRaster.observed_window : null;
+    if (observed && Number.isInteger(observed.pid) && observed.pid > 0) {
+      const ref = state.lastRaster.app_ref;
+      owner = {
+        pid: observed.pid,
+        window_id: observed.id || 0,
+        ...(ref && typeof ref === "object" && ref.bundle_id ? { bundle_id: ref.bundle_id } : {}),
+        ...(ref && typeof ref === "object" && ref.name ? { name: ref.name } : {}),
+      };
+      if (!owner.bundle_id || !owner.name) {
+        const info = await native("app_info", { app_ref: { pid: observed.pid }, activate: false }).catch(() => null);
+        if (info?.found) {
+          if (info.bundle_id) owner.bundle_id = info.bundle_id;
+          if (info.name) owner.name = info.name;
+        }
+      }
+    } else {
+      const caps = await native("input_capabilities");
+      if (caps?.input_owner !== 1) return null;
+      owner = await native("input_owner", { kind: "pointer", point: { x, y } });
+    }
     if (!owner || !Number.isInteger(owner.pid) || owner.pid <= 0) return null;
     if (owner.bundle_id === "net.codewhale.computer-use") {
       throw Object.assign(new ExecError("Computer Use safety controls belong to the user."), { code: "protected_application" });
@@ -500,7 +587,7 @@ export function create({ exec }) {
     }
     state.inputApp = { pid: owner.pid, ...(owner.bundle_id ? { bundle_id: owner.bundle_id } : {}), ...(owner.name ? { name: owner.name } : {}) };
     state.foregroundInput = false;
-    const container = await attachContainer(owner.pid, { allowVirtual: false }).catch((err) => {
+    const container = await attachContainer(owner.pid, { windowId: owner.window_id || 0, allowVirtual: false }).catch((err) => {
       if (err?.code === "sharing_stopped") throw err;
       return null;
     });
@@ -798,7 +885,7 @@ export function create({ exec }) {
     }
   }
 
-  async function windowPointer(steps, extra = {}, binding = {}) {
+  async function windowPointer(steps, extra = {}, binding = {}, rawTarget = null) {
     requireFocusControl();
     let autoBound = null;
     if (!state.inputApp) {
@@ -808,7 +895,10 @@ export function create({ exec }) {
         if (caps?.hid_pointer === 1) return hidPointer(steps);
       } else {
         const first = steps.find((s) => Number.isFinite(s?.x) && Number.isFinite(s?.y));
-        if (first) autoBound = await autoBindPoint(first.x, first.y);
+        if (first) {
+          autoBound = await autoBindPoint(first.x, first.y, rawTarget);
+          if (autoBound && rawTarget) binding = pointerBinding(rawTarget);
+        }
       }
     }
     if (!state.inputApp) assertUnboundAllowed();
@@ -897,7 +987,7 @@ export function create({ exec }) {
     if (!["auto", "a11y", "event", "app"].includes(strategy)) throw new ExecError(`strategy must be auto, a11y, app or event (got ${JSON.stringify(strategy)})`);
     let autoBound = null;
     if (!state.inputApp && !canForegroundFallback()) {
-      autoBound = await autoBindPoint(x, y);
+      autoBound = await autoBindPoint(x, y, target);
     }
     try {
       const binding = pointerBinding(target);
@@ -1106,6 +1196,7 @@ export function create({ exec }) {
   }
 
   async function recordingStart({ display, durationSec, region, app_ref, window_id } = {}) {
+    await checkAgentSharingRevoked();
     const dir = recordingsDir();
     fs.mkdirSync(dir, { recursive: true });
     const id = crypto.randomBytes(4).toString("hex");
@@ -1556,7 +1647,7 @@ export function create({ exec }) {
         return { action_sent: false, deferred: true, strategy: "pid-routed", at: state.pointer, pointer_moved: false,
                  note: "the button is held on the Codewhale pointer; the drag reaches the window on left_mouse_up" };
       }
-      const r = await windowPointer([{ type: MOUSE_MOVED, x: target.x, y: target.y, button: 0, clickState: 0 }], {}, pointerBinding(target));
+      const r = await windowPointer([{ type: MOUSE_MOVED, x: target.x, y: target.y, button: 0, clickState: 0 }], {}, pointerBinding(target), target);
       return { ...r, at: { x: target.x, y: target.y } };
     },
     left_mouse_down: async ({ target } = {}) => {
@@ -1607,13 +1698,13 @@ export function create({ exec }) {
         steps.push({ type: MOUSE.left.dragged, x: from.x + ((to.x - from.x) * i) / n, y: from.y + ((to.y - from.y) * i) / n, button: 0, clickState: 1, delayMs: 45 });
       }
       steps.push({ type: MOUSE.left.up, x: to.x, y: to.y, button: 0, clickState: 1, delayMs: 80 });
-      return { ...(await windowPointer(steps, {}, pointerBinding(from))), from, to };
+      return { ...(await windowPointer(steps, {}, pointerBinding(from), from)), from, to };
     },
     scroll: async ({ target, direction = "down", amount = 5 } = {}) => {
       assertInScreen(target?.x, target?.y);
       let autoBound = null;
       if (!state.inputApp && !canForegroundFallback()) {
-        autoBound = await autoBindPoint(target.x, target.y);
+        autoBound = await autoBindPoint(target.x, target.y, target);
       }
       try {
         if (!state.foregroundInput && state.inputApp) {
@@ -1761,6 +1852,7 @@ export function create({ exec }) {
     recordingList,
     closeSession,
     unparkContainer,
+    liveFrame,
     rollbackBinding,
     containerStatus: async () => (sharedAgent?.alive && sharedAgent?.container ? sharedAgent.request("container_status", {}, 4_000) : { ok: true, virtual_display_active: false, parked_windows: [] }),
     list_sessions: async () => ({

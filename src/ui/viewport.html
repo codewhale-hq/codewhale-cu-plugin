@@ -1,0 +1,741 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Codewhale Computer Use</title>
+<style>
+:root {
+  --bg: var(--color-background-primary, #0b0f17);
+  --bg-elev: var(--color-background-secondary, #111827);
+  --bg-pill: var(--color-background-tertiary, rgba(255,255,255,0.06));
+  --fg: var(--color-text-primary, #eef2f9);
+  --fg-muted: var(--color-text-secondary, #9aa6bc);
+  --border: var(--color-border-primary, rgba(255,255,255,0.11));
+  --accent: #a855f7;
+  --accent-soft: rgba(168,85,247,0.18);
+  --accent-border: rgba(168,85,247,0.52);
+  --ocean: #69dae4;
+  --ocean-soft: rgba(105,218,228,0.16);
+  --warn: #f59e0b;
+  --danger: #ef4444;
+  --danger-soft: rgba(239,68,68,0.16);
+  --radius: 14px;
+  --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif);
+}
+[data-theme="light"] {
+  --bg: var(--color-background-primary, #f6f8fc);
+  --bg-elev: var(--color-background-secondary, #ffffff);
+  --bg-pill: var(--color-background-tertiary, rgba(15,23,42,0.05));
+  --fg: var(--color-text-primary, #0f172a);
+  --fg-muted: var(--color-text-secondary, #475569);
+  --border: var(--color-border-primary, rgba(15,23,42,0.12));
+  --accent: #7c3aed;
+  --accent-soft: rgba(124,58,237,0.12);
+  --accent-border: rgba(124,58,237,0.42);
+  --ocean: #0891b2;
+  --ocean-soft: rgba(8,145,178,0.12);
+  --danger: #dc2626;
+  --danger-soft: rgba(220,38,38,0.12);
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+body[data-mode="panel"], body[data-mode="fullscreen"] {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+.shell {
+  background: var(--bg);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 1px 0 rgba(255,255,255,0.06) inset, 0 12px 32px rgba(0,0,0,0.28);
+  transition: border-color 180ms ease;
+}
+.shell[data-state="paused"] { border-color: rgba(245,158,11,0.6); }
+.shell[data-state="stopped"] { border-color: var(--border); }
+.shell[data-state="idle"] { border-color: var(--border); }
+body[data-mode="panel"] .shell, body[data-mode="fullscreen"] .shell {
+  flex: 1;
+  min-height: 0;
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  box-shadow: none;
+}
+.bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+  min-height: 40px;
+  flex-wrap: wrap;
+}
+.identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  flex: 0 0 auto;
+}
+.shell[data-state="paused"] .dot { background: var(--warn); box-shadow: 0 0 0 3px rgba(245,158,11,0.22); }
+.shell[data-state="stopped"] .dot { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+.shell[data-state="idle"] .dot { background: var(--fg-muted); box-shadow: none; }
+.title {
+  font-weight: 600;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--fg);
+  border: 1px solid var(--accent-border);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.badge.subtle {
+  background: var(--bg-pill);
+  border-color: var(--border);
+  color: var(--fg-muted);
+}
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+button {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-pill);
+  color: var(--fg);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 8px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+button:hover:not(:disabled) {
+  background: rgba(168,85,247,0.14);
+  border-color: var(--accent-border);
+}
+button:focus-visible {
+  outline: 2px solid var(--ocean);
+  outline-offset: 1px;
+}
+button:disabled { opacity: 0.45; cursor: default; }
+button.ocean {
+  background: var(--ocean-soft);
+  border-color: rgba(105,218,228,0.45);
+}
+button.danger {
+  background: var(--danger-soft);
+  border-color: rgba(239,68,68,0.45);
+  color: var(--fg);
+}
+button.danger:hover:not(:disabled) {
+  background: rgba(239,68,68,0.28);
+  border-color: rgba(239,68,68,0.75);
+}
+button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.stage {
+  position: relative;
+  width: 100%;
+  background: radial-gradient(circle at 20% 0%, rgba(168,85,247,0.12), transparent 55%),
+              radial-gradient(circle at 80% 100%, rgba(105,218,228,0.10), transparent 55%),
+              #060910;
+  min-height: 220px;
+  max-height: 460px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+body[data-mode="panel"] .stage, body[data-mode="fullscreen"] .stage {
+  flex: 1;
+  max-height: none;
+  min-height: 200px;
+}
+.viewport-img {
+  display: block;
+  max-width: 100%;
+  max-height: 460px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-img {
+  max-height: 100%;
+}
+.viewport-img[hidden] { display: none; }
+.cursor {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
+  margin-top: -7px;
+  border-radius: 50%;
+  background: var(--ocean);
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 12px rgba(105,218,228,0.9);
+  pointer-events: none;
+  opacity: 0;
+  transition: left 110ms ease-out, top 110ms ease-out, opacity 160ms ease;
+}
+.cursor.visible { opacity: 1; }
+.cursor.click::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+  border-radius: 50%;
+  border: 2px solid var(--ocean);
+  animation: cu-ripple 380ms ease-out forwards;
+}
+@keyframes cu-ripple {
+  from { transform: scale(0.7); opacity: 0.95; }
+  to { transform: scale(2.1); opacity: 0; }
+}
+.empty {
+  padding: 28px 20px;
+  text-align: center;
+  max-width: 380px;
+  color: #cbd5e1;
+}
+.empty strong { display: block; font-size: 13.5px; margin-bottom: 5px; color: #f8fafc; }
+.empty span { display: block; font-size: 12px; color: #94a3b8; }
+.foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg-elev);
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.foot-meta {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (prefers-reduced-motion: reduce) {
+  .shell, button, .cursor { transition: none; }
+  .cursor.click::after { animation: none; }
+}
+</style>
+</head>
+<body data-mode="inline">
+<div class="shell" id="shell" data-state="idle">
+  <div class="bar">
+    <div class="identity">
+      <span class="dot" aria-hidden="true"></span>
+      <span class="title" id="title">Computer Use</span>
+      <span class="badge" id="modeBadge">Ready</span>
+      <span class="badge subtle" id="computerBadge" hidden></span>
+    </div>
+    <div class="actions">
+      <button type="button" class="ocean" id="returnBtn" hidden>Return window</button>
+      <button type="button" id="liveBtn" aria-pressed="true">Live</button>
+      <button type="button" id="refreshBtn">Refresh</button>
+      <button type="button" class="danger" id="stopBtn">Stop</button>
+    </div>
+  </div>
+  <div class="stage" id="stage">
+    <img class="viewport-img" id="frameImg" alt="Live Computer Use container view" hidden>
+    <div class="cursor" id="cursor" aria-hidden="true"></div>
+    <div class="empty" id="emptyState">
+      <strong id="emptyTitle">Waiting for an app container</strong>
+      <span id="emptySub">When Codewhale opens an app or takes a screenshot, the live isolated view appears here without taking over your screen.</span>
+    </div>
+  </div>
+  <div class="foot">
+    <span class="foot-meta" id="statusLine">Connecting…</span>
+    <span class="foot-meta" id="dimLine"></span>
+  </div>
+</div>
+<script>
+(() => {
+  const SAFE_VAR_RE = /^--[a-z0-9-]+$/i;
+  const SAFE_VAL_RE = /^[^;{}<>\r\n]+$/;
+  const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp);base64,/i;
+  const SAFE_IMAGE_MIME_RE = /^image\/(?:png|jpeg|jpg|webp)$/i;
+  const PERMANENT_ERRORS = new Set(["not_granted", "unknown_computer", "app_denied", "protected_application"]);
+  const shell = document.getElementById("shell");
+  const titleEl = document.getElementById("title");
+  const modeBadge = document.getElementById("modeBadge");
+  const computerBadge = document.getElementById("computerBadge");
+  const returnBtn = document.getElementById("returnBtn");
+  const liveBtn = document.getElementById("liveBtn");
+  const refreshBtn = document.getElementById("refreshBtn");
+  const stopBtn = document.getElementById("stopBtn");
+  const stage = document.getElementById("stage");
+  const frameImg = document.getElementById("frameImg");
+  const cursorEl = document.getElementById("cursor");
+  const emptyState = document.getElementById("emptyState");
+  const emptyTitle = document.getElementById("emptyTitle");
+  const emptySub = document.getElementById("emptySub");
+  const statusLine = document.getElementById("statusLine");
+  const dimLine = document.getElementById("dimLine");
+
+  let nextId = 1;
+  const pending = new Map();
+  let hostCapabilities = {};
+  let canCallTools = false;
+  let liveEnabled = true;
+  let pollTimer = null;
+  let pollInFlight = false;
+  let stopped = false;
+  let paused = false;
+  let currentComputer = null;
+  let lastDataUrl = null;
+  let lastPointer = null;
+  let unchangedCount = 0;
+  let consecutiveErrors = 0;
+  let pollHalted = false;
+  let lastHeight = 0;
+
+  function post(msg) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(msg, "*");
+    }
+  }
+
+  function rpcRequest(method, params) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("Host RPC timeout: " + method));
+      }, 15000);
+      pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      post({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  function rpcNotify(method, params) {
+    post({ jsonrpc: "2.0", method, params });
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme === "light" || ctx.theme === "dark") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+    if (typeof ctx.displayMode === "string" && ctx.displayMode) {
+      document.body.setAttribute("data-mode", ctx.displayMode);
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      for (const [k, v] of Object.entries(vars)) {
+        const trimmed = typeof v === "string" ? v.trim() : "";
+        if (SAFE_VAR_RE.test(k) && trimmed && SAFE_VAL_RE.test(trimmed) && !/url\s*\(/i.test(trimmed)) {
+          document.documentElement.style.setProperty(k, trimmed);
+        }
+      }
+    }
+    reportSize();
+  }
+
+  function reportSize() {
+    if (document.body.getAttribute("data-mode") !== "inline") return;
+    const h = Math.ceil(shell.getBoundingClientRect().height + 2);
+    if (h > 0 && h !== lastHeight) {
+      lastHeight = h;
+      rpcNotify("ui/notifications/size-changed", { height: h });
+    }
+  }
+
+  function setEmpty(head, sub) {
+    frameImg.hidden = true;
+    cursorEl.classList.remove("visible");
+    emptyTitle.textContent = head;
+    emptySub.textContent = sub;
+    emptyState.hidden = false;
+  }
+
+  function positionCursor() {
+    if (!lastPointer || frameImg.hidden || !frameImg.naturalWidth || !frameImg.naturalHeight) {
+      cursorEl.classList.remove("visible");
+      return;
+    }
+    const stageRect = stage.getBoundingClientRect();
+    const imgRect = frameImg.getBoundingClientRect();
+    if (imgRect.width < 2 || imgRect.height < 2) {
+      cursorEl.classList.remove("visible");
+      return;
+    }
+    const x = (imgRect.left - stageRect.left) + Math.max(0, Math.min(1, lastPointer.nx)) * imgRect.width;
+    const y = (imgRect.top - stageRect.top) + Math.max(0, Math.min(1, lastPointer.ny)) * imgRect.height;
+    cursorEl.style.left = x.toFixed(1) + "px";
+    cursorEl.style.top = y.toFixed(1) + "px";
+    cursorEl.classList.add("visible");
+    if (lastPointer.click) {
+      cursorEl.classList.remove("click");
+      void cursorEl.offsetWidth;
+      cursorEl.classList.add("click");
+    }
+  }
+
+  function renderFrameData(data) {
+    if (!data || typeof data !== "object") return;
+    if (data.computer && typeof data.computer === "string") {
+      currentComputer = data.computer;
+      computerBadge.textContent = data.computer === "local" ? "This computer" : data.computer;
+      computerBadge.hidden = false;
+    }
+    const targetName = (data.target && data.target.name) || data.app_name || null;
+    titleEl.textContent = targetName ? targetName : "Computer Use";
+
+    const errCode = data.error_code || (data.error && data.error.code) || null;
+    if (errCode === "sharing_stopped" || errCode === "control_stopped" || data.stopped === true) {
+      stopped = true;
+      paused = false;
+      shell.setAttribute("data-state", "stopped");
+      modeBadge.textContent = errCode === "sharing_stopped" ? "Sharing stopped" : "Stopped";
+      returnBtn.hidden = true;
+      stopBtn.disabled = true;
+      liveBtn.setAttribute("aria-pressed", "false");
+      clearPoll();
+      setEmpty(
+        errCode === "sharing_stopped" ? "Screen sharing stopped" : "Computer Use stopped",
+        (data.error && data.error.message) || "Window returned to your desktop. Start a new action to resume."
+      );
+      statusLine.textContent = "Session ended";
+      reportSize();
+      return;
+    }
+
+    if (errCode === "control_paused" || data.paused === true) {
+      paused = true;
+      shell.setAttribute("data-state", "paused");
+      modeBadge.textContent = "Paused";
+      statusLine.textContent = "Paused by user — resume from the menu bar";
+      reportSize();
+      return;
+    }
+
+    if (data.ok === false && errCode) {
+      const msg = (data.error && data.error.message) || errCode;
+      shell.setAttribute("data-state", "paused");
+      modeBadge.textContent = errCode === "app_denied" ? "Denied" : errCode === "screen_locked" ? "Locked" : "Unavailable";
+      statusLine.textContent = String(msg).slice(0, 120);
+      if (!lastDataUrl) {
+        setEmpty("Preview unavailable", String(msg).slice(0, 180));
+      }
+      if (PERMANENT_ERRORS.has(errCode)) {
+        pollHalted = true;
+        clearPoll();
+      }
+      reportSize();
+      return;
+    }
+
+    paused = false;
+    stopped = false;
+    stopBtn.disabled = false;
+
+    const parked = data.parked === true || (data.container && data.container.parked === true);
+    const streaming = data.streaming === true || (data.container && data.container.streaming === true);
+    const hasVisual = typeof data.data_url === "string" && SAFE_DATA_IMAGE_RE.test(data.data_url);
+
+    if (hasVisual) {
+      shell.setAttribute("data-state", "active");
+      modeBadge.textContent = parked ? "Container" : streaming ? "Shared window" : targetName ? "Background" : "Desktop";
+      returnBtn.hidden = !parked;
+      returnBtn.disabled = false;
+      emptyState.hidden = true;
+      frameImg.hidden = false;
+      if (data.data_url !== lastDataUrl) {
+        unchangedCount = 0;
+        lastDataUrl = data.data_url;
+        frameImg.src = data.data_url;
+      } else {
+        unchangedCount = Math.min(unchangedCount + 1, 10);
+      }
+    } else if (targetName) {
+      shell.setAttribute("data-state", "active");
+      modeBadge.textContent = parked ? "Container" : streaming ? "Shared window" : "Background";
+      returnBtn.hidden = !parked;
+      if (!lastDataUrl) {
+        setEmpty("Connecting to " + targetName, parked ? "Parked in isolated virtual display — loading live preview…" : "Loading live window preview…");
+      }
+    } else if (!lastDataUrl) {
+      shell.setAttribute("data-state", "idle");
+      modeBadge.textContent = "Ready";
+      returnBtn.hidden = true;
+      setEmpty("Waiting for an app container", "Open an app or take a screenshot to view it live inside this container.");
+    }
+
+    if (data.pointer && typeof data.pointer.nx === "number" && typeof data.pointer.ny === "number") {
+      lastPointer = data.pointer;
+      positionCursor();
+    } else if (data.pointer === null) {
+      lastPointer = null;
+      cursorEl.classList.remove("visible");
+    }
+
+    if (data.pixels && data.pixels.w > 0 && data.pixels.h > 0) {
+      dimLine.textContent = data.pixels.w + "×" + data.pixels.h + (data.source ? " · " + data.source : "");
+    }
+    if (data.note) {
+      statusLine.textContent = data.note;
+    } else if (hasVisual) {
+      statusLine.textContent = liveEnabled ? "Live container feed · your cursor stays free" : "Snapshot paused · click Live to resume";
+    }
+    reportSize();
+  }
+
+  function applyToolResult(result) {
+    if (!result || typeof result !== "object") return;
+    let payload = null;
+    if (result.structuredContent && typeof result.structuredContent === "object") {
+      payload = Object.assign({}, result.structuredContent);
+    } else if (Array.isArray(result.content)) {
+      const textBlock = result.content.find((b) => b && b.type === "text" && typeof b.text === "string");
+      if (textBlock) {
+        try { payload = JSON.parse(textBlock.text); } catch {}
+      }
+    }
+    if (Array.isArray(result.content)) {
+      const imgBlock = result.content.find((b) => b && b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string" && SAFE_IMAGE_MIME_RE.test(b.mimeType));
+      if (imgBlock) {
+        payload = payload || {};
+        if (!payload.data_url) payload.data_url = "data:" + imgBlock.mimeType + ";base64," + imgBlock.data;
+      }
+    }
+    if (payload) {
+      if (payload.resolved && !payload.target) payload.target = payload.resolved;
+      if (payload.auto_bound && !payload.target) payload.target = payload.auto_bound;
+      if (payload.computer && typeof payload.computer === "object") payload.computer = payload.computer.id || null;
+      if (result.isError && payload.ok !== false) payload.ok = false;
+      if (payload.ok === false && payload.error && !payload.error_code) payload.error_code = payload.error.code;
+      renderFrameData(payload);
+    }
+    if (canCallTools && !stopped && !pollHalted && liveEnabled) {
+      schedulePoll(220);
+    }
+  }
+
+  function clearPoll() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  }
+
+  function schedulePoll(ms) {
+    clearPoll();
+    if (!liveEnabled || !canCallTools || stopped || pollHalted || document.hidden) return;
+    pollTimer = setTimeout(() => { void pollOnce(); }, ms);
+  }
+
+  async function pollOnce() {
+    if (pollInFlight || !canCallTools || stopped || pollHalted) return;
+    pollInFlight = true;
+    try {
+      const args = { max_dimension: 960 };
+      if (currentComputer) args.computer = currentComputer;
+      const res = await rpcRequest("tools/call", { name: "ui_live_frame", arguments: args });
+      if (res && res.isError) {
+        consecutiveErrors += 1;
+      } else {
+        consecutiveErrors = 0;
+      }
+      applyToolResult(res);
+    } catch (err) {
+      consecutiveErrors += 1;
+      const code = err && typeof err.code === "number" ? err.code : null;
+      if (code === -32601 || code === -32602 || consecutiveErrors >= 6) {
+        pollHalted = true;
+        clearPoll();
+      }
+      statusLine.textContent = "Preview refresh paused (" + String(err && err.message || err).slice(0, 60) + ")";
+    } finally {
+      pollInFlight = false;
+      if (liveEnabled && !stopped && !pollHalted && !document.hidden) {
+        const delay = consecutiveErrors > 0
+          ? Math.min(15000, 1000 * Math.pow(2, consecutiveErrors - 1))
+          : paused ? 1500 : unchangedCount >= 4 ? 1100 : 480;
+        schedulePoll(delay);
+      }
+    }
+  }
+
+  async function sendControl(action) {
+    if (!canCallTools) return;
+    if (action === "unpark") returnBtn.disabled = true;
+    if (action === "stop") stopBtn.disabled = true;
+    statusLine.textContent = action === "unpark" ? "Returning window to main display…" : "Stopping Computer Use…";
+    try {
+      const args = { action };
+      if (currentComputer) args.computer = currentComputer;
+      const res = await rpcRequest("tools/call", { name: "ui_control", arguments: args });
+      applyToolResult(res);
+      if (action === "unpark") {
+        const sc = res && res.structuredContent;
+        const ok = !res?.isError && sc?.ok !== false && sc?.parked !== true;
+        if (ok) {
+          returnBtn.hidden = true;
+          modeBadge.textContent = "Shared window";
+          statusLine.textContent = "Window returned to your desktop";
+          pollHalted = false;
+          consecutiveErrors = 0;
+          schedulePoll(250);
+        } else {
+          returnBtn.disabled = false;
+          statusLine.textContent = (sc && sc.error && sc.error.message) || "Window is still parked — try again";
+        }
+      }
+    } catch (err) {
+      statusLine.textContent = String(err && err.message || err);
+      if (action === "unpark") returnBtn.disabled = false;
+      if (action === "stop") stopBtn.disabled = false;
+    }
+  }
+
+  frameImg.addEventListener("load", () => {
+    positionCursor();
+    reportSize();
+  });
+  window.addEventListener("resize", () => {
+    positionCursor();
+    reportSize();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clearPoll();
+    else if (liveEnabled && !stopped && canCallTools) schedulePoll(150);
+  });
+
+  liveBtn.addEventListener("click", () => {
+    liveEnabled = !liveEnabled;
+    liveBtn.setAttribute("aria-pressed", String(liveEnabled));
+    liveBtn.textContent = liveEnabled ? "Live" : "Paused feed";
+    if (liveEnabled && !stopped) {
+      unchangedCount = 0;
+      consecutiveErrors = 0;
+      pollHalted = false;
+      void pollOnce();
+    } else {
+      clearPoll();
+      statusLine.textContent = "Feed paused · click Live or Refresh";
+    }
+  });
+  refreshBtn.addEventListener("click", () => {
+    if (stopped) return;
+    unchangedCount = 0;
+    consecutiveErrors = 0;
+    pollHalted = false;
+    void pollOnce();
+  });
+  returnBtn.addEventListener("click", () => { void sendControl("unpark"); });
+  stopBtn.addEventListener("click", () => { void sendControl("stop"); });
+
+  window.addEventListener("message", (event) => {
+    if (window.parent === window || event.source !== window.parent) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+    if (msg.id != null && !msg.method) {
+      const entry = pending.get(msg.id);
+      if (!entry) return;
+      pending.delete(msg.id);
+      if (msg.error) {
+        const rpcErr = new Error(msg.error.message || "RPC error");
+        if (typeof msg.error.code === "number") rpcErr.code = msg.error.code;
+        entry.reject(rpcErr);
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostContext(msg.params);
+    } else if (msg.method === "ui/notifications/tool-input") {
+      const a = msg.params && msg.params.arguments;
+      if (a && typeof a.name === "string" && a.name) {
+        titleEl.textContent = a.name;
+        statusLine.textContent = "Opening " + a.name + " in isolated container…";
+      }
+      reportSize();
+    } else if (msg.method === "ui/notifications/tool-result") {
+      applyToolResult(msg.params);
+    } else if (msg.method === "ui/notifications/tool-cancelled") {
+      statusLine.textContent = "Action cancelled";
+      reportSize();
+    } else if (msg.method === "ui/resource-teardown" && msg.id != null) {
+      clearPoll();
+      pollHalted = true;
+      post({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "ping" && msg.id != null) {
+      post({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  });
+
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => reportSize()).observe(shell);
+  }
+
+  async function boot() {
+    try {
+      const init = await rpcRequest("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "codewhale-cu-viewport", version: "0.16.4" },
+        appCapabilities: {},
+      });
+      hostCapabilities = (init && init.hostCapabilities) || {};
+      canCallTools = hostCapabilities.serverTools !== false;
+      applyHostContext(init && init.hostContext);
+      rpcNotify("ui/notifications/initialized", {});
+      statusLine.textContent = "Connected · ready";
+      if (canCallTools) schedulePoll(120);
+    } catch {
+      statusLine.textContent = "Waiting for host…";
+    }
+    reportSize();
+  }
+
+  void boot();
+})();
+</script>
+</body>
+</html>

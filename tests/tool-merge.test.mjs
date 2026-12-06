@@ -108,11 +108,15 @@ test("browser actions expand to their wire tools; misuse fails as bad_args namin
 });
 
 test("the advertised list is the merged surface; aliases are not listed", () => {
-  const advertised = TOOLS.filter((t) => t.hidden !== true).map((t) => t.name);
+  const listed = TOOLS.filter((t) => t.hidden !== true);
+  const modelTools = listed.filter((t) => !(Array.isArray(t._meta?.ui?.visibility) && !t._meta.ui.visibility.includes("model")));
+  const advertised = modelTools.map((t) => t.name);
+  const appOnly = listed.filter((t) => Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === "app").map((t) => t.name);
   const hidden = TOOLS.filter((t) => t.hidden === true).map((t) => t.name);
   assert.equal(advertised.length, 37, `advertised surface is ${advertised.length}`);
+  assert.deepEqual(appOnly.sort(), ["ui_control", "ui_live_frame"]);
   assert.equal(hidden.length, 41, `hidden aliases are ${hidden.length}`);
-  assert.ok(JSON.stringify(TOOLS.filter((t) => t.hidden !== true)).length <= 32_000, "advertised schemas fit <= 32KB budget");
+  assert.ok(JSON.stringify(modelTools).length <= 32_000, "model-visible advertised schemas fit <= 32KB budget");
   for (const merged of ["click", "pointer", "drag", "clipboard", "recording", "computer", "browser", "trajectory", "consent"]) assert.ok(advertised.includes(merged), merged);
   for (const straight of ["list_sessions", "kill_app", "set_window_frame"]) assert.ok(advertised.includes(straight), straight);
   for (const gone of ["left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move",
@@ -125,7 +129,7 @@ test("the advertised list is the merged surface; aliases are not listed", () => 
     assert.ok(!advertised.includes(gone), `${gone} must not be advertised`);
     assert.ok(TOOL_NAMES.has(gone), `${gone} must stay callable as an alias`);
   }
-  assert.equal(advertised.length + hidden.length, TOOLS.length);
+  assert.equal(advertised.length + appOnly.length + hidden.length, TOOLS.length);
 });
 
 // ---------- protocol: both surfaces over the wire ----------
@@ -173,8 +177,12 @@ after(() => { try { server.stdin.end(); } catch {} server?.kill("SIGTERM"); fs.r
 
 test("tools/list serves exactly the advertised union, validated shapes included", async () => {
   const res = await rpc("tools/list", {});
-  const names = res.result.tools.map((t) => t.name);
+  const tools = res.result.tools;
+  const modelTools = tools.filter((t) => !(Array.isArray(t._meta?.ui?.visibility) && !t._meta.ui.visibility.includes("model")));
+  const appOnly = tools.filter((t) => Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === "app");
+  const names = modelTools.map((t) => t.name);
   assert.equal(names.length, 37);
+  assert.deepEqual(appOnly.map((t) => t.name).sort(), ["ui_control", "ui_live_frame"]);
   assert.ok(names.includes("click") && names.includes("pointer") && names.includes("clipboard") && names.includes("recording") && names.includes("computer") && names.includes("consent"));
   assert.ok(names.includes("list_sessions") && names.includes("kill_app") && names.includes("browser") && names.includes("set_window_frame") && names.includes("trajectory"));
   assert.ok(!names.includes("left_click") && !names.includes("hold_key") && !names.includes("read_clipboard") && !names.includes("consent_allow"));

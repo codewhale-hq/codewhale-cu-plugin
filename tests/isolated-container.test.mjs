@@ -167,6 +167,50 @@ test("auto-bind on unbound coordinate click enforces app_denied and protected_ap
   assert.equal(seen.some((r) => r.tool === "hid_pointer"), false);
 });
 
+test("pinned click on app-scoped screenshot auto-binds observed window instead of covering app", async (t) => {
+  const prevApproval = process.env.CODEWHALE_CU_APPROVAL;
+  const prevTakeover = process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
+  const prevBin = process.env.CODEWHALE_CU_HELPER_BIN;
+  const fakeBin = path.join(stateDir, "fake-ax-pinned");
+  const shotFile = path.join(stateDir, "pinned-shot.png");
+  fs.writeFileSync(fakeBin, "");
+  fs.writeFileSync(shotFile, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"));
+  process.env.CODEWHALE_CU_HELPER_BIN = fakeBin;
+  delete process.env.CODEWHALE_CU_APPROVAL;
+  delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
+  t.after(() => {
+    if (prevApproval === undefined) delete process.env.CODEWHALE_CU_APPROVAL; else process.env.CODEWHALE_CU_APPROVAL = prevApproval;
+    if (prevTakeover === undefined) delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER; else process.env.CODEWHALE_CU_ALLOW_TAKEOVER = prevTakeover;
+    if (prevBin === undefined) delete process.env.CODEWHALE_CU_HELPER_BIN; else process.env.CODEWHALE_CU_HELPER_BIN = prevBin;
+  });
+
+  const seen = [];
+  const backend = createDarwin({
+    exec: {
+      run: async (cmd, argv) => {
+        if (cmd === "screencapture") {
+          fs.copyFileSync(shotFile, argv.at(-1));
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        const req = JSON.parse(argv[0]);
+        seen.push(req);
+        if (req.tool === "displays") return { code: 0, stdout: JSON.stringify([{ index: 1, id: 1, scale: 1, points: { x: 0, y: 0, w: 1440, h: 900 } }]), stderr: "" };
+        if (req.tool === "window_info") return { code: 0, stdout: JSON.stringify({ window_id: 551, pid: 700, name: "TextEdit", points: { x: 100, y: 100, w: 500, h: 400 } }), stderr: "" };
+        if (req.tool === "input_capabilities") return { code: 0, stdout: JSON.stringify({ window_record: 1, pid_input: 1, hid_pointer: 1, input_owner: 1, observed_window_input: 1, background_actions: 1, background_focus_guard: 1 }), stderr: "" };
+        if (req.tool === "input_owner") return { code: 0, stdout: JSON.stringify({ pid: 999, window_id: 888, name: "CoveringNotes", bundle_id: "com.apple.Notes" }), stderr: "" };
+        if (req.tool === "hit_test") return { code: 0, stdout: JSON.stringify({ action_sent: true, action: "AXPress", element: { role: "AXButton", label: "Save" } }), stderr: "" };
+        return { code: 0, stdout: JSON.stringify({ action_sent: true }), stderr: "" };
+      },
+    },
+  });
+
+  await backend.screenshot({ app_ref: { name: "TextEdit", bundle_id: "com.apple.TextEdit" } });
+  const click = await backend.left_click({ target: { type: "coordinate", coordinate_space: "raster", x: 200, y: 200 } });
+  assert.equal(click.action_sent, true);
+  assert.equal(click.auto_bound?.pid, 700);
+  assert.equal(seen.some((r) => r.tool === "input_owner"), false);
+});
+
 test("implicit host trust (setHostAccess) preserves never-takeover default; explicit foreground grant opts in", async (t) => {
   const prevApproval = process.env.CODEWHALE_CU_APPROVAL;
   const prevTakeover = process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
@@ -366,7 +410,11 @@ test("multi-session detachContainer scopes unpark/stream_detach to its own pid/w
   const detaches = agentReqs.filter((r) => r.cmd === "stream_detach");
   const unparks = agentReqs.filter((r) => r.cmd === "container_unpark");
   assert.deepEqual(detaches.map((r) => r.payload), [{ window_id: 9101 }]);
-  assert.deepEqual(unparks.map((r) => r.payload), [{ pid: 501, window_id: 9101 }]);
+  assert.equal(unparks.length, 1);
+  assert.equal(unparks[0].payload.pid, 501);
+  assert.equal(unparks[0].payload.window_id, 9101);
+  assert.equal(typeof unparks[0].payload.owner_id, "string");
+  assert.ok(unparks[0].payload.owner_id.length > 0);
 
   streamRevoked = true;
   await assert.rejects(() => sessionB.hold_key({ text: "a", duration: 0.1 }), (err) => err.code === "sharing_stopped");
@@ -374,6 +422,7 @@ test("multi-session detachContainer scopes unpark/stream_detach to its own pid/w
   await assert.rejects(() => sessionB.screenshot({ display: 1 }), (err) => err.code === "sharing_stopped");
   await assert.rejects(() => sessionB.open_application({ name: "AppA", activate: false }), (err) => err.code === "sharing_stopped");
   await assert.rejects(() => sessionB.type({ text: "blocked" }), (err) => err.code === "sharing_stopped");
+  await assert.rejects(() => sessionB.recordingStart({ display: 1 }), (err) => err.code === "sharing_stopped");
   await assert.rejects(() => sessionB.app_script({ script: 'return "ok"' }), (err) => err.code === "sharing_stopped");
   await assert.rejects(() => sessionB.read_clipboard(), (err) => err.code === "sharing_stopped");
   await assert.rejects(() => sessionB.write_clipboard({ text: "x" }), (err) => err.code === "sharing_stopped");
@@ -588,12 +637,24 @@ test("native Obj-C skips macOS purple sharing indicator pill in windowAtPoint an
   const hello = await sendAgent("hello");
   assert.equal(hello.container, 1);
   assert.equal(hello.virtual_display, 1);
+  assert.equal(hello.stream_frame, 1);
 
-  const parked = await sendAgent("container_park", { pid: prac.pid, virtual_display: true });
+  const parked = await sendAgent("container_park", { pid: prac.pid, virtual_display: true, owner_id: "sess-a" });
   assert.equal(parked.ok, true, JSON.stringify(parked));
   assert.equal(parked.parked, true, JSON.stringify(parked));
   assert.ok(parked.virtual_display_id > 0);
   assert.ok(parked.window_id > 0);
+  const parkedSecondOwner = await sendAgent("container_park", { pid: prac.pid, virtual_display: true, owner_id: "sess-b" });
+  assert.equal(parkedSecondOwner.ok, true, JSON.stringify(parkedSecondOwner));
+  assert.equal(parkedSecondOwner.already_parked, true, JSON.stringify(parkedSecondOwner));
+  const liveFrame = await sendAgent("stream_frame", { window_id: parked.window_id, max_dimension: 640 });
+  if (perms.screen_recording) {
+    assert.equal(liveFrame.ok, true, JSON.stringify(liveFrame));
+    assert.equal(liveFrame.mime, "image/jpeg");
+    assert.ok(Buffer.from(liveFrame.data, "base64").length > 500);
+    assert.equal(liveFrame.parked, true);
+    assert.ok(liveFrame.pixels.w <= 640 && liveFrame.pixels.h <= 640);
+  }
 
   const displaysDuring = (await sendAgent("execute", { tool: "displays", args: {} })).data;
   const vdispEntry = displaysDuring.find((d) => d.id === parked.virtual_display_id);
@@ -601,7 +662,7 @@ test("native Obj-C skips macOS purple sharing indicator pill in windowAtPoint an
   assert.equal(vdispEntry.virtual, true);
   assert.equal(vdispEntry.container, true);
   const displaysDuringExternal = JSON.parse(spawnSync(releaseBin, [JSON.stringify({ tool: "displays", args: {} })], { encoding: "utf8", env: isolatedEnv }).stdout);
-  assert.equal(displaysDuringExternal.length, displaysBefore.length + 1);
+  assert.equal(displaysDuringExternal.filter((d) => !d.container).length, displaysBefore.filter((d) => !d.container).length);
   assert.ok(displaysDuringExternal.some((d) => d.id === parked.virtual_display_id && d.container === true));
 
   const observed = (await sendAgent("execute", { tool: "get_app_state", args: { app_ref: { pid: prac.pid } } })).data;
@@ -653,15 +714,24 @@ test("native Obj-C skips macOS purple sharing indicator pill in windowAtPoint an
   const applied = pracEvents.find((e) => e.event === "applied");
   assert.equal(applied?.value, "isolated-container-ok");
 
-  const unparked = await sendAgent("container_unpark", { pid: prac.pid });
+  const unparkFirst = await sendAgent("container_unpark", { pid: prac.pid, window_id: parked.window_id, owner_id: "sess-a" });
+  assert.equal(unparkFirst.ok, true);
+  assert.equal(unparkFirst.virtual_display_active, true);
+  assert.equal(unparkFirst.restored?.length, 0);
+
+  const unparked = await sendAgent("container_unpark", { pid: prac.pid, window_id: parked.window_id, owner_id: "sess-b" });
   assert.equal(unparked.ok, true);
   assert.equal(unparked.restored?.[0]?.restored, true);
+  assert.equal(unparked.virtual_display_active, false);
 
   await new Promise((r) => setTimeout(r, 250));
+  const physicalBefore = displaysBefore.filter((d) => !d.container).length;
   const displaysAfterAgent = (await sendAgent("execute", { tool: "displays", args: {} })).data;
-  assert.equal(displaysAfterAgent.length, displaysBefore.length);
+  assert.equal(displaysAfterAgent.filter((d) => !d.container).length, physicalBefore);
+  assert.equal(displaysAfterAgent.some((d) => d.id === parked.virtual_display_id), false);
   const displaysAfterExternal = JSON.parse(spawnSync(releaseBin, [JSON.stringify({ tool: "displays", args: {} })], { encoding: "utf8", env: isolatedEnv }).stdout);
-  assert.equal(displaysAfterExternal.length, displaysBefore.length);
+  assert.equal(displaysAfterExternal.filter((d) => !d.container).length, physicalBefore);
+  assert.equal(displaysAfterExternal.some((d) => d.id === parked.virtual_display_id), false);
 
   const reparked = await sendAgent("container_park", { pid: prac.pid, virtual_display: true });
   assert.equal(reparked.ok, true);
@@ -675,7 +745,8 @@ test("native Obj-C skips macOS purple sharing indicator pill in windowAtPoint an
   assert.equal(exitResult.signal, null);
   await new Promise((r) => setTimeout(r, 250));
   const displaysAfterTerm = JSON.parse(spawnSync(releaseBin, [JSON.stringify({ tool: "displays", args: {} })], { encoding: "utf8", env: isolatedEnv }).stdout);
-  assert.equal(displaysAfterTerm.length, displaysBefore.length);
+  assert.equal(displaysAfterTerm.filter((d) => !d.container).length, physicalBefore);
+  assert.equal(displaysAfterTerm.some((d) => d.id === reparked.virtual_display_id), false);
   const winAfterTerm = JSON.parse(spawnSync(releaseBin, [JSON.stringify({ tool: "window_info", args: { app_ref: { pid: prac.pid } } })], { encoding: "utf8", env: isolatedEnv }).stdout);
   assert.ok(Math.abs(winAfterTerm.points.x - origFrame.x) <= 20 && Math.abs(winAfterTerm.points.y - origFrame.y) <= 20, JSON.stringify({ winAfterTerm: winAfterTerm.points, origFrame }));
 });

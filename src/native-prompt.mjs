@@ -285,6 +285,7 @@ export function createNativePrompt({
     refusal(tool, args) {
       const mine = open;
       if (!mine && foreign()?.state !== "open") return null;
+      if (tool === "ui_control" && args?.action === "stop") return null;
       if (OPEN_WHILE_PENDING.has(tool) && !(tool === "list_apps" && (args?.all === true || args?.installed === true))) return null;
       return failure("consent_pending", mine ? PENDING_MESSAGE : FOREIGN_MESSAGE);
     },

@@ -9,10 +9,12 @@ import {
   controlStatus,
   createConsentController,
   handle,
+  liveFrameSession,
   releaseSessionInput,
   reopenSession,
   setControlMode,
   summarizeSessions,
+  unparkSession,
 } from "./app-handler.mjs";
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, runtimeFingerprint, socketPath as defaultSocketPath } from "./app-socket.mjs";
 import { approvalMode, isStrict } from "./approval-mode.mjs";
@@ -128,7 +130,7 @@ export function createBridgeServer({
             reply = { ok: true, app: grants ? { ...appInfo(), grants } : appInfo() };
           } else if (req?.tool === "platform") {
             reply = await handle(req);
-          } else if (!ALLOWED.has(req?.tool) && !["open_session", "close_session", "release_session_input", "consent_request", "consent_deny", "consent_revoke", "consent_status"].includes(req?.tool)) {
+          } else if (!ALLOWED.has(req?.tool) && !["open_session", "close_session", "release_session_input", "ui_live_frame", "unpark_container", "consent_request", "consent_deny", "consent_revoke", "consent_status"].includes(req?.tool)) {
             reply = await handle(req);
           } else if (typeof req?.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(req.sessionId)) {
             reply = { ok: false, error: { code: "session_required", message: "Every computer request must carry its session identity." } };
@@ -158,7 +160,7 @@ export function createBridgeServer({
             }
           } else if (!leases.has(req.sessionId) || leases.get(req.sessionId).token !== req.leaseToken) {
             reply = { ok: false, error: { code: "session_owner_required", message: "Computer request needs its live session owner lease." } };
-          } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool)) {
+          } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "unpark_container", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "preview", "get_app_state", "open_application"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
             reply = { ok: false, error: { code: "not_granted", message: `this session's capability grant does not include "${req.tool}"` } };
           } else if (req.tool === "consent_status") {
             const lease = leases.get(req.sessionId);
@@ -170,8 +172,14 @@ export function createBridgeServer({
             }));
           } else if (req.tool === "list_sessions") {
             reply = { ok: true, platform: process.platform, tool: req.tool, data: summarizeSessions({ ownerOf: (id) => leases.get(id)?.owner, self: req.sessionId }) };
-          } else if (leases.get(req.sessionId).stopped && !["close_session", "release_session_input"].includes(req.tool)) {
+          } else if (leases.get(req.sessionId).stopped && !["close_session", "release_session_input", "unpark_container"].includes(req.tool)) {
             reply = { ok: false, error: { code: "control_stopped", message: "The user stopped this computer session. Start a new task after allowing control." } };
+          } else if (req.tool === "unpark_container") {
+            const res = await unparkSession(req.sessionId);
+            emitStateChange();
+            reply = { ok: true, ...res };
+          } else if (req.tool === "ui_live_frame") {
+            reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension }));
           } else if (["close_session", "release_session_input"].includes(req.tool)) {
             try {
               if (req.tool === "close_session") {

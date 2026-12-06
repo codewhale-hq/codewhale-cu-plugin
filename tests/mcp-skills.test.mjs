@@ -140,10 +140,16 @@ test("resources/list names the pack; resources/read returns normalized text", as
   assert.ok(uris.includes("skill://codewhale-cu/references/quick-reference.md"));
   assert.ok(uris.includes("skill://codewhale-cu/references/refusal-codes.md"));
   assert.ok(uris.includes("skill://codewhale-cu/recording/SKILL.md"));
+  assert.ok(uris.includes("ui://codewhale-cu/viewport.html"));
 
   for (const uri of uris) {
     const read = await rpc("resources/read", { uri });
     const text = read.result.contents[0].text;
+    if (uri.startsWith("ui://")) {
+      assert.equal(read.result.contents[0].mimeType, "text/html;profile=mcp-app");
+      assert.match(text, /<!doctype html>/i);
+      continue;
+    }
     const rel = uri.replace("skill://codewhale-cu/", "");
     const onDisk = fs.readFileSync(path.join(ROOT, "skills", rel === "recording/SKILL.md" ? rel : `computer-use/${rel}`), "utf8").replace(/\r\n/g, "\n");
     assert.equal(text, onDisk, `${uri} must serve normalized file text`);

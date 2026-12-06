@@ -2145,7 +2145,7 @@ static id execute(NSDictionary *p) {
       if(![hit[@"found"] boolValue]) return NSNull.null;
       pid_t pid=[hit[@"owner_pid"] intValue];
       NSRunningApplication *owner=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-      return @{@"pid":@(pid),@"name":owner.localizedName?:(hit[@"owner_name"]?:@""),@"bundle_id":owner.bundleIdentifier?:@""};
+      return @{@"pid":@(pid),@"window_id":hit[@"window_id"]?:@0,@"name":owner.localizedName?:(hit[@"owner_name"]?:@""),@"bundle_id":owner.bundleIdentifier?:@""};
     }
     NSRunningApplication *front=cuFrontmostApplication();
     if(!front) return NSNull.null;
@@ -3084,6 +3084,63 @@ static void cuAgentCapture(NSDictionary *req, void (^reply)(NSDictionary *)) {
     reply(@{ @"ok": @YES, @"route": route, @"pixels": @{ @"w": @(w), @"h": @(h) }, @"on_current_space": onSpace ?: NSNull.null, @"tried": tried });
   } });
 }
+static void cuAgentStreamFrame(NSDictionary *req, void (^reply)(NSDictionary *)) {
+  uint32_t wantWid = [req[@"window_id"] unsignedIntValue];
+  NSInteger rawMax = [req[@"max_dimension"] integerValue];
+  size_t maxDim = (rawMax >= 256 && rawMax <= 1280) ? (size_t)rawMax : 960;
+  double quality = [req[@"quality"] isKindOfClass:NSNumber.class] ? fmax(0.35, fmin(0.9, [req[@"quality"] doubleValue])) : 0.68;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+    NSString *revokeReason = nil;
+    if(cuResidentStreamIsRevoked(&revokeReason)) {
+      reply(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"sharing_stopped: %@; capture refused", revokeReason] });
+      return;
+    }
+    if(cuScreenLocked()) { reply(@{ @"ok": @NO, @"error": @"screen_locked" }); return; }
+    uint32_t streamWid = 0;
+    pid_t streamPid = 0;
+    BOOL streamActive = cuResidentStreamActiveTarget(&streamWid, &streamPid);
+    uint32_t wid = wantWid ? wantWid : streamWid;
+    if(!wid) { reply(@{ @"ok": @NO, @"error": @"no_window" }); return; }
+    CGImageRef image = cuResidentStreamCopyFrame(wid);
+    NSString *source = @"stream";
+    if(image && cuImageBlank(image)) { CGImageRelease(image); image = NULL; }
+    if(!image) {
+      if(!CGPreflightScreenCaptureAccess()) { reply(@{ @"ok": @NO, @"error": @"screen_recording_missing" }); return; }
+      source = @"sck";
+      NSString *why = nil;
+      if(@available(macOS 14.0, *)) image = cuSCKCaptureWindow(wid, &why);
+      if(image && cuImageBlank(image)) { CGImageRelease(image); image = NULL; }
+    }
+    if(!image) {
+      source = @"backing-store";
+      image = cuHWCaptureWindow(wid);
+      if(image && cuImageBlank(image)) { CGImageRelease(image); image = NULL; }
+    }
+    if(!image) { reply(@{ @"ok": @NO, @"error": @"frame_unavailable" }); return; }
+    size_t pw = 0, ph = 0;
+    NSData *jpeg = cuEncodeImageJPEGData(image, maxDim, quality, &pw, &ph);
+    if(jpeg.length > 680000) jpeg = cuEncodeImageJPEGData(image, MIN(maxDim, (size_t)720), 0.52, &pw, &ph);
+    CGImageRelease(image);
+    if(!jpeg || !jpeg.length) { reply(@{ @"ok": @NO, @"error": @"encode_failed" }); return; }
+    pid_t winPid = (streamActive && streamWid == wid) ? streamPid : 0;
+    CGRect bounds = cuWindowBoundsByID(wid, &winPid);
+    CGDirectDisplayID vdisp = 0;
+    BOOL parked = cuContainerWindowParkedInfo(wid, &vdisp);
+    reply(@{
+      @"ok": @YES,
+      @"mime": @"image/jpeg",
+      @"data": [jpeg base64EncodedStringWithOptions:0],
+      @"pixels": @{ @"w": @(pw), @"h": @(ph) },
+      @"window_id": @(wid),
+      @"pid": @(winPid),
+      @"frame": CGRectIsEmpty(bounds) ? NSNull.null : cuRectDict(bounds),
+      @"parked": @(parked),
+      @"virtual_display_id": @(vdisp),
+      @"streaming": @(streamActive && streamWid == wid),
+      @"source": source,
+    });
+  } });
+}
 static void cuAgentWrite(NSDictionary *message) {
   NSData *data = [NSJSONSerialization dataWithJSONObject:message options:0 error:nil];
   if(!data) return;
@@ -3140,7 +3197,7 @@ static void cuAgentHandle(NSDictionary *req) {
   @try {
     if([cmd isEqual:@"hello"]) {
       cuAgentResolve();
-      reply(@{ @"ok": @YES, @"agent": @1, @"capture": @1, @"native_rpc": @1, @"container": @1, @"virtual_display": @(NSClassFromString(@"CGVirtualDisplay") != nil ? 1 : 0), @"window_stream": @1, @"pid": @(getpid()), @"key_focus_guard": @(cuStealFocus && cuReleaseFocus && cuMainConn && cuKeyFocus ? 1 : 0),
+      reply(@{ @"ok": @YES, @"agent": @1, @"capture": @1, @"native_rpc": @1, @"container": @1, @"virtual_display": @(NSClassFromString(@"CGVirtualDisplay") != nil ? 1 : 0), @"window_stream": @1, @"stream_frame": @1, @"pid": @(getpid()), @"key_focus_guard": @(cuStealFocus && cuReleaseFocus && cuMainConn && cuKeyFocus ? 1 : 0),
                @"display_awake": @(cuPMCreate ? 1 : 0), @"accessibility": @(AXIsProcessTrusted()) });
     } else if([cmd isEqual:@"status"]) {
       NSDictionary *live = @{ @"screen_locked": @(cuScreenLocked()), @"front_pid": @(cuAgentFrontPid()), @"key_focus_pid": @(cuAgentKeyFocusPid()) };
@@ -3182,6 +3239,8 @@ static void cuAgentHandle(NSDictionary *req) {
       cuResidentStreamAttach(req, reply);
     } else if([cmd isEqual:@"stream_detach"]) {
       cuResidentStreamDetachAsync(req, reply);
+    } else if([cmd isEqual:@"stream_frame"]) {
+      cuAgentStreamFrame(req, reply);
     } else if([cmd isEqual:@"intent"]) {
       @synchronized(cuAgentLock) { cuEpoch++; cuLate = nil; [cuWatches removeAllObjects]; }
       reply(@{ @"ok": @YES });

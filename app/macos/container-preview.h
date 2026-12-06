@@ -539,6 +539,7 @@ API_AVAILABLE(macos(14.0))
     for(NSDictionary *candidate in state[@"sessions"]) {
       if(![candidate isKindOfClass:NSDictionary.class] || ![candidate[@"sessionId"] isKindOfClass:NSString.class] || ![candidate[@"sessionId"] length] || ![candidate[@"target"] isKindOfClass:NSDictionary.class]) continue;
       if([candidate[@"sessionId"] isEqual:self.revokedSessionId]) continue;
+      if([candidate[@"target"][@"containerEnabled"] isKindOfClass:NSNumber.class] && ![candidate[@"target"][@"containerEnabled"] boolValue]) continue;
       if(![candidate[@"target"][@"pid"] isKindOfClass:NSNumber.class] || [candidate[@"target"][@"pid"] intValue] <= 0) continue;
       BOOL active = [candidate[@"action"] isKindOfClass:NSString.class];
       BOOL current = [candidate[@"sessionId"] isEqual:self.session[@"sessionId"]];

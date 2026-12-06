@@ -53,8 +53,24 @@ const batchSelector = { type: "object", properties: {
   window_id: { type: "integer", minimum: 0 },
 }, additionalProperties: false };
 
+export const UI_VIEWPORT_URI = "ui://codewhale-cu/viewport.html";
+const VIEWPORT_INLINE_META = {
+  ui: { resourceUri: UI_VIEWPORT_URI },
+  "ui/resourceUri": UI_VIEWPORT_URI,
+};
+const VIEWPORT_PANE_META = {
+  ui: { resourceUri: UI_VIEWPORT_URI },
+  "ui/resourceUri": UI_VIEWPORT_URI,
+  "com.google.antigravity/ui": {
+    entrypoints: [{ type: "aux_pane", title: "Computer Use" }],
+  },
+};
+const APP_ONLY_META = {
+  ui: { visibility: ["app"] },
+};
+
 export const TOOLS = [
-  { name: "preview", description: "macOS: show or hide the nonactivating app preview panel (off by default; enable only when asked).", inputSchema: { type: "object", properties: { enabled: { type: "boolean" }, computer: computerParam }, additionalProperties: false } },
+  { name: "preview", description: "Show/hide the live Computer Use viewport (empty args opens the container pane; enabled toggles the macOS floating panel).", _meta: VIEWPORT_PANE_META, inputSchema: { type: "object", properties: { enabled: { type: "boolean" }, computer: computerParam }, additionalProperties: false } },
   // ---- computers (switching is a default) ----
   {
     name: "computer", description: "Manage registered computers: list | switch | register (local|ssh|hdc) | spawn (disposable docker desktop) | remove. Prefer spawned for isolated tasks.",
@@ -234,6 +250,7 @@ export const TOOLS = [
   {
     name: "screenshot",
     description: "Capture app window, display, or region. Returns raster_id and geometry.",
+    _meta: VIEWPORT_INLINE_META,
     inputSchema: {
       type: "object",
       properties: {
@@ -250,6 +267,7 @@ export const TOOLS = [
   {
     name: "zoom",
     description: "Crop latest screenshot; returns child raster_id.",
+    _meta: VIEWPORT_INLINE_META,
     inputSchema: {
       type: "object",
       required: ["region"],
@@ -393,6 +411,7 @@ export const TOOLS = [
   {
     name: "open_application",
     description: "Bind an app for input (launching if needed). Pass observe:true (or get_app_state args) to bind and observe in one call.",
+    _meta: VIEWPORT_INLINE_META,
     inputSchema: {
       type: "object",
       properties: {
@@ -618,6 +637,33 @@ export const TOOLS = [
     description: "Pause before the next observation (0..30s). Use after actions that animate or load.",
     inputSchema: { type: "object", properties: { seconds: { type: "number", minimum: 0, maximum: 30 } }, additionalProperties: false },
   },
+  {
+    name: "ui_live_frame",
+    description: "Read-only live frame and container status for the Computer Use MCP App viewport.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        max_dimension: { type: "integer", minimum: 256, maximum: 1280 },
+        computer: computerParam,
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ui_control",
+    description: "User-initiated viewport controls (unpark or stop) for the Computer Use MCP App.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { enum: ["unpark", "stop"] },
+        computer: computerParam,
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 const dragTool = TOOLS.findIndex(tool => tool.name === "left_click_drag");
@@ -642,7 +688,7 @@ export const ELEMENT_ONLY_TARGET = new Set(["set_value", "select_text", "perform
 export const READ_ONLY_TOOLS = new Set([
   "computer_list", "stop_computer_control", "wait", "request_access", "recording_list", "recording_status",
   "find_elements", "get_value", "list_sessions", "browser_status", "browser_snapshot", "browser_wait", "trajectory_status", "trajectory_start", "trajectory_stop",
-  "consent_status",
+  "consent_status", "ui_live_frame",
 ]);
 
 /** Tools dispatchable to a remote agent over ssh (allow-list must match agent.mjs). */
@@ -660,7 +706,7 @@ export const REMOTE_TOOLS = new Set([
 
 /** Map public tool name -> backend method name. */
 export const BACKEND_METHOD = Object.fromEntries(
-  TOOLS.filter((t) => !["computer_list", "computer_switch", "computer_register", "computer_spawn", "computer_remove", "consent_status", "consent_allow", "consent_deny", "consent_revoke", "stop_computer_control", "wait", "wait_for", "find_elements", "run_actions", "trajectory_start", "trajectory_stop", "trajectory_status", "trajectory_replay"].includes(t.name))
+  TOOLS.filter((t) => !["computer_list", "computer_switch", "computer_register", "computer_spawn", "computer_remove", "consent_status", "consent_allow", "consent_deny", "consent_revoke", "stop_computer_control", "wait", "wait_for", "find_elements", "run_actions", "trajectory_start", "trajectory_stop", "trajectory_status", "trajectory_replay", "ui_live_frame", "ui_control"].includes(t.name))
     .map((t) => [t.name, {
       request_access: "probe",
       recording_start: "recordingStart",
@@ -782,6 +828,8 @@ const TOOL_ANNOTATIONS = {
   clipboard: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   recording: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   computer: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  ui_live_frame: READ_ONLY_ANNOTATION,
+  ui_control: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 };
 for (const tool of TOOLS) {
   tool.annotations = TOOL_ANNOTATIONS[tool.name] ?? INPUT_ANNOTATION;
@@ -830,7 +878,7 @@ for (const tool of TOOLS) {
   if (HIDDEN_FROM_LIST.has(tool.name)) tool.hidden = true;
 }
 TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.items.properties.tool.enum = TOOLS
-  .filter(tool => !tool.hidden && !["run_actions", "app_script", "consent"].includes(tool.name)).map(tool => tool.name);
+  .filter(tool => !tool.hidden && !(Array.isArray(tool._meta?.ui?.visibility) && !tool._meta.ui.visibility.includes("model")) && !["run_actions", "app_script", "consent"].includes(tool.name)).map(tool => tool.name);
 
 
 /**

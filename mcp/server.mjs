@@ -12,7 +12,7 @@ import * as registry from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
 import { backendFor, installRemoteAgent, executorFor, appExec, closeAppSession, routeFingerprint, closeSshChannel, SESSION_ID } from "../src/transport.mjs";
 import { spawnDockerComputer, destroyDockerComputer, destroySessionSpawns } from "../src/spawn.mjs";
-import { TOOLS, TOOL_NAMES, REQUIRED_ARGS, ELEMENT_ONLY_TARGET, READ_ONLY_TOOLS, REMOTE_TOOLS, BACKEND_METHOD, resolveTool, elementRefTarget, ELEMENT_REF_PATTERN, parseGrant, MERGED_EXPANSION, LEASE_GATED_TOOLS } from "../src/tools.mjs";
+import { TOOLS, TOOL_NAMES, REQUIRED_ARGS, ELEMENT_ONLY_TARGET, READ_ONLY_TOOLS, REMOTE_TOOLS, BACKEND_METHOD, resolveTool, elementRefTarget, ELEMENT_REF_PATTERN, parseGrant, MERGED_EXPANSION, LEASE_GATED_TOOLS, UI_VIEWPORT_URI } from "../src/tools.mjs";
 import { tryJson, withSignal, throwIfAborted, wait, currentSignal } from "../src/exec.mjs";
 import { inputRefusal, watchLease, HUMAN_DRIVING } from "../src/lease.mjs";
 import { APP_VERSION, helperStaleness, helperBuildDrift, liveHelperHealth, hello, setAppHostIdentity } from "../src/app-socket.mjs";
@@ -823,7 +823,7 @@ function batchSteps(args, computer) {
     const resolved = resolveTool(step.tool, input);
     if (resolved.args.computer !== undefined && resolved.args.computer !== computer.id) throw new ServerError("bad_args", `step ${i} cannot select another computer through an alias`);
     validateToolArgs(computer, resolved.name, resolved.args);
-    if (["run_actions", "trajectory_replay"].includes(resolved.name)) throw new ServerError("bad_args", "run_actions cannot nest or replay another batch");
+    if (["run_actions", "trajectory_replay", "ui_live_frame", "ui_control"].includes(resolved.name)) throw new ServerError("bad_args", "run_actions cannot nest, replay, or invoke app-only UI tools");
     if (isConsentDecision(step.tool, input)) throw new ServerError("bad_args", "consent decisions cannot be a run_actions step — record each one as its own consent call after the user answers");
     if (isStrict() && needsUserDecision(step.tool, input)) throw new ServerError("consent_needs_user", `${step.tool} needs the user's own approval as its own call, not a run_actions step`);
     if (GRANT && !GRANT.has(step.tool) && !GRANT.has(resolved.name)) throw new ServerError("not_granted", `step ${i} is outside this session's capability grant`);
@@ -1476,7 +1476,8 @@ async function callTool(params, bindWhen = null) {
   // A narrowed session (CODEWHALE_CU_GRANT) refuses anything outside its grant
   // before required-arg or routing behavior can leak. stop_computer_control
   // stays reachable as the safety valve; the daemon enforces the same set.
-  if (GRANT && requested !== "stop_computer_control" && !GRANT.has(requested) && !GRANT.has(name)) {
+  const uiFrameGranted = () => !GRANT || ["screenshot", "preview", "get_app_state", "open_application"].some((t) => GRANT.has(t));
+  if (GRANT && requested !== "stop_computer_control" && requested !== "ui_control" && !(requested === "ui_live_frame" && uiFrameGranted()) && !GRANT.has(requested) && !GRANT.has(name)) {
     return { content: [{ type: "text", text: JSON.stringify(fail(null, "not_granted", `"${requested}" is outside this session's capability grant (${GRANT.size} tools). The host narrowed this session deliberately; do not look for a workaround.`)) }], isError: true };
   }
   try {
@@ -1512,6 +1513,12 @@ async function callTool(params, bindWhen = null) {
     }
   }
 
+  if (name === "ui_live_frame") {
+    return handleUiLiveFrame(args);
+  }
+  if (name === "ui_control") {
+    return handleUiControl(args);
+  }
   if (name === "stop_computer_control") {
     controlStopped = true;
     for (const request of requests.values()) {
@@ -1787,6 +1794,12 @@ async function callTool(params, bindWhen = null) {
     }
   }
 
+  if (name === "preview" && args.enabled === undefined) {
+    const target = boundApps.get(computer.id) ?? null;
+    const sc = { ok: true, enabled: true, viewport: true, waiting: !target, computer: computer.id, target };
+    return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ...sc, tool: name, switched })) }], structuredContent: sc };
+  }
+
   let binding;
   let dispatched = false;
   try {
@@ -2047,6 +2060,15 @@ async function callTool(params, bindWhen = null) {
         }
       }
     }
+    if (name !== "open_application" && data?.auto_bound?.pid) {
+      boundApps.set(computer.id, data.auto_bound);
+      unsettledBinds.delete(computer.id);
+      const latestId = latestStateByComputer.get(computer.id);
+      const latest = latestId ? appStates.get(latestId) : null;
+      if (latest && latest.app_ref?.pid != null && latest.app_ref.pid !== data.auto_bound.pid) {
+        latestStateByComputer.delete(computer.id);
+      }
+    }
 
     if (name === "open_application" && openObserveArgs) {
       try {
@@ -2187,7 +2209,18 @@ async function callTool(params, bindWhen = null) {
         (name === "get_app_state" && data?.found !== false && Array.isArray(data?.elements))) {
       binding.needsObservation = false;
     }
-    return { content, ...(valueUnverified ? { isError: true } : {}) };
+    const viewportStructured = VIEWPORT_TOOLS.has(name) ? {
+      ok: !valueUnverified,
+      tool: name,
+      computer: computer.id,
+      target: data.resolved ?? data.auto_bound ?? boundApps.get(computer.id) ?? null,
+      container: data.container ?? null,
+      parked: data.container?.parked === true || data.isolated_desktop === true,
+      streaming: data.container?.streaming === true,
+      pixels: data.pixels ?? null,
+      mode: data.activate ? "foreground" : "background",
+    } : null;
+    return { content, ...(viewportStructured ? { structuredContent: viewportStructured } : {}), ...(valueUnverified ? { isError: true } : {}) };
   } catch (err) {
     // A failed open_application cleared the backend's input binding before it
     // attempted anything — the tracked bound app must not claim otherwise.
@@ -2412,6 +2445,168 @@ async function callToolRecorded(params, refused = null) {
   return result;
 }
 
+const VIEWPORT_TOOLS = new Set(["open_application", "screenshot", "zoom", "preview"]);
+const VIEWPORT_MIME = "text/html;profile=mcp-app";
+const VIEWPORT_HTML = fs.readFileSync(new URL("../src/ui/viewport.html", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const VIEWPORT_SIZE = Buffer.byteLength(VIEWPORT_HTML, "utf8");
+const VIEWPORT_RESOURCE = Object.freeze({
+  uri: UI_VIEWPORT_URI,
+  name: "Computer Use live viewport",
+  mimeType: VIEWPORT_MIME,
+  size: VIEWPORT_SIZE,
+  _meta: { ui: { prefersBorder: false } },
+});
+
+async function handleUiLiveFrame(args = {}) {
+  const cid = args.computer ?? activeComputerId;
+  let computer = null;
+  try { computer = registry.get(cid); } catch {}
+  if (!computer) {
+    const err = fail(null, "unknown_computer", `unknown computer "${cid}"`);
+    return { content: [{ type: "text", text: JSON.stringify(err) }], structuredContent: err, isError: true };
+  }
+  const target = boundApps.get(computer.id) ?? null;
+  if (controlStopped) {
+    const sc = { ok: true, stopped: true, computer: computer.id, target };
+    return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
+  }
+  const maxDim = Number.isInteger(args.max_dimension) ? Math.min(1280, Math.max(256, args.max_dimension)) : 960;
+  let frame = null;
+  let ex = null;
+  const propagateCodes = new Set(["sharing_stopped", "control_stopped", "control_paused", "app_denied", "screen_locked", "protected_application"]);
+  try {
+    const binding = backendCache.get(computer.id) ?? null;
+    ex = binding ? await executorFor(computer, binding) : null;
+    if (ex?.kind === "app" && typeof ex.remote === "function") {
+      let rep = null;
+      try {
+        rep = await ex.remote({ tool: "ui_live_frame", max_dimension: maxDim }, { timeoutMs: 4_000 });
+      } catch (err) {
+        if (err?.code === "app_session_closed") {
+          const sc = { ok: true, stopped: true, computer: computer.id, target };
+          return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
+        }
+        if (propagateCodes.has(err?.code)) throw err;
+        rep = null;
+      }
+      if (rep?.ok === false && rep?.error?.code) {
+        const sc = { ok: false, computer: computer.id, target, error: rep.error, error_code: rep.error.code };
+        return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc, isError: true };
+      }
+      if (rep?.ok) frame = rep;
+    } else if (computer.transport === "local") {
+      const cached = backendCache.get(computer.id)?.backend ?? null;
+      if (typeof cached?.liveFrame === "function") {
+        frame = await cached.liveFrame({ max_dimension: maxDim });
+      }
+    }
+  } catch (err) {
+    if (propagateCodes.has(err?.code)) {
+      const sc = { ok: false, computer: computer.id, target, error: { code: err.code, message: err.message }, error_code: err.code };
+      return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc, isError: true };
+    }
+  }
+  if (!frame?.data_url && !frame?.stopped && !frame?.paused) {
+    const raster = lastRasters.get(computer.id);
+    if (raster?.file) {
+      try {
+        let bytes = null;
+        if (computer.transport === "local" && fs.existsSync(raster.file)) {
+          const st = fs.statSync(raster.file);
+          if (st.size > 0 && st.size <= 700_000) bytes = fs.readFileSync(raster.file);
+        } else if (typeof ex?.readImage === "function") {
+          const img = await ex.readImage(raster.file, { maxBytes: 700_000 }).catch(() => null);
+          if (img?.data?.length) bytes = img.data;
+        }
+        if (bytes?.length) {
+          const mime = bytes[0] === 0xff ? "image/jpeg" : "image/png";
+          frame = {
+            ...(frame ?? { ok: true }),
+            data_url: `data:${mime};base64,${bytes.toString("base64")}`,
+            mime,
+            pixels: raster.pixels ?? null,
+            source: "last-raster",
+          };
+        }
+      } catch {}
+    }
+  }
+  const sc = {
+    ok: true,
+    computer: computer.id,
+    target: frame?.target ?? target,
+    container: frame?.container ?? null,
+    parked: frame?.parked === true,
+    virtual_display_id: frame?.virtual_display_id || 0,
+    streaming: frame?.streaming === true,
+    paused: frame?.paused === true,
+    stopped: frame?.stopped === true,
+    mode: frame?.mode ?? "background",
+    pixels: frame?.pixels ?? null,
+    source: frame?.source ?? null,
+    pointer: frame?.pointer ?? null,
+    data_url: frame?.data_url ?? null,
+  };
+  const { data_url: _omit, ...summary } = sc;
+  return {
+    content: [{ type: "text", text: JSON.stringify({ ...summary, has_frame: Boolean(sc.data_url) }) }],
+    structuredContent: sc,
+  };
+}
+
+async function handleUiControl(args = {}) {
+  const action = args.action;
+  if (action !== "unpark" && action !== "stop") {
+    const err = fail(null, "bad_args", 'ui_control action must be "unpark" or "stop"');
+    return { content: [{ type: "text", text: JSON.stringify(err) }], structuredContent: err, isError: true };
+  }
+  if (action === "stop") {
+    controlStopped = true;
+    for (const request of requests.values()) {
+      if (request.name && request.name !== "stop_computer_control" && request.name !== "ui_control") request.controller.abort();
+    }
+    try {
+      await releaseControl({ releaseOnly: false });
+      const sc = { ok: true, stopped: true, inputReleased: true };
+      return { content: [{ type: "text", text: JSON.stringify(receipt(null, sc)) }], structuredContent: sc };
+    } catch (err) {
+      const f = fail(null, "input_release_failed", String(err?.message ?? err), { stopped: true });
+      return { content: [{ type: "text", text: JSON.stringify(f) }], structuredContent: f, isError: true };
+    }
+  }
+  const cid = args.computer ?? activeComputerId;
+  let computer = null;
+  try { computer = registry.get(cid); } catch {}
+  if (!computer) {
+    const err = fail(null, "unknown_computer", `unknown computer "${cid}"`);
+    return { content: [{ type: "text", text: JSON.stringify(err) }], structuredContent: err, isError: true };
+  }
+  const target = boundApps.get(computer.id) ?? null;
+  let res = { unparked: false, restored: [] };
+  try {
+    const binding = backendCache.get(computer.id) ?? null;
+    const ex = binding ? await executorFor(computer, binding) : null;
+    if (ex?.kind === "app" && typeof ex.remote === "function") {
+      const rep = await ex.remote({ tool: "unpark_container" }, { timeoutMs: 6_000 });
+      if (rep?.ok === false && rep?.error) {
+        const f = fail(computer, rep.error.code ?? "unpark_failed", rep.error.message ?? "Could not return window", { target });
+        return { content: [{ type: "text", text: JSON.stringify(f) }], structuredContent: f, isError: true };
+      }
+      if (rep?.ok) res = rep;
+    } else {
+      const cached = backendCache.get(computer.id)?.backend ?? null;
+      if (typeof cached?.unparkContainer === "function") {
+        res = await cached.unparkContainer({ force: true });
+      }
+    }
+  } catch (err) {
+    const f = fail(computer, err?.code ?? "unpark_failed", String(err?.message ?? err), { target });
+    return { content: [{ type: "text", text: JSON.stringify(f) }], structuredContent: f, isError: true };
+  }
+  const sc = { ok: true, computer: computer.id, target, parked: res.stillParked === true, unparked: res.unparked === true, restored: res.restored ?? [] };
+  return { content: [{ type: "text", text: JSON.stringify(receipt(computer, sc)) }], structuredContent: sc };
+}
+
 const HANDLERS = {
   async initialize(params) {
     clientElicitation = params?.capabilities?.elicitation != null;
@@ -2446,7 +2641,7 @@ const HANDLERS = {
     // narrows the listing further, never widens it.
     const advertised = TOOLS.filter((t) => t.hidden !== true);
     if (!GRANT) return { tools: advertised };
-    const tools = advertised.filter((t) => t.name === "stop_computer_control" || GRANT.has(t.name) || (MERGED_EXPANSION[t.name] ?? []).some((wire) => GRANT.has(wire)));
+    const tools = advertised.filter((t) => t.name === "stop_computer_control" || t.name === "ui_control" || (t.name === "ui_live_frame" && ["screenshot", "preview", "get_app_state", "open_application"].some((g) => GRANT.has(g))) || GRANT.has(t.name) || (MERGED_EXPANSION[t.name] ?? []).some((wire) => GRANT.has(wire)));
     const batchIndex = tools.findIndex((tool) => tool.name === "run_actions");
     if (batchIndex !== -1) {
       const batch = structuredClone(tools[batchIndex]);
@@ -2457,11 +2652,14 @@ const HANDLERS = {
     return { tools };
   },
   "resources/list"() {
-    return { resources: skillPack.map(({ uri, rel, mime, size }) => ({ uri, name: rel, mimeType: mime, size })) };
+    return { resources: [...skillPack.map(({ uri, rel, mime, size }) => ({ uri, name: rel, mimeType: mime, size })), VIEWPORT_RESOURCE] };
   },
   "resources/read"(params) {
+    if (params?.uri === UI_VIEWPORT_URI) {
+      return { contents: [{ uri: UI_VIEWPORT_URI, mimeType: VIEWPORT_MIME, text: VIEWPORT_HTML, _meta: { ui: { prefersBorder: false } } }] };
+    }
     const file = skillPack.find((f) => f.uri === params?.uri);
-    if (!file) throw paramError(`resource "${params?.uri ?? ""}" is not part of the bundled skill pack — resources/list names the readable URIs`);
+    if (!file) throw paramError(`resource "${params?.uri ?? ""}" is not part of the bundled skill pack or UI resources — resources/list names the readable URIs`);
     return { contents: [{ uri: file.uri, mimeType: file.mime, text: file.text }] };
   },
   "resources/templates/list"() {
@@ -2479,7 +2677,7 @@ const HANDLERS = {
     return { ttlMs: SKILL_TTL_MS, cacheScope: "public", skill: skillEntry };
   },
   async "tools/call"(params) {
-    if (params?.name === "stop_computer_control") return callTool(params);
+    if (params?.name === "stop_computer_control" || params?.name === "ui_live_frame" || params?.name === "ui_control") return callTool(params);
     // An open approval dialog holds the queue below: a call it refuses is
     // answered now, and a decision that queued behind one is refused later.
     const pending = nativePrompt.refusal(wireName(params?.name, params?.arguments), params?.arguments);

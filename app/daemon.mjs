@@ -18,7 +18,7 @@ import net from "node:net";
 import crypto from "node:crypto";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSession, unparkSession, ALLOWED, controlStatus, setControlMode, summarizeSessions, createConsentController } from "../src/app-handler.mjs";
+import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSession, unparkSession, liveFrameSession, ALLOWED, controlStatus, setControlMode, summarizeSessions, createConsentController } from "../src/app-handler.mjs";
 import { runBackgroundCheck } from "./background-check.mjs";
 import { checkForUpdate, prepareUpdate, restartWithUpdate, readUpdateResult } from "./updates.mjs";
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, socketPath, runInfoPath, readRegistration, writeRegistration, defaultLaunch, hello, runtimeFingerprint, hostPublicKey, managedBundleIdentity } from "../src/app-socket.mjs";
@@ -419,8 +419,8 @@ async function serve(conn) {
           reply = { ok: true, app: grants ? { ...appInfo(), grants } : appInfo() };
         }
         else if (req?.tool === "platform") reply = await handle(req);
-        else if (managed?.update && !["managed_update", "open_session", "authenticate_session", "close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req?.tool)) reply = managedRefusal("managed_update_pending", "The containing desktop must finish or recover its Computer Use update before admitting work");
-        else if (!ALLOWED.has(req?.tool) && !["managed_update", "open_session", "authenticate_session", "close_session", "release_session_input", "consent_request", "consent_deny", "consent_revoke", "consent_status"].includes(req?.tool)) reply = await handle(req);
+        else if (managed?.update && !["managed_update", "open_session", "authenticate_session", "close_session", "release_session_input", "unpark_container", "consent_deny", "consent_revoke", "consent_status"].includes(req?.tool)) reply = managedRefusal("managed_update_pending", "The containing desktop must finish or recover its Computer Use update before admitting work");
+        else if (!ALLOWED.has(req?.tool) && !["managed_update", "open_session", "authenticate_session", "close_session", "release_session_input", "ui_live_frame", "unpark_container", "consent_request", "consent_deny", "consent_revoke", "consent_status"].includes(req?.tool)) reply = await handle(req);
         else if (typeof req?.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(req.sessionId)) {
           reply = { ok: false, error: { code: "session_required", message: "Update the MCP server: every computer request must carry its session identity." } };
         } else if (req.tool === "open_session") {
@@ -459,7 +459,7 @@ async function serve(conn) {
           reply = valid ? { ok: true, authenticated: true } : { ok: false, error: { code: "host_auth_failed", message: "The connection could not prove its pairing key. Restart the MCP connection." } };
         } else if (req.tool === "managed_update") {
           reply = await manageUpdate(req);
-        } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool)) {
+        } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "unpark_container", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "preview", "get_app_state", "open_application"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
           // Cleanup must never be blocked by a grant; everything else is.
           reply = { ok: false, error: { code: "not_granted", message: `this session's capability grant does not include "${req.tool}"` } };
         } else if (req.tool === "consent_status") {
@@ -473,8 +473,14 @@ async function serve(conn) {
           // driving is exactly what a model needs to explain machine state.
           // Same envelope as every backend reply so the server reads `data`.
           reply = { ok: true, platform: process.platform, tool: req.tool, data: summarizeSessions({ ownerOf: (id) => leases.get(id)?.owner, self: req.sessionId }) };
-        } else if (leases.get(req.sessionId).stopped && !["close_session", "release_session_input"].includes(req.tool)) {
+        } else if (leases.get(req.sessionId).stopped && !["close_session", "release_session_input", "unpark_container"].includes(req.tool)) {
           reply = { ok: false, error: { code: "control_stopped", message: "The user stopped this computer session. Start a new task after they allow control in the menu bar." } };
+        } else if (req.tool === "unpark_container") {
+          const res = await unparkSession(req.sessionId);
+          notifyControlState();
+          reply = { ok: true, ...res };
+        } else if (req.tool === "ui_live_frame") {
+          reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension }));
         } else if (["close_session", "release_session_input"].includes(req.tool)) {
           try {
             if (req.tool === "close_session") {
