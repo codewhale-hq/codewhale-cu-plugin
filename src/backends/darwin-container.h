@@ -436,8 +436,17 @@ static CGRect cuContainerApplyFrameSafe(AXUIElementRef appEl, AXUIElementRef win
   return after;
 }
 
+static BOOL cuVirtualDisplayBlockedByMirror(BOOL isMirrored, NSString *allowEnv) {
+  return isMirrored && ![allowEnv isEqualToString:@"1"];
+}
+
 static BOOL cuContainerEnsureDisplay(CGDirectDisplayID *outDid, CGRect *outBounds, NSString **why) {
   cuContainerInit();
+  NSString *allowMirror = [NSProcessInfo.processInfo.environment objectForKey:@"CODEWHALE_CU_VIRTUAL_ALLOW_MIRRORED"];
+  if(cuVirtualDisplayBlockedByMirror(CGDisplayIsInMirrorSet(CGMainDisplayID()), allowMirror)) {
+    if(why) *why = @"mirrored_display_active";
+    return NO;
+  }
   CGDirectDisplayID existingDid = 0;
   @synchronized(cuContainerLock) {
     if(cuContainerDisplay && cuContainerDisplayID) existingDid = cuContainerDisplayID;

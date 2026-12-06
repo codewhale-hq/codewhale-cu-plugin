@@ -2211,6 +2211,12 @@ static id execute(NSDictionary *p) {
     CGImageRelease(img);
     return @{@"blank":@(blank),@"frame_hash":frameHash,@"scaled":@{@"w":@(outW),@"h":@(outH)}};
   }
+  if([tool isEqual:@"inspect_mirrored_guard"]) {
+    BOOL isMirrored=[args[@"mirrored"] boolValue];
+    NSString *allowEnv=[args[@"allow_env"] isKindOfClass:NSString.class]?args[@"allow_env"]:nil;
+    BOOL blocked=cuVirtualDisplayBlockedByMirror(isMirrored, allowEnv);
+    return @{@"blocked":@(blocked),@"reason":blocked?@"mirrored_display_active":NSNull.null};
+  }
 #endif
   if([tool isEqual:@"permissions"]) return @{@"trusted":AXIsProcessTrusted()?@YES:@NO,@"screen_recording":CGPreflightScreenCaptureAccess()?@YES:@NO};
   if([tool isEqual:@"request_permissions"]) {

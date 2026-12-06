@@ -188,6 +188,20 @@ test("native primary-window selector, list_windows metadata, get_app_state order
   assert.equal(tfEl.focused, true);
   assert.deepEqual(tfEl.position, { x: 20, y: 40 });
   assert.deepEqual(tfEl.size, { w: 200, h: 28 });
+
+  const mirrorBlocked = runTool("inspect_mirrored_guard", { mirrored: true });
+  assert.equal(mirrorBlocked.status, 0, mirrorBlocked.stderr);
+  assert.equal(mirrorBlocked.json.blocked, true);
+  assert.equal(mirrorBlocked.json.reason, "mirrored_display_active");
+
+  const mirrorAllowed = runTool("inspect_mirrored_guard", { mirrored: true, allow_env: "1" });
+  assert.equal(mirrorAllowed.status, 0, mirrorAllowed.stderr);
+  assert.equal(mirrorAllowed.json.blocked, false);
+  assert.equal(mirrorAllowed.json.reason, null);
+
+  const nonMirrored = runTool("inspect_mirrored_guard", { mirrored: false });
+  assert.equal(nonMirrored.status, 0, nonMirrored.stderr);
+  assert.equal(nonMirrored.json.blocked, false);
 });
 
 test("resolve() narrows duplicate helper processes to NSApplicationActivationPolicyRegular and line-2404 tools honor input_app_ref", { skip: process.platform !== "darwin" }, (t) => {
@@ -278,16 +292,15 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
   assert.equal(JSON.parse(fallback.stdout).pid, 500);
 });
 
-test("live accessibility agent reports window_index, list_windows metadata, removed/kept on unpark, and prunes dead parked PIDs", { skip: process.platform !== "darwin" }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-v0171-live-"));
+test("live accessibility agent in window mode reports window_index, batched info(), stream_frame if_none_match, and capture max_dimension without creating a virtual display", { skip: process.platform !== "darwin" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-v0171-live-win-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const bin = path.join(dir, "accessibility");
   const pracBin = path.join(dir, "practice");
   compileAx(bin);
 
   const perms = JSON.parse(spawnSync(bin, [JSON.stringify({ tool: "permissions", args: {} })], { encoding: "utf8" }).stdout);
-  const caps = JSON.parse(spawnSync(bin, [JSON.stringify({ tool: "input_capabilities", args: {} })], { encoding: "utf8" }).stdout);
-  if (!perms.trusted || caps.virtual_display !== 1) return;
+  if (!perms.trusted) return;
 
   const pracBuild = spawnSync("clang", ["-fobjc-arc", "-Os", "-framework", "Cocoa", "-framework", "CoreGraphics", path.join(ROOT, "app", "macos", "practice.m"), "-o", pracBin], { encoding: "utf8" });
   assert.equal(pracBuild.status, 0, pracBuild.stderr);
@@ -337,26 +350,27 @@ test("live accessibility agent reports window_index, list_windows metadata, remo
   assert.equal(waited.ok, true);
   assert.ok(waited.window && waited.window.window_id > 0 && waited.window.layer === 0);
 
-  const parked1 = await sendAgent("container_park", { pid: prac1.pid, virtual_display: true, owner_id: "o1" });
-  assert.equal(parked1.ok, true, JSON.stringify(parked1));
-  assert.equal(parked1.parked, true, JSON.stringify(parked1));
-  assert.ok(parked1.window_id > 0);
+  const attachedWin = await sendAgent("container_park", { pid: prac1.pid, virtual_display: false, owner_id: "o1" });
+  assert.equal(attachedWin.ok, true, JSON.stringify(attachedWin));
+  assert.equal(attachedWin.parked, false, JSON.stringify(attachedWin));
+  assert.equal(attachedWin.mode, "window");
+  assert.ok(attachedWin.window_id > 0);
 
-  const winfo = await sendAgent("execute", { tool: "window_info", args: { app_ref: { pid: prac1.pid }, preferred_window_id: parked1.window_id } });
+  const winfo = await sendAgent("execute", { tool: "window_info", args: { app_ref: { pid: prac1.pid }, preferred_window_id: attachedWin.window_id } });
   assert.equal(winfo.ok, true, JSON.stringify(winfo));
-  assert.equal(winfo.data.window_id, parked1.window_id);
+  assert.equal(winfo.data.window_id, attachedWin.window_id);
   assert.equal(winfo.data.window_index, 0);
 
-  const winfoByCg = await sendAgent("execute", { tool: "window_info", args: { app_ref: { pid: prac1.pid }, window_id: parked1.window_id } });
+  const winfoByCg = await sendAgent("execute", { tool: "window_info", args: { app_ref: { pid: prac1.pid }, window_id: attachedWin.window_id } });
   assert.equal(winfoByCg.ok, true, JSON.stringify(winfoByCg));
-  assert.equal(winfoByCg.data.window_id, parked1.window_id);
+  assert.equal(winfoByCg.data.window_id, attachedWin.window_id);
   assert.equal(winfoByCg.data.window_index, 0);
 
   const listed = await sendAgent("execute", { tool: "list_windows", args: { app_ref: { pid: prac1.pid } } });
   assert.equal(listed.ok, true, JSON.stringify(listed));
   const firstWin = listed.data.windows[0];
-  assert.equal(firstWin.cg_window_id, parked1.window_id);
-  assert.equal(firstWin.parked, true);
+  assert.equal(firstWin.cg_window_id, attachedWin.window_id);
+  assert.equal(firstWin.parked, false);
   assert.equal(firstWin.capturable, true);
 
   const stateRes = await sendAgent("execute", { tool: "get_app_state", args: { app_ref: { pid: prac1.pid } } });
@@ -375,25 +389,25 @@ test("live accessibility agent reports window_index, list_windows metadata, remo
   assert.ok(Array.isArray(settled.new_windows));
 
   if (perms.screen_recording) {
-    const sf1 = await sendAgent("stream_frame", { window_id: parked1.window_id, max_dimension: 640 });
+    const sf1 = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640 });
     assert.equal(sf1.ok, true, JSON.stringify(sf1));
     assert.equal(sf1.unchanged, false);
     assert.ok(typeof sf1.frame_hash === "string" && sf1.frame_hash.length > 0);
     assert.ok(typeof sf1.data === "string" && sf1.data.length > 100);
 
-    const sf2 = await sendAgent("stream_frame", { window_id: parked1.window_id, max_dimension: 640, if_none_match: sf1.frame_hash });
+    const sf2 = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640, if_none_match: sf1.frame_hash });
     assert.equal(sf2.ok, true, JSON.stringify(sf2));
     assert.equal(sf2.unchanged, true, JSON.stringify(sf2));
     assert.equal(sf2.frame_hash, sf1.frame_hash);
     assert.equal(sf2.data, undefined);
-    assert.equal(sf2.window_id, parked1.window_id);
-    assert.equal(sf2.parked, true);
+    assert.equal(sf2.window_id, attachedWin.window_id);
+    assert.equal(sf2.parked, false);
 
-    const attached = await sendAgent("stream_attach", { window_id: parked1.window_id, pid: prac1.pid });
+    const attached = await sendAgent("stream_attach", { window_id: attachedWin.window_id, pid: prac1.pid });
     if (attached.ok && attached.streaming) {
       let streamFrame = null;
       for (let i = 0; i < 15; i++) {
-        const probe = await sendAgent("stream_frame", { window_id: parked1.window_id, max_dimension: 640 });
+        const probe = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640 });
         if (probe.ok && probe.source === "stream" && typeof probe.frame_hash === "string" && probe.frame_hash.startsWith("s")) {
           streamFrame = probe;
           break;
@@ -401,24 +415,24 @@ test("live accessibility agent reports window_index, list_windows metadata, remo
         await new Promise((r) => setTimeout(r, 120));
       }
       if (streamFrame) {
-        const sfStreamHit = await sendAgent("stream_frame", { window_id: parked1.window_id, max_dimension: 640, if_none_match: streamFrame.frame_hash });
+        const sfStreamHit = await sendAgent("stream_frame", { window_id: attachedWin.window_id, max_dimension: 640, if_none_match: streamFrame.frame_hash });
         assert.equal(sfStreamHit.ok, true, JSON.stringify(sfStreamHit));
         assert.equal(sfStreamHit.unchanged, true);
         assert.equal(sfStreamHit.source, "stream");
         assert.equal(sfStreamHit.frame_hash, streamFrame.frame_hash);
         assert.equal(sfStreamHit.data, undefined);
       }
-      await sendAgent("stream_detach", { window_id: parked1.window_id });
+      await sendAgent("stream_detach", { window_id: attachedWin.window_id });
     }
 
     const capFull = path.join(dir, "cap-full.jpg");
-    const capFullRes = await sendAgent("capture", { window_id: parked1.window_id, file: capFull, format: "jpg" });
+    const capFullRes = await sendAgent("capture", { window_id: attachedWin.window_id, file: capFull, format: "jpg" });
     assert.equal(capFullRes.ok, true, JSON.stringify(capFullRes));
     assert.equal(capFullRes.tried?.[0]?.route, "window-backing-store");
     assert.ok(fs.existsSync(capFull));
 
     const capSmall = path.join(dir, "cap-small.jpg");
-    const capSmallRes = await sendAgent("capture", { window_id: parked1.window_id, file: capSmall, format: "jpg", max_dimension: 320 });
+    const capSmallRes = await sendAgent("capture", { window_id: attachedWin.window_id, file: capSmall, format: "jpg", max_dimension: 320 });
     assert.equal(capSmallRes.ok, true, JSON.stringify(capSmallRes));
     assert.ok(capSmallRes.pixels.w <= 320 && capSmallRes.pixels.h <= 320);
     if (Math.max(capFullRes.pixels.w, capFullRes.pixels.h) > 320) {
@@ -431,6 +445,68 @@ test("live accessibility agent reports window_index, list_windows metadata, remo
     assert.equal(pw, capSmallRes.pixels.w);
     assert.equal(ph, capSmallRes.pixels.h);
   }
+});
+
+test("live accessibility agent virtual display park/unpark, keep_display_ttl_ms reuse/expiry, and dead PID pruning", { skip: process.platform !== "darwin" || process.env.CODEWHALE_CU_TEST_VIRTUAL_DISPLAY !== "1" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-v0171-live-vdisp-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "accessibility");
+  const pracBin = path.join(dir, "practice");
+  compileAx(bin);
+
+  const perms = JSON.parse(spawnSync(bin, [JSON.stringify({ tool: "permissions", args: {} })], { encoding: "utf8" }).stdout);
+  const caps = JSON.parse(spawnSync(bin, [JSON.stringify({ tool: "input_capabilities", args: {} })], { encoding: "utf8" }).stdout);
+  if (!perms.trusted || caps.virtual_display !== 1) return;
+
+  const pracBuild = spawnSync("clang", ["-fobjc-arc", "-Os", "-framework", "Cocoa", "-framework", "CoreGraphics", path.join(ROOT, "app", "macos", "practice.m"), "-o", pracBin], { encoding: "utf8" });
+  assert.equal(pracBuild.status, 0, pracBuild.stderr);
+
+  const isolatedEnv = { ...process.env, HOME: dir, CODEWHALE_CU_TEST_LOCK_DIR: dir, CODEWHALE_CU_VIRTUAL_ALLOW_MIRRORED: "1" };
+  const agentProc = spawn(bin, [JSON.stringify({ tool: "agent", args: {} })], { stdio: ["pipe", "pipe", "pipe"], env: isolatedEnv });
+  const children = [];
+  t.after(() => {
+    try { agentProc.stdin.end(); } catch {}
+    try { agentProc.kill("SIGTERM"); } catch {}
+    for (const c of children) { try { c.kill("SIGKILL"); } catch {} }
+  });
+
+  let abuf = "";
+  const pending = new Map();
+  let reqId = 1;
+  agentProc.stdout.on("data", (d) => {
+    abuf += d.toString();
+    let idx;
+    while ((idx = abuf.indexOf("\n")) !== -1) {
+      const line = abuf.slice(0, idx).trim();
+      abuf = abuf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id != null && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    }
+  });
+  const sendAgent = (cmd, payload = {}) => new Promise((resolve, reject) => {
+    const id = reqId++;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`agent timeout: ${cmd}`)); }, 25_000);
+    pending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    agentProc.stdin.write(JSON.stringify({ id, cmd, ...payload }) + "\n");
+  });
+
+  const startPractice = async () => {
+    const p = spawn(pracBin, [], { stdio: ["ignore", "pipe", "pipe"], env: isolatedEnv });
+    children.push(p);
+    let ready = false;
+    p.stdout.on("data", (d) => { if (d.toString().includes('"ready"')) ready = true; });
+    for (let i = 0; i < 120 && !ready; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(ready, "practice app became ready");
+    return p;
+  };
+
+  const prac1 = await startPractice();
+  await sendAgent("wait_window", { pid: prac1.pid, timeout_ms: 3000 });
+  const parked1 = await sendAgent("container_park", { pid: prac1.pid, virtual_display: true, owner_id: "o1" });
+  assert.equal(parked1.ok, true, JSON.stringify(parked1));
+  assert.equal(parked1.parked, true, JSON.stringify(parked1));
+  assert.ok(parked1.window_id > 0);
 
   const prac2 = await startPractice();
   await sendAgent("wait_window", { pid: prac2.pid, timeout_ms: 3000 });
@@ -567,6 +643,9 @@ test("rebuilt codewhale-cu universal binary linkage, signature, and native sourc
   assert.match(containerSrc, /keep_display_ttl_ms/);
   assert.match(containerSrc, /frameSeq/);
   assert.match(containerSrc, /cuResidentStreamFrameHash/);
+  assert.match(containerSrc, /CGDisplayIsInMirrorSet\(CGMainDisplayID\(\)\)/);
+  assert.match(containerSrc, /CODEWHALE_CU_VIRTUAL_ALLOW_MIRRORED/);
+  assert.match(containerSrc, /@"mirrored_display_active"/);
 
   const axSrc = fs.readFileSync(AX_SRC, "utf8");
   assert.match(axSrc, /kCGWindowListOptionIncludingWindow,\s*winNum/);
