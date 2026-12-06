@@ -227,6 +227,25 @@ export async function installApp({ dist = path.join(ROOT, "dist"), login = false
   return { ...r, pluginRoot: impl.pluginRoot(r.path), registration: registrationPath(), running, replaced };
 }
 
+function findMacLauncherPid(daemonPid) {
+  if (process.platform !== "darwin" || !Number.isInteger(daemonPid) || daemonPid <= 1) return null;
+  const ppidRes = sh("ps", ["-o", "ppid=", "-p", String(daemonPid)]);
+  const ppid = Number(ppidRes.out.trim());
+  if (!Number.isInteger(ppid) || ppid <= 1) return null;
+  const commRes = sh("ps", ["-o", "comm=", "-p", String(ppid)]);
+  return /codewhale-cu/i.test(commRes.out) ? ppid : null;
+}
+
+async function waitForPidExit(targetPid, timeoutMs = 5_000) {
+  if (!Number.isInteger(targetPid) || targetPid <= 1) return true;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try { process.kill(targetPid, 0); } catch (error) { if (error?.code === "ESRCH") return true; break; }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  try { process.kill(targetPid, 0); return false; } catch (error) { return error?.code === "ESRCH"; }
+}
+
 /** Stop a running daemon so the freshly installed bundle is what answers next. */
 async function stopRunningApp() {
   const app = await hello();
@@ -234,11 +253,16 @@ async function stopRunningApp() {
   let pid = app.pid ?? null;
   try { pid = pid ?? JSON.parse(fs.readFileSync(runInfoPath(), "utf8")).pid; } catch {}
   if (!pid) return { stopped: false, reason: "running app did not report a pid" };
+  const launcherPid = findMacLauncherPid(pid);
   for (const signal of ["SIGTERM", "SIGKILL"]) {
     try { process.kill(pid, signal); } catch { break; }
     const deadline = Date.now() + (signal === "SIGTERM" ? 5_000 : 2_000);
     while (Date.now() < deadline) {
-      if (!(await hello({ timeoutMs: 700 }))) return { stopped: true, pid, signal };
+      if (!(await hello({ timeoutMs: 700 }))) {
+        await waitForPidExit(pid, 3_000);
+        if (launcherPid) await waitForPidExit(launcherPid, 5_000);
+        return { stopped: true, pid, ...(launcherPid ? { launcherPid } : {}), signal };
+      }
       await new Promise((r) => setTimeout(r, 250));
     }
   }

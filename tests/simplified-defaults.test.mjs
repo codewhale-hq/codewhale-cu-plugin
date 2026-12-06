@@ -220,6 +220,9 @@ test("darwin backend stays background-only by default (auto-binding clicks witho
     hit_test: () => ({ code: 1, stdout: "", stderr: "pointer_reading_toolkit: VCL cannot take background clicks" }),
     bg_pointer: () => ({ code: 1, stdout: "", stderr: "pointer_reading_toolkit: VCL cannot take background clicks" }),
   };
+  await assert.rejects(() => backend.left_click({ target: { type: "coordinate", x: 50, y: 60 } }), (err) => err.code === "pointer_reading_toolkit");
+  process.env.CODEWHALE_CU_ALLOW_TAKEOVER = "1";
+  t.after(() => { delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER; });
   const vclClick = await backend.left_click({ target: { type: "coordinate", x: 50, y: 60 } });
   assert.equal(vclClick.action_sent, true);
   assert.equal(vclClick.strategy, "hid-fallback");
@@ -238,6 +241,7 @@ test("darwin backend stays background-only by default (auto-binding clicks witho
     hit_test: () => ({ code: 1, stdout: "", stderr: "pointer_reading_toolkit: VCL cannot take background clicks" }),
   };
   await assert.rejects(() => backend.left_click({ target: { type: "coordinate", x: 50, y: 60 } }), (err) => err.code === "pointer_reading_toolkit");
+  delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
 });
 
 test("approval.json strict setting and appScriptMode(env) respect explicit env", (t) => {
@@ -404,6 +408,8 @@ test("darwin backend strips caller-injected internal args, enforces foreground_d
   );
   assert.equal(seen.slice(beforeWrongApp).some((r) => r.tool === "bg_pointer" || r.tool === "hid_pointer"), false);
 
+  process.env.CODEWHALE_CU_ALLOW_TAKEOVER = "1";
+  t.after(() => { delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER; });
   consent.recordForeground("local", "allow", { remember: false });
   consent.record("local", ["bundle:com.secret.vault"], "deny", { remember: false });
   const beforeDeniedHid = seen.length;
@@ -435,6 +441,7 @@ test("darwin backend strips caller-injected internal args, enforces foreground_d
   behavior = { bg_key: () => ({ code: 1, stdout: "", stderr: "key_window_unconfirmed: not key" }) };
   await backend.key({ text: "cmd+s" });
   assert.ok(agentRequests.some((r) => r.cmd === "intent"));
+  delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
 
   const oldBin = path.join(stateDir, "fake-ax-no-identity");
   fs.writeFileSync(oldBin, "old");

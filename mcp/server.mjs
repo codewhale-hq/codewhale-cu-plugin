@@ -4,13 +4,14 @@
 // computer switching as a default: every tool accepts `computer`, and using a
 // computer id switches the sticky active computer.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import * as registry from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
-import { backendFor, installRemoteAgent, executorFor, appExec, closeAppSession, routeFingerprint, closeSshChannel, SESSION_ID } from "../src/transport.mjs";
+import { backendFor, installRemoteAgent, executorFor, appExec, closeAppSession, routeFingerprint, closeSshChannel, SESSION_ID, onLocalSessionReconnect } from "../src/transport.mjs";
 import { spawnDockerComputer, destroyDockerComputer, destroySessionSpawns } from "../src/spawn.mjs";
 import { TOOLS, TOOL_NAMES, REQUIRED_ARGS, ELEMENT_ONLY_TARGET, READ_ONLY_TOOLS, REMOTE_TOOLS, BACKEND_METHOD, resolveTool, elementRefTarget, ELEMENT_REF_PATTERN, parseGrant, MERGED_EXPANSION, LEASE_GATED_TOOLS, UI_VIEWPORT_URI } from "../src/tools.mjs";
 import { tryJson, withSignal, throwIfAborted, wait, currentSignal } from "../src/exec.mjs";
@@ -48,11 +49,26 @@ const appStates = new Map();
 const latestStateByComputer = new Map();
 /** computerId -> last raster metadata {file, scale, origin} */
 const lastRasters = new Map();
-/** computerId -> app_ref the computer's input is bound to (set by open_application) */
+const lastRasterFrameCache = new Map();
 const boundApps = new Map();
+const boundContainers = new Map();
 const unsettledBinds = new Map();
-/** computerId -> route-bound session resources; the registry owns configuration. */
 const backendCache = new Map();
+onLocalSessionReconnect(({ sessionId }) => {
+  if (sessionId !== SESSION_ID) return;
+  const targets = new Set(["local"]);
+  for (const [id, binding] of backendCache) {
+    if (binding?.usedApp) targets.add(id);
+  }
+  for (const id of targets) {
+    boundApps.delete(id);
+    boundContainers.delete(id);
+    unsettledBinds.delete(id);
+    invalidateObservations(id);
+    const binding = backendCache.get(id);
+    if (binding) binding.needsObservation = true;
+  }
+});
 const ROUTE_INSPECTION_TOOLS = new Set([
   "request_access", "list_displays", "list_apps", "list_windows", "get_app_state", "screenshot",
   "cursor_position", "read_clipboard", "recording_list", "recording_status",
@@ -355,6 +371,7 @@ function fail(computer, code, message, extra = {}) {
 
 function invalidateObservations(id) {
   lastRasters.delete(id);
+  lastRasterFrameCache.delete(id);
   latestStateByComputer.delete(id);
   for (const [stateId, state] of appStates) {
     if (state.computerId === id) appStates.delete(stateId);
@@ -365,6 +382,7 @@ async function retireBinding(id) {
   const binding = backendCache.get(id);
   invalidateObservations(id);
   boundApps.delete(id);
+  boundContainers.delete(id);
   unsettledBinds.delete(id);
   // A route change means the computer behind the id changed: grants made for
   // the old destination must not ride to the new one.
@@ -1477,7 +1495,7 @@ async function callTool(params, bindWhen = null) {
   // A narrowed session (CODEWHALE_CU_GRANT) refuses anything outside its grant
   // before required-arg or routing behavior can leak. stop_computer_control
   // stays reachable as the safety valve; the daemon enforces the same set.
-  const uiFrameGranted = () => !GRANT || ["screenshot", "zoom", "ui_live_frame"].some((t) => GRANT.has(t));
+  const uiFrameGranted = () => !GRANT || ["screenshot", "zoom", "open_application", "preview", "ui_live_frame"].some((t) => GRANT.has(t));
   const uiControlGranted = () => !GRANT || args?.action === "stop" || ["open_application", "set_window_frame", "ui_control"].some((t) => GRANT.has(t));
   if (GRANT && requested !== "stop_computer_control" && !(requested === "ui_control" && uiControlGranted()) && !(requested === "ui_live_frame" && uiFrameGranted()) && !GRANT.has(requested) && !GRANT.has(name)) {
     return { content: [{ type: "text", text: JSON.stringify(fail(null, "not_granted", `"${requested}" is outside this session's capability grant (${GRANT.size} tools). The host narrowed this session deliberately; do not look for a workaround.`)) }], isError: true };
@@ -1798,7 +1816,11 @@ async function callTool(params, bindWhen = null) {
 
   if (name === "preview" && args.enabled === undefined) {
     const target = boundApps.get(computer.id) ?? null;
-    const sc = { ok: true, enabled: true, viewport: true, waiting: !target, computer: computer.id, target };
+    const cachedContainer = boundContainers.get(computer.id) ?? null;
+    const sc = {
+      ok: true, enabled: true, viewport: true, waiting: !target, computer: computer.id, target,
+      ...(cachedContainer ? { container: cachedContainer, parked: cachedContainer.parked === true, streaming: cachedContainer.streaming === true } : {}),
+    };
     return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ...sc, tool: name, switched })) }], structuredContent: sc };
   }
 
@@ -2032,7 +2054,15 @@ async function callTool(params, bindWhen = null) {
 
     // Every successful launch retires captured pixels, including backends
     // that report only launch status rather than a resolved app identity.
-    if (name === "open_application") lastRasters.delete(computer.id);
+    if (name === "open_application") {
+      lastRasters.delete(computer.id);
+      lastRasterFrameCache.delete(computer.id);
+      if (data?.container) {
+        boundContainers.set(computer.id, { ...data.container, ...(data.isolated_desktop === true ? { parked: true } : {}) });
+      } else {
+        boundContainers.delete(computer.id);
+      }
+    }
     if (name === "open_application" && !data?.resolved) await noteUnsettledBind(computer, args);
 
     // Binding a different app retires this computer's element cache: a bare
@@ -2064,11 +2094,30 @@ async function callTool(params, bindWhen = null) {
     }
     if (name !== "open_application" && data?.auto_bound?.pid) {
       boundApps.set(computer.id, data.auto_bound);
+      if (data?.container) boundContainers.set(computer.id, { ...data.container });
       unsettledBinds.delete(computer.id);
       const latestId = latestStateByComputer.get(computer.id);
       const latest = latestId ? appStates.get(latestId) : null;
       if (latest && latest.app_ref?.pid != null && latest.app_ref.pid !== data.auto_bound.pid) {
         latestStateByComputer.delete(computer.id);
+      }
+    }
+    if (name === "kill_app") {
+      const bound = boundApps.get(computer.id);
+      if (bound) {
+        const killedPid = Number.isInteger(data?.pid) ? data.pid : (Number.isInteger(args.pid) ? args.pid : null);
+        const killedBundle = typeof (data?.bundle_id ?? args.bundle_id) === "string" ? String(data?.bundle_id ?? args.bundle_id).trim().toLowerCase() : null;
+        const killedName = typeof (data?.name ?? args.name) === "string" ? String(data?.name ?? args.name).trim().replace(/\.app$/i, "").toLowerCase() : null;
+        const matches = killedPid != null
+          ? bound.pid === killedPid
+          : Boolean((killedBundle && String(bound.bundle_id ?? "").trim().toLowerCase() === killedBundle)
+            || (killedName && String(bound.name ?? "").trim().replace(/\.app$/i, "").toLowerCase() === killedName));
+        if (matches) {
+          boundApps.delete(computer.id);
+          boundContainers.delete(computer.id);
+          lastRasters.delete(computer.id);
+          lastRasterFrameCache.delete(computer.id);
+        }
       }
     }
 
@@ -2211,24 +2260,55 @@ async function callTool(params, bindWhen = null) {
         (name === "get_app_state" && data?.found !== false && Array.isArray(data?.elements))) {
       binding.needsObservation = false;
     }
-    const viewportStructured = VIEWPORT_TOOLS.has(name) ? {
-      ok: !valueUnverified,
-      tool: name,
-      computer: computer.id,
-      target: data.resolved ?? data.auto_bound ?? boundApps.get(computer.id) ?? null,
-      container: data.container ?? null,
-      parked: data.container?.parked === true || data.isolated_desktop === true,
-      streaming: data.container?.streaming === true,
-      pixels: data.pixels ?? null,
-      mode: data.activate ? "foreground" : "background",
-    } : null;
+    let viewportStructured = null;
+    if (VIEWPORT_TOOLS.has(name)) {
+      let viewportTarget = data.resolved ?? data.auto_bound ?? boundApps.get(computer.id) ?? null;
+      let sameAsBound = true;
+      if (name === "screenshot" && args.app_ref && typeof args.app_ref === "object") {
+        const bound = boundApps.get(computer.id);
+        const capturedPid = data.observed_window?.pid ?? args.app_ref.pid ?? null;
+        sameAsBound = Boolean(bound && (
+          (capturedPid != null && bound.pid === capturedPid)
+          || (args.app_ref.bundle_id && bound.bundle_id && String(args.app_ref.bundle_id).toLowerCase() === String(bound.bundle_id).toLowerCase())
+          || (args.app_ref.name && bound.name && String(args.app_ref.name).replace(/\.app$/i, "").toLowerCase() === String(bound.name).replace(/\.app$/i, "").toLowerCase())
+        ));
+        if (!sameAsBound) {
+          viewportTarget = {
+            ...(args.app_ref.name ? { name: args.app_ref.name } : {}),
+            ...(args.app_ref.bundle_id ? { bundle_id: args.app_ref.bundle_id } : {}),
+            ...(capturedPid != null ? { pid: capturedPid } : {}),
+          };
+        }
+      } else if (name === "screenshot" && (args.display !== undefined || args.region !== undefined)) {
+        sameAsBound = false;
+        viewportTarget = null;
+      }
+      const cachedContainer = sameAsBound ? (boundContainers.get(computer.id) ?? null) : null;
+      const effectiveContainer = data.container ?? cachedContainer;
+      viewportStructured = {
+        ok: !valueUnverified,
+        tool: name,
+        computer: computer.id,
+        target: viewportTarget,
+        container: effectiveContainer,
+        parked: effectiveContainer?.parked === true || data.isolated_desktop === true,
+        streaming: effectiveContainer?.streaming === true,
+        pixels: data.pixels ?? null,
+        mode: data.activate ? "foreground" : "background",
+      };
+    }
     return { content, ...(viewportStructured ? { structuredContent: viewportStructured } : {}), ...(valueUnverified ? { isError: true } : {}) };
   } catch (err) {
     // A failed open_application cleared the backend's input binding before it
     // attempted anything — the tracked bound app must not claim otherwise.
     if (name === "open_application" && dispatched) {
+      const prevBound = boundApps.get(computer.id);
+      boundApps.delete(computer.id);
+      boundContainers.delete(computer.id);
+      if (prevBound) await noteUnsettledBind(computer, prevBound);
       await noteUnsettledBind(computer, args);
       lastRasters.delete(computer.id);
+      lastRasterFrameCache.delete(computer.id);
     }
     // Local input may have landed before cancellation or timeout too.
     let outcomeUnknown = !!(err.requestDispatched || err.inputMayHaveBeenSent);
@@ -2273,6 +2353,9 @@ function validateToolArgs(computer, name, out) {
     if (out.query != null && typeof out.query !== "string") throw new ServerError("bad_args", "query must be a string");
     if (out.role != null && typeof out.role !== "string") throw new ServerError("bad_args", "role must be a string");
     if (out.ocr_region != null && (!Array.isArray(out.ocr_region) || out.ocr_region.length !== 4)) throw new ServerError("bad_args", "ocr_region must be [x, y, w, h] in screen points");
+  }
+  if (name === "screenshot" && out.window_id != null && (!Number.isSafeInteger(out.window_id) || out.window_id < 0)) {
+    throw new ServerError("bad_args", "window_id must be a non-negative window index from list_windows");
   }
   if (name === "list_apps") {
     if (out.query != null && typeof out.query !== "string") throw new ServerError("bad_args", "query must be a string");
@@ -2449,8 +2532,9 @@ async function callToolRecorded(params, refused = null) {
 
 const VIEWPORT_TOOLS = new Set(["open_application", "screenshot", "zoom", "preview"]);
 const VIEWPORT_MIME = "text/html;profile=mcp-app";
-const VIEWPORT_HTML = fs.readFileSync(new URL("../src/ui/viewport.html", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+const VIEWPORT_HTML = fs.readFileSync(new URL("../src/ui/viewport.html", import.meta.url), "utf8").replace(/\r\n/g, "\n").replace(/__CODEWHALE_CU_VERSION__/g, APP_VERSION);
 const VIEWPORT_SIZE = Buffer.byteLength(VIEWPORT_HTML, "utf8");
+const VIEWPORT_MAX_RAW_BYTES = 680_000;
 const VIEWPORT_RESOURCE = Object.freeze({
   uri: UI_VIEWPORT_URI,
   name: "Computer Use live viewport",
@@ -2458,6 +2542,37 @@ const VIEWPORT_RESOURCE = Object.freeze({
   size: VIEWPORT_SIZE,
   _meta: { ui: { prefersBorder: false } },
 });
+
+async function shrinkImageForViewport(input, { isFile = false, maxDim = 960 } = {}) {
+  const execAsync = (cmd, argv, timeout = 8_000) => new Promise((resolve) => {
+    execFile(cmd, argv, { timeout, maxBuffer: 2 * 1024 * 1024 }, (err) => resolve(!err));
+  });
+  let tmpDir = null;
+  try {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-vp-"));
+    const src = isFile ? input : path.join(tmpDir, "src.img");
+    if (!isFile) fs.writeFileSync(src, input);
+    const out = path.join(tmpDir, "out.jpg");
+    for (const { dim, quality } of [{ dim: Math.min(maxDim, 960), quality: 72 }, { dim: 640, quality: 55 }]) {
+      let ok = false;
+      if (process.platform === "darwin") {
+        ok = await execAsync("/usr/bin/sips", ["-s", "format", "jpeg", "-s", "formatOptions", String(quality), "-Z", String(dim), src, "--out", out]);
+      } else {
+        ok = await execAsync("ffmpeg", ["-y", "-loglevel", "error", "-i", src, "-vf", `scale='min(${dim},iw)':-2`, "-q:v", quality > 60 ? "6" : "10", out]);
+        if (!ok) ok = await execAsync("convert", [src, "-resize", `${dim}x${dim}>`, "-quality", String(quality), out]);
+      }
+      if (ok && fs.existsSync(out)) {
+        const shrunk = fs.readFileSync(out);
+        if (shrunk.length > 0 && shrunk.length <= VIEWPORT_MAX_RAW_BYTES) return shrunk;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (tmpDir) try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
 
 async function handleUiLiveFrame(args = {}) {
   const cid = args.computer ?? activeComputerId;
@@ -2470,32 +2585,37 @@ async function handleUiLiveFrame(args = {}) {
   const route = routeFingerprint(computer);
   const rawBinding = backendCache.get(computer.id) ?? null;
   const routeChanged = Boolean(rawBinding && (rawBinding.route !== route || rawBinding.retired));
-  const binding = routeChanged ? null : rawBinding;
-  const target = routeChanged ? null : (boundApps.get(computer.id) ?? null);
+  let binding = routeChanged ? null : rawBinding;
+  const currentTarget = () => (routeChanged ? null : (boundApps.get(computer.id) ?? null));
   if (controlStopped) {
-    const sc = { ok: true, stopped: true, computer: computer.id, target };
+    const sc = { ok: true, stopped: true, computer: computer.id, target: currentTarget() };
     return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
   }
   const maxDim = Number.isInteger(args.max_dimension) ? Math.min(1280, Math.max(256, args.max_dimension)) : 960;
   let frame = null;
   let ex = null;
-  const propagateCodes = new Set(["sharing_stopped", "control_stopped", "control_paused", "app_denied", "screen_locked", "protected_application"]);
+  const propagateCodes = new Set(["sharing_stopped", "control_stopped", "control_paused", "app_denied", "screen_locked", "screen_recording_missing", "app_unavailable", "host_revoked", "consent_pending", "protected_application"]);
   try {
+    if (!binding && !routeChanged && computer.transport === "local" && process.env.CODEWHALE_CU_APP !== "off") {
+      const live = process.env.CODEWHALE_CU_TEST_REMOTE === "1" || Boolean(await hello({ timeoutMs: 500 }));
+      if (live) binding = await bindComputer(computer);
+    }
     ex = binding ? await executorFor(computer, binding) : null;
+    if (ex?.kind === "app" && binding) binding.usedApp = true;
     if (ex?.kind === "app" && typeof ex.remote === "function") {
       let rep = null;
       try {
         rep = await ex.remote({ tool: "ui_live_frame", max_dimension: maxDim }, { timeoutMs: 4_000 });
       } catch (err) {
         if (err?.code === "app_session_closed") {
-          const sc = { ok: true, stopped: true, computer: computer.id, target };
+          const sc = { ok: true, stopped: true, computer: computer.id, target: currentTarget() };
           return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
         }
         if (propagateCodes.has(err?.code)) throw err;
         rep = null;
       }
       if (rep?.ok === false && rep?.error?.code) {
-        const sc = { ok: false, computer: computer.id, target, error: rep.error, error_code: rep.error.code };
+        const sc = { ok: false, computer: computer.id, target: currentTarget(), error: rep.error, error_code: rep.error.code };
         return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc, isError: true };
       }
       if (rep?.ok) frame = rep;
@@ -2507,45 +2627,78 @@ async function handleUiLiveFrame(args = {}) {
     }
   } catch (err) {
     if (propagateCodes.has(err?.code)) {
-      const sc = { ok: false, computer: computer.id, target, error: { code: err.code, message: err.message }, error_code: err.code };
+      const sc = { ok: false, computer: computer.id, target: currentTarget(), error: { code: err.code, message: err.message }, error_code: err.code };
       return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc, isError: true };
     }
   }
-  if (!routeChanged && !frame?.data_url && !frame?.stopped && !frame?.paused) {
+  if (frame?.target_exited === true) {
+    boundApps.delete(computer.id);
+    boundContainers.delete(computer.id);
+    lastRasters.delete(computer.id);
+    lastRasterFrameCache.delete(computer.id);
+  } else if (frame?.container) {
+    boundContainers.set(computer.id, { ...frame.container });
+  } else if (typeof frame?.parked === "boolean" && boundContainers.has(computer.id)) {
+    const prev = boundContainers.get(computer.id);
+    boundContainers.set(computer.id, { ...prev, parked: frame.parked, streaming: frame.streaming === true, virtual_display_id: frame.parked ? (frame.virtual_display_id || prev.virtual_display_id || 0) : 0 });
+  }
+  if (!routeChanged && !frame?.data_url && !frame?.stopped && !frame?.paused && !frame?.target_exited) {
     const raster = lastRasters.get(computer.id);
     if (raster && (!raster.route || raster.route === route)) {
       try {
-        let bytes = null;
-        if (computer.transport === "local" && raster.file && fs.existsSync(raster.file)) {
-          const st = fs.statSync(raster.file);
-          if (st.size > 0 && st.size <= 700_000) bytes = fs.readFileSync(raster.file);
-        } else if (computer.transport !== "local" && raster.sourceFile && typeof ex?.readImage === "function") {
-          const img = await ex.readImage(raster.sourceFile, { maxBytes: 700_000 }).catch(() => null);
-          if (img?.data?.length) bytes = img.data;
+        let cachedEntry = lastRasterFrameCache.get(computer.id);
+        if (!cachedEntry || cachedEntry.raster_id !== raster.raster_id) {
+          let bytes = null;
+          if (computer.transport === "local" && raster.file && fs.existsSync(raster.file)) {
+            const st = fs.statSync(raster.file);
+            if (st.size > 0 && st.size <= VIEWPORT_MAX_RAW_BYTES) bytes = fs.readFileSync(raster.file);
+            else if (st.size > VIEWPORT_MAX_RAW_BYTES) bytes = await shrinkImageForViewport(raster.file, { isFile: true, maxDim });
+          } else if (computer.transport !== "local" && raster.sourceFile && typeof ex?.readImage === "function") {
+            const img = await ex.readImage(raster.sourceFile, { maxBytes: 2_500_000 }).catch(() => null);
+            if (img?.data?.length) {
+              bytes = img.data.length <= VIEWPORT_MAX_RAW_BYTES
+                ? img.data
+                : await shrinkImageForViewport(img.data, { isFile: false, maxDim });
+            }
+          }
+          if (bytes?.length) {
+            const mime = bytes[0] === 0xff ? "image/jpeg" : "image/png";
+            cachedEntry = {
+              raster_id: raster.raster_id,
+              data_url: `data:${mime};base64,${bytes.toString("base64")}`,
+              mime,
+              pixels: raster.pixels ?? null,
+            };
+          } else {
+            cachedEntry = { raster_id: raster.raster_id, data_url: null, mime: null, pixels: raster.pixels ?? null };
+          }
+          lastRasterFrameCache.set(computer.id, cachedEntry);
         }
-        if (bytes?.length) {
-          const mime = bytes[0] === 0xff ? "image/jpeg" : "image/png";
+        if (cachedEntry.data_url) {
           frame = {
             ...(frame ?? { ok: true }),
-            data_url: `data:${mime};base64,${bytes.toString("base64")}`,
-            mime,
-            pixels: raster.pixels ?? null,
+            data_url: cachedEntry.data_url,
+            mime: cachedEntry.mime,
+            pixels: cachedEntry.pixels,
             source: "last-raster",
           };
         }
       } catch {}
     }
   }
+  const effectiveTarget = frame?.target_exited === true ? null : (frame?.target ?? currentTarget());
   const sc = {
     ok: true,
     computer: computer.id,
-    target: frame?.target ?? target,
-    container: frame?.container ?? null,
-    parked: frame?.parked === true,
-    virtual_display_id: frame?.virtual_display_id || 0,
-    streaming: frame?.streaming === true,
+    target: effectiveTarget,
+    container: frame?.target_exited === true ? null : (frame?.container ?? null),
+    parked: frame?.target_exited === true ? false : frame?.parked === true,
+    virtual_display_id: frame?.target_exited === true ? 0 : (frame?.virtual_display_id || 0),
+    streaming: frame?.target_exited === true ? false : frame?.streaming === true,
     paused: frame?.paused === true,
     stopped: frame?.stopped === true,
+    ...(frame?.target_exited === true ? { target_exited: true } : {}),
+    ...(frame?.error_code ? { error_code: frame.error_code } : {}),
     mode: frame?.mode ?? "background",
     pixels: frame?.pixels ?? null,
     source: frame?.source ?? null,
@@ -2571,7 +2724,24 @@ async function handleUiControl(args = {}) {
       if (request.name && request.name !== "stop_computer_control" && request.name !== "ui_control") request.controller.abort();
     }
     try {
-      await releaseControl({ releaseOnly: false });
+      await withSignal(null, async () => {
+        const cid = args.computer ?? activeComputerId;
+        let computer = null;
+        try { computer = registry.get(cid); } catch {}
+        if (computer) {
+          const route = routeFingerprint(computer);
+          const rawBinding = backendCache.get(computer.id) ?? null;
+          const binding = rawBinding && !rawBinding.retired && rawBinding.route === route ? rawBinding : null;
+          const ex = binding ? await executorFor(computer, binding).catch(() => null) : null;
+          if (ex?.kind === "app" && typeof ex.remote === "function") {
+            await ex.remote({ tool: "unpark_container" }, { timeoutMs: 3_000 }).catch(() => {});
+          } else if (typeof binding?.backend?.unparkContainer === "function") {
+            await binding.backend.unparkContainer({ force: false }).catch(() => {});
+          }
+          boundContainers.delete(computer.id);
+        }
+      });
+      await releaseControl({ releaseOnly: true });
       const sc = { ok: true, stopped: true, inputReleased: true };
       return { content: [{ type: "text", text: JSON.stringify(receipt(null, sc)) }], structuredContent: sc };
     } catch (err) {
@@ -2586,29 +2756,38 @@ async function handleUiControl(args = {}) {
     const err = fail(null, "unknown_computer", `unknown computer "${cid}"`);
     return { content: [{ type: "text", text: JSON.stringify(err) }], structuredContent: err, isError: true };
   }
-  const target = boundApps.get(computer.id) ?? null;
+  const route = routeFingerprint(computer);
+  const rawBinding = backendCache.get(computer.id) ?? null;
+  const routeChanged = Boolean(rawBinding && (rawBinding.route !== route || rawBinding.retired));
+  let binding = routeChanged ? null : rawBinding;
+  const currentTarget = () => (routeChanged ? null : (boundApps.get(computer.id) ?? null));
   let res = { unparked: false, restored: [] };
   try {
-    const binding = backendCache.get(computer.id) ?? null;
+    if (!binding && !routeChanged && computer.transport === "local" && process.env.CODEWHALE_CU_APP !== "off") {
+      const live = process.env.CODEWHALE_CU_TEST_REMOTE === "1" || Boolean(await hello({ timeoutMs: 500 }));
+      if (live) binding = await bindComputer(computer);
+    }
     const ex = binding ? await executorFor(computer, binding) : null;
+    if (ex?.kind === "app" && binding) binding.usedApp = true;
     if (ex?.kind === "app" && typeof ex.remote === "function") {
       const rep = await ex.remote({ tool: "unpark_container" }, { timeoutMs: 6_000 });
       if (rep?.ok === false && rep?.error) {
-        const f = fail(computer, rep.error.code ?? "unpark_failed", rep.error.message ?? "Could not return window", { target });
+        const f = fail(computer, rep.error.code ?? "unpark_failed", rep.error.message ?? "Could not return window", { target: currentTarget() });
         return { content: [{ type: "text", text: JSON.stringify(f) }], structuredContent: f, isError: true };
       }
       if (rep?.ok) res = rep;
-    } else {
-      const cached = backendCache.get(computer.id)?.backend ?? null;
-      if (typeof cached?.unparkContainer === "function") {
-        res = await cached.unparkContainer({ force: false });
-      }
+    } else if (binding?.backend && typeof binding.backend.unparkContainer === "function") {
+      res = await binding.backend.unparkContainer({ force: false });
     }
   } catch (err) {
-    const f = fail(computer, err?.code ?? "unpark_failed", String(err?.message ?? err), { target });
+    const f = fail(computer, err?.code ?? "unpark_failed", String(err?.message ?? err), { target: currentTarget() });
     return { content: [{ type: "text", text: JSON.stringify(f) }], structuredContent: f, isError: true };
   }
-  const sc = { ok: true, computer: computer.id, target, parked: res.stillParked === true, unparked: res.unparked === true, restored: res.restored ?? [] };
+  if (res.stillParked !== true && boundContainers.has(computer.id)) {
+    const prev = boundContainers.get(computer.id);
+    boundContainers.set(computer.id, { ...prev, parked: false, virtual_display_id: 0 });
+  }
+  const sc = { ok: true, computer: computer.id, target: currentTarget(), parked: res.stillParked === true, unparked: res.unparked === true, restored: res.restored ?? [] };
   return { content: [{ type: "text", text: JSON.stringify(receipt(computer, sc)) }], structuredContent: sc };
 }
 
@@ -2646,7 +2825,7 @@ const HANDLERS = {
     // narrows the listing further, never widens it.
     const advertised = TOOLS.filter((t) => t.hidden !== true);
     if (!GRANT) return { tools: advertised };
-    const tools = advertised.filter((t) => t.name === "stop_computer_control" || t.name === "ui_control" || (t.name === "ui_live_frame" && ["screenshot", "zoom"].some((g) => GRANT.has(g))) || GRANT.has(t.name) || (MERGED_EXPANSION[t.name] ?? []).some((wire) => GRANT.has(wire)));
+    const tools = advertised.filter((t) => t.name === "stop_computer_control" || t.name === "ui_control" || (t.name === "ui_live_frame" && ["screenshot", "zoom", "open_application", "preview"].some((g) => GRANT.has(g))) || GRANT.has(t.name) || (MERGED_EXPANSION[t.name] ?? []).some((wire) => GRANT.has(wire)));
     const batchIndex = tools.findIndex((tool) => tool.name === "run_actions");
     if (batchIndex !== -1) {
       const batch = structuredClone(tools[batchIndex]);

@@ -49,7 +49,7 @@ html, body {
   line-height: 1.4;
   -webkit-font-smoothing: antialiased;
 }
-body[data-mode="panel"], body[data-mode="fullscreen"] {
+body[data-fill="true"], body[data-mode="panel"], body[data-mode="fullscreen"] {
   height: 100vh;
   display: flex;
   flex-direction: column;
@@ -67,7 +67,7 @@ body[data-mode="panel"], body[data-mode="fullscreen"] {
 .shell[data-state="paused"] { border-color: rgba(245,158,11,0.6); }
 .shell[data-state="stopped"] { border-color: var(--border); }
 .shell[data-state="idle"] { border-color: var(--border); }
-body[data-mode="panel"] .shell, body[data-mode="fullscreen"] .shell {
+body[data-fill="true"] .shell, body[data-mode="panel"] .shell, body[data-mode="fullscreen"] .shell {
   flex: 1;
   min-height: 0;
   border-radius: 0;
@@ -183,13 +183,13 @@ button[aria-pressed="true"] {
               radial-gradient(circle at 80% 100%, rgba(105,218,228,0.10), transparent 55%),
               #060910;
   min-height: 220px;
-  max-height: 460px;
+  max-height: var(--stage-max-h, 460px);
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
 }
-body[data-mode="panel"] .stage, body[data-mode="fullscreen"] .stage {
+body[data-fill="true"] .stage, body[data-mode="panel"] .stage, body[data-mode="fullscreen"] .stage {
   flex: 1;
   max-height: none;
   min-height: 200px;
@@ -197,14 +197,14 @@ body[data-mode="panel"] .stage, body[data-mode="fullscreen"] .stage {
 .viewport-img {
   display: block;
   max-width: 100%;
-  max-height: 460px;
+  max-height: var(--stage-max-h, 460px);
   width: auto;
   height: auto;
   object-fit: contain;
   user-select: none;
   -webkit-user-drag: none;
 }
-body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-img {
+body[data-fill="true"] .viewport-img, body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-img {
   max-height: 100%;
 }
 .viewport-img[hidden] { display: none; }
@@ -265,7 +265,7 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
 }
 </style>
 </head>
-<body data-mode="inline">
+<body data-mode="inline" data-fill="false">
 <div class="shell" id="shell" data-state="idle">
   <div class="bar">
     <div class="identity">
@@ -284,13 +284,13 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
   <div class="stage" id="stage">
     <img class="viewport-img" id="frameImg" alt="Live Computer Use container view" hidden>
     <div class="cursor" id="cursor" aria-hidden="true"></div>
-    <div class="empty" id="emptyState">
+    <div class="empty" id="emptyState" role="status" aria-live="polite">
       <strong id="emptyTitle">Waiting for an app container</strong>
       <span id="emptySub">When Codewhale opens an app or takes a screenshot, the live isolated view appears here without taking over your screen.</span>
     </div>
   </div>
   <div class="foot">
-    <span class="foot-meta" id="statusLine">Connecting…</span>
+    <span class="foot-meta" id="statusLine" role="status" aria-live="polite">Connecting…</span>
     <span class="foot-meta" id="dimLine"></span>
   </div>
 </div>
@@ -334,6 +334,10 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
   let unchangedCount = 0;
   let consecutiveErrors = 0;
   let pollHalted = false;
+  let tornDown = false;
+  let bootRetryTimer = null;
+  let bootAttempts = 0;
+  let resizeObserver = null;
   let lastHeight = 0;
 
   function post(msg) {
@@ -350,6 +354,7 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
         reject(new Error("Host RPC timeout: " + method));
       }, 15000);
       pending.set(id, {
+        timer,
         resolve: (v) => { clearTimeout(timer); resolve(v); },
         reject: (e) => { clearTimeout(timer); reject(e); },
       });
@@ -369,6 +374,16 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
     if (typeof ctx.displayMode === "string" && ctx.displayMode) {
       document.body.setAttribute("data-mode", ctx.displayMode);
     }
+    const mode = document.body.getAttribute("data-mode") || "inline";
+    const dims = ctx.containerDimensions;
+    const maxH = dims && typeof dims.maxHeight === "number" && Number.isFinite(dims.maxHeight) && dims.maxHeight > 0 ? dims.maxHeight : null;
+    const fill = mode !== "inline" || maxH === null;
+    document.body.setAttribute("data-fill", fill ? "true" : "false");
+    if (!fill && maxH !== null) {
+      document.documentElement.style.setProperty("--stage-max-h", Math.max(180, Math.floor(maxH - 80)) + "px");
+    } else {
+      document.documentElement.style.removeProperty("--stage-max-h");
+    }
     const vars = ctx.styles && ctx.styles.variables;
     if (vars && typeof vars === "object") {
       for (const [k, v] of Object.entries(vars)) {
@@ -382,7 +397,7 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
   }
 
   function reportSize() {
-    if (document.body.getAttribute("data-mode") !== "inline") return;
+    if (document.body.getAttribute("data-fill") === "true" || document.body.getAttribute("data-mode") !== "inline") return;
     const h = Math.ceil(shell.getBoundingClientRect().height + 2);
     if (h > 0 && h !== lastHeight) {
       lastHeight = h;
@@ -415,10 +430,25 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
     cursorEl.style.top = y.toFixed(1) + "px";
     cursorEl.classList.add("visible");
     if (lastPointer.click) {
+      lastPointer.click = false;
       cursorEl.classList.remove("click");
       void cursorEl.offsetWidth;
       cursorEl.classList.add("click");
     }
+  }
+
+  function extractPayload(result) {
+    if (!result || typeof result !== "object") return null;
+    if (result.structuredContent && typeof result.structuredContent === "object") {
+      return Object.assign({}, result.structuredContent);
+    }
+    if (Array.isArray(result.content)) {
+      const textBlock = result.content.find((b) => b && b.type === "text" && typeof b.text === "string");
+      if (textBlock) {
+        try { return JSON.parse(textBlock.text); } catch {}
+      }
+    }
+    return null;
   }
 
   function renderFrameData(data) {
@@ -432,22 +462,25 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
     const targetPid = (data.target && Number.isInteger(data.target.pid)) ? data.target.pid : null;
     const nextTargetKey = targetName || targetPid ? (currentComputer || "") + "|" + (targetPid || "") + "|" + (targetName || "") : null;
     titleEl.textContent = targetName ? targetName : "Computer Use";
+    frameImg.alt = targetName ? ("Live view of " + targetName) : "Live Computer Use container view";
 
     const errCode = data.error_code || (data.error && data.error.code) || null;
     if (errCode === "sharing_stopped" || errCode === "control_stopped" || data.stopped === true) {
       stopped = true;
       paused = false;
+      liveEnabled = false;
       shell.setAttribute("data-state", "stopped");
       modeBadge.textContent = errCode === "sharing_stopped" ? "Sharing stopped" : "Stopped";
       returnBtn.hidden = true;
       stopBtn.disabled = true;
       liveBtn.setAttribute("aria-pressed", "false");
+      liveBtn.textContent = "Paused feed";
       clearPoll();
       setEmpty(
         errCode === "sharing_stopped" ? "Screen sharing stopped" : "Computer Use stopped",
-        (data.error && data.error.message) || "Window returned to your desktop. Start a new action to resume."
+        (data.error && data.error.message) || "Window returned to your desktop. Start a new action or click Live/Refresh after resuming."
       );
-      statusLine.textContent = "Session ended";
+      statusLine.textContent = "Session ended · click Live or Refresh after resuming";
       reportSize();
       return;
     }
@@ -477,9 +510,34 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
       return;
     }
 
+    if (data.target_exited === true) {
+      paused = false;
+      stopped = false;
+      stopBtn.disabled = false;
+      lastTargetKey = null;
+      lastDataUrl = null;
+      lastPointer = null;
+      dimLine.textContent = "";
+      cursorEl.classList.remove("visible");
+      returnBtn.hidden = true;
+      titleEl.textContent = "Computer Use";
+      frameImg.alt = "Live Computer Use container view";
+      shell.setAttribute("data-state", "idle");
+      modeBadge.textContent = "Exited";
+      setEmpty("Target app exited", "The bound application closed. Open another app or take a screenshot to continue.");
+      statusLine.textContent = "Target app exited";
+      reportSize();
+      return;
+    }
+
+    const wasStopped = stopped;
     paused = false;
     stopped = false;
     stopBtn.disabled = false;
+    if (wasStopped && liveEnabled) {
+      liveBtn.setAttribute("aria-pressed", "true");
+      liveBtn.textContent = "Live";
+    }
 
     const parked = data.parked === true || (data.container && data.container.parked === true);
     const streaming = data.streaming === true || (data.container && data.container.streaming === true);
@@ -542,15 +600,7 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
 
   function applyToolResult(result) {
     if (!result || typeof result !== "object") return;
-    let payload = null;
-    if (result.structuredContent && typeof result.structuredContent === "object") {
-      payload = Object.assign({}, result.structuredContent);
-    } else if (Array.isArray(result.content)) {
-      const textBlock = result.content.find((b) => b && b.type === "text" && typeof b.text === "string");
-      if (textBlock) {
-        try { payload = JSON.parse(textBlock.text); } catch {}
-      }
-    }
+    let payload = extractPayload(result);
     if (Array.isArray(result.content)) {
       const imgBlock = result.content.find((b) => b && b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string" && SAFE_IMAGE_MIME_RE.test(b.mimeType));
       if (imgBlock) {
@@ -577,12 +627,13 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
 
   function schedulePoll(ms) {
     clearPoll();
-    if (!liveEnabled || !canCallTools || stopped || pollHalted || document.hidden) return;
+    if (!liveEnabled || !canCallTools || stopped || pollHalted || tornDown || document.hidden) return;
     pollTimer = setTimeout(() => { void pollOnce(); }, ms);
   }
 
-  async function pollOnce() {
-    if (pollInFlight || !canCallTools || stopped || pollHalted) return;
+  async function pollOnce(opts) {
+    const forceProbe = Boolean(opts && opts.forceProbe);
+    if (pollInFlight || !canCallTools || tornDown || (!forceProbe && (stopped || pollHalted))) return;
     pollInFlight = true;
     try {
       const args = { max_dimension: 960 };
@@ -604,7 +655,7 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
       statusLine.textContent = "Preview refresh paused (" + String(err && err.message || err).slice(0, 60) + ")";
     } finally {
       pollInFlight = false;
-      if (liveEnabled && !stopped && !pollHalted && !document.hidden) {
+      if (liveEnabled && !stopped && !pollHalted && !tornDown && !document.hidden) {
         const delay = consecutiveErrors > 0
           ? Math.min(15000, 1000 * Math.pow(2, consecutiveErrors - 1))
           : paused ? 1500 : unchangedCount >= 4 ? 1100 : 480;
@@ -614,7 +665,7 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
   }
 
   async function sendControl(action) {
-    if (!canCallTools) return;
+    if (!canCallTools || tornDown) return;
     if (action === "unpark") returnBtn.disabled = true;
     if (action === "stop") stopBtn.disabled = true;
     statusLine.textContent = action === "unpark" ? "Returning window to main display…" : "Stopping Computer Use…";
@@ -622,10 +673,10 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
       const args = { action };
       if (currentComputer) args.computer = currentComputer;
       const res = await rpcRequest("tools/call", { name: "ui_control", arguments: args });
-      applyToolResult(res);
       if (action === "unpark") {
-        const sc = res && res.structuredContent;
-        const ok = !res?.isError && sc?.ok !== false && sc?.parked !== true;
+        const payload = extractPayload(res);
+        const errMsg = (payload && payload.error && payload.error.message) || null;
+        const ok = !res?.isError && payload?.ok !== false && payload?.parked !== true;
         if (ok) {
           returnBtn.hidden = true;
           modeBadge.textContent = "Shared window";
@@ -635,8 +686,10 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
           schedulePoll(250);
         } else {
           returnBtn.disabled = false;
-          statusLine.textContent = (sc && sc.error && sc.error.message) || "Window is still parked — try again";
+          statusLine.textContent = errMsg ? String(errMsg).slice(0, 140) : "Window is still parked — try again";
         }
+      } else {
+        applyToolResult(res);
       }
     } catch (err) {
       statusLine.textContent = String(err && err.message || err);
@@ -659,10 +712,21 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
   });
 
   liveBtn.addEventListener("click", () => {
+    if (stopped) {
+      liveEnabled = true;
+      liveBtn.setAttribute("aria-pressed", "true");
+      liveBtn.textContent = "Live";
+      unchangedCount = 0;
+      consecutiveErrors = 0;
+      pollHalted = false;
+      statusLine.textContent = "Checking session…";
+      void pollOnce({ forceProbe: true });
+      return;
+    }
     liveEnabled = !liveEnabled;
     liveBtn.setAttribute("aria-pressed", String(liveEnabled));
     liveBtn.textContent = liveEnabled ? "Live" : "Paused feed";
-    if (liveEnabled && !stopped) {
+    if (liveEnabled) {
       unchangedCount = 0;
       consecutiveErrors = 0;
       pollHalted = false;
@@ -673,11 +737,11 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
     }
   });
   refreshBtn.addEventListener("click", () => {
-    if (stopped) return;
     unchangedCount = 0;
     consecutiveErrors = 0;
     pollHalted = false;
-    void pollOnce();
+    if (stopped) statusLine.textContent = "Checking session…";
+    void pollOnce({ forceProbe: stopped });
   });
   returnBtn.addEventListener("click", () => { void sendControl("unpark"); });
   stopBtn.addEventListener("click", () => { void sendControl("stop"); });
@@ -703,9 +767,25 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
       applyHostContext(msg.params);
     } else if (msg.method === "ui/notifications/tool-input") {
       const a = msg.params && msg.params.arguments;
-      if (a && typeof a.name === "string" && a.name) {
-        titleEl.textContent = a.name;
-        statusLine.textContent = "Opening " + a.name + " in isolated container…";
+      if (a && typeof a === "object") {
+        if (typeof a.computer === "string" && a.computer) {
+          currentComputer = a.computer;
+          computerBadge.textContent = a.computer === "local" ? "This computer" : a.computer;
+          computerBadge.hidden = false;
+        }
+        const appLabel = (typeof a.name === "string" && a.name)
+          || (typeof a.bundle_id === "string" && a.bundle_id)
+          || (typeof a.pid === "number" && Number.isInteger(a.pid) ? "pid " + a.pid : null)
+          || (a.app_ref && typeof a.app_ref === "object" && (a.app_ref.name || a.app_ref.bundle_id || (Number.isInteger(a.app_ref.pid) ? "pid " + a.app_ref.pid : null)))
+          || null;
+        if (appLabel) {
+          stopped = false;
+          stopBtn.disabled = false;
+          if (shell.getAttribute("data-state") === "stopped") shell.setAttribute("data-state", "active");
+          titleEl.textContent = appLabel;
+          frameImg.alt = "Live view of " + appLabel;
+          statusLine.textContent = a.activate === true ? "Activating " + appLabel + "…" : "Opening " + appLabel + "…";
+        }
       }
       reportSize();
     } else if (msg.method === "ui/notifications/tool-result") {
@@ -714,8 +794,16 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
       statusLine.textContent = "Action cancelled";
       reportSize();
     } else if (msg.method === "ui/resource-teardown" && msg.id != null) {
+      tornDown = true;
       clearPoll();
+      if (bootRetryTimer) { clearTimeout(bootRetryTimer); bootRetryTimer = null; }
       pollHalted = true;
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("Viewport torn down"));
+      }
+      pending.clear();
+      if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
       post({ jsonrpc: "2.0", id: msg.id, result: {} });
     } else if (msg.method === "ping" && msg.id != null) {
       post({ jsonrpc: "2.0", id: msg.id, result: {} });
@@ -723,24 +811,32 @@ body[data-mode="panel"] .viewport-img, body[data-mode="fullscreen"] .viewport-im
   });
 
   if (typeof ResizeObserver === "function") {
-    new ResizeObserver(() => reportSize()).observe(shell);
+    resizeObserver = new ResizeObserver(() => reportSize());
+    resizeObserver.observe(shell);
   }
 
   async function boot() {
+    if (tornDown) return;
+    bootAttempts += 1;
     try {
       const init = await rpcRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "codewhale-cu-viewport", version: "0.17.0" },
+        appInfo: { name: "codewhale-cu-viewport", version: "__CODEWHALE_CU_VERSION__" },
         appCapabilities: {},
       });
+      if (tornDown) return;
       hostCapabilities = (init && init.hostCapabilities) || {};
-      canCallTools = hostCapabilities.serverTools !== false;
+      canCallTools = Boolean(hostCapabilities.serverTools);
       applyHostContext(init && init.hostContext);
       rpcNotify("ui/notifications/initialized", {});
       statusLine.textContent = "Connected · ready";
       if (canCallTools) schedulePoll(120);
     } catch {
+      if (tornDown) return;
       statusLine.textContent = "Waiting for host…";
+      if (bootAttempts < 3) {
+        bootRetryTimer = setTimeout(() => { bootRetryTimer = null; void boot(); }, 1500);
+      }
     }
     reportSize();
   }

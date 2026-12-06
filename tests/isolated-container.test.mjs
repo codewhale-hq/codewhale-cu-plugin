@@ -267,6 +267,10 @@ test("implicit host trust (setHostAccess) preserves never-takeover default; expl
 
     consent.recordForeground("local", "allow", { remember: false });
     assert.equal(consent.foregroundDecision("local").via, undefined);
+    await assert.rejects(() => backend.left_click({ target: { type: "coordinate", x: 100, y: 120 } }), (err) => err.code === "pointer_reading_toolkit");
+    assert.equal(seen.some((r) => r.tool === "hid_pointer"), false);
+
+    process.env.CODEWHALE_CU_ALLOW_TAKEOVER = "1";
     const r2 = await backend.left_click({ target: { type: "coordinate", x: 100, y: 120 } });
     assert.equal(r2.strategy, "hid-fallback");
     assert.equal(r2.fallback_from, "pointer_reading_toolkit");

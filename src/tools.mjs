@@ -249,12 +249,13 @@ export const TOOLS = [
   },
   {
     name: "screenshot",
-    description: "Capture app window, display, or region. Returns raster_id and geometry.",
+    description: "Capture app window, display, or region. Pass window_id from list_windows on multi-window apps or after window_not_capturable. Returns raster_id and geometry.",
     _meta: VIEWPORT_INLINE_META,
     inputSchema: {
       type: "object",
       properties: {
-        app_ref: { type: "object", properties: { name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" } } },
+        app_ref: { type: "object", properties: { name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" } }, additionalProperties: false },
+        window_id: { type: "integer", minimum: 0, description: "Window index from list_windows (macOS)." },
         display: { type: ["integer", "string"] },
         region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x,y,w,h] screen pts." },
         max_dimension: { type: "integer", minimum: 256, maximum: 8192, description: "Max longest edge px (default captures scale to 1568)." },
@@ -410,7 +411,7 @@ export const TOOLS = [
   },
   {
     name: "open_application",
-    description: "Bind an app for input (launching if needed). Pass observe:true (or get_app_state args) to bind and observe in one call.",
+    description: "Bind an app in the isolated container (launching if needed — never launch GUI apps to automate via shell open -a/electron/npm start). Pass observe:true to bind and observe in one call.",
     _meta: VIEWPORT_INLINE_META,
     inputSchema: {
       type: "object",
@@ -430,11 +431,11 @@ export const TOOLS = [
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, button: { enum: ["left", "right", "middle"], default: "left" }, clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 }, strategy: strategyParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "pointer", description: "Raw pointer primitives: move (hover), down, or up (target optional on up). Uses background window input first, falling back to foreground events if needed.",
+    name: "pointer", description: "Raw pointer primitives: move (hover), down, or up (target optional on up). Uses background window input by default without moving the user's cursor; foreground HID requires activate:true.",
     inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["move", "down", "up"] }, target: targetSchema, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "left_click", description: "Left-click a coordinate (pixels in the latest raster or screen points) or an element ref. Prefers background accessibility/window clicks and falls back to standard pointer events if needed.",
+    name: "left_click", description: "Left-click a coordinate (pixels in the latest raster or screen points) or an element ref. Uses background accessibility/window clicks by default without taking over the user's cursor; foreground HID requires activate:true.",
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, strategy: strategyParam, computer: computerParam }, additionalProperties: false },
   },
   {

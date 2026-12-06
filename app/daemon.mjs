@@ -291,6 +291,7 @@ try {
   if (saved.mode !== "ready") await setControlMode(["paused", "stopped"].includes(saved.mode) ? saved.mode : "stopped");
 } catch (error) { if (error.code !== "ENOENT") await setControlMode("stopped"); }
 
+let controlReady = Promise.resolve();
 // An inherited socketpair joins the menu-bar owner and its child. This has
 // no filesystem endpoint, no reusable credential and no MCP equivalent.
 // Losing the human control process fails closed before accepting more work.
@@ -298,6 +299,21 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
   const control = new net.Socket({ fd: 3, readable: true, writable: true });
   controlOwner = true;
   delete process.env.CODEWHALE_CU_CONTROL_FD;
+  let sawCapabilities = false;
+  let sawHostTrust = false;
+  let resolveControlReady = null;
+  let controlReadyTimer = null;
+  const markControlReady = () => {
+    if (!resolveControlReady) return;
+    clearTimeout(controlReadyTimer);
+    const done = resolveControlReady;
+    resolveControlReady = null;
+    done();
+  };
+  controlReady = new Promise((resolve) => {
+    resolveControlReady = resolve;
+    controlReadyTimer = setTimeout(markControlReady, 500);
+  });
   let input = "";
   control.setEncoding("utf8");
   const status = () => ({ ...controlStatus(), approval: approvalMode(), version: APP_VERSION, checking, backgroundCheck, error: controlError,
@@ -320,12 +336,22 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
       let request;
       try { request = JSON.parse(line); } catch { continue; }
       const { id, command } = request;
-      if (command === "host_trust_state") { updateHostTrust(request); send(id); continue; }
+      if (command === "host_trust_state") {
+        sawHostTrust = true;
+        updateHostTrust(request);
+        send(id);
+        if (sawCapabilities) markControlReady();
+        continue;
+      }
       if (command === "revoke_host" && hostPublicKey(request.publicKey)) {
         updateHostTrust({ hosts: [...trustedHosts.values()].map(host => host.publicKey === request.publicKey ? { ...host, decision: "revoked" } : host) });
         send(id); continue;
       }
-      if (command === "capabilities") hostTrustEnabled = request.hostTrust === 1;
+      if (command === "capabilities") {
+        sawCapabilities = true;
+        hostTrustEnabled = request.hostTrust === 1;
+        if (!hostTrustEnabled || sawHostTrust) markControlReady();
+      }
       const c = consentController.handleControlMessage(request);
       if (c.handled) {
         if (command === "capabilities") {
@@ -338,22 +364,39 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
       else if (command === "stop_session") {
         const lease = leases.get(request.sessionId);
         if (!lease) { send(id); continue; }
-        if (typeof request.reason === "string" && request.reason.length) log(`session ${request.sessionId} stopped (${request.reason.slice(0, 80)})`);
-        lease.stopped = true; lease.controller.abort(); consentController.cancel(request.sessionId);
-        closeSession(request.sessionId).then(() => send(id)).catch(error => send(id, error));
+        const reason = typeof request.reason === "string" && request.reason.length ? request.reason.slice(0, 80) : null;
+        if (reason) log(`session ${request.sessionId} stopped (${reason})`);
+        lease.stopped = true;
+        lease.stopReason = reason;
+        lease.controller.abort();
+        consentController.cancel(request.sessionId);
+        closeSession(request.sessionId).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
       }
       else if (command === "unpark_session") {
         if (!leases.has(request.sessionId)) { send(id); continue; }
-        unparkSession(request.sessionId).then(() => send(id)).catch(error => send(id, error));
+        unparkSession(request.sessionId).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
       }
       else if (["pause", "resume", "stop"].includes(command)) {
         const mode = { pause: "paused", resume: "ready", stop: "stopped" }[command];
+        if (mode === "stopped") {
+          for (const [sid, lease] of leases) {
+            lease.stopped = true;
+            lease.stopReason = null;
+            lease.controller.abort();
+            consentController.cancel(sid);
+          }
+        }
         userControl(mode).then(() => {
           controlError = null;
-          if (mode === "stopped") {
-            // Keep old owner sockets alive but invalidate their leases. An
-            // already queued request can never silently obtain a fresh one.
-            for (const lease of leases.values()) { lease.stopped = true; lease.controller.abort(); }
+          if (mode === "ready") {
+            for (const [sid, lease] of leases) {
+              if (lease.stopped) {
+                lease.stopped = false;
+                lease.stopReason = null;
+                lease.controller = new AbortController();
+                reopenSession(sid);
+              }
+            }
           }
           send(id);
         }).catch(error => send(id, error));
@@ -369,7 +412,14 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
       } else if (command === "install_update" && update?.available && !updating && bundle) {
         updating = true; update.message = "Downloading and verifying the update…"; send(id);
         prepareUpdate(update).then(async prepared => {
-          await userControl("stopped");
+          consentController.cancel();
+          for (const [sid, lease] of leases) {
+            lease.stopped = true;
+            lease.stopReason = null;
+            lease.controller.abort();
+            consentController.cancel(sid);
+          }
+          await setControlMode("stopped");
           await restartWithUpdate(prepared, bundle);
           update.message = "Restarting Computer Use…"; send(id);
         }).catch(error => { updating = false; update.message = error.message; send(id); });
@@ -378,10 +428,17 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
   });
   control.on("error", () => {});
   control.on("close", () => {
+    markControlReady();
     controlOwner = false;
-    // Persist the stop and abort active input synchronously, then retire the
-    // listener. Reopening the menu app must be able to start a new owner.
-    userControl("stopped").catch(error => log(`control owner cleanup: ${error.message}`));
+    if (!shuttingDown) {
+      for (const [sid, lease] of leases) {
+        lease.stopped = true;
+        lease.stopReason = null;
+        lease.controller.abort();
+        consentController.cancel(sid);
+      }
+      userControl("stopped").catch(error => log(`control owner cleanup: ${error.message}`));
+    }
     shutdown("control owner disconnected");
   });
 }
@@ -396,7 +453,9 @@ async function serve(conn) {
       leases.get(ownedSession).controller.abort();
       leases.delete(ownedSession);
       consentController.cancel(ownedSession);
-      closeSession(ownedSession).catch((err) => log(`disconnected session input cleanup failed: ${err.message}`));
+      closeSession(ownedSession)
+        .catch((err) => log(`disconnected session input cleanup failed: ${err.message}`))
+        .finally(() => notifyControlState());
     }
   });
   conn.setEncoding("utf8");
@@ -459,7 +518,7 @@ async function serve(conn) {
           reply = valid ? { ok: true, authenticated: true } : { ok: false, error: { code: "host_auth_failed", message: "The connection could not prove its pairing key. Restart the MCP connection." } };
         } else if (req.tool === "managed_update") {
           reply = await manageUpdate(req);
-        } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "zoom"].some((t) => leases.get(req.sessionId).grant.has(t))) && !(req.tool === "unpark_container" && ["open_application", "set_window_frame", "ui_control"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
+        } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "zoom", "open_application", "preview"].some((t) => leases.get(req.sessionId).grant.has(t))) && !(req.tool === "unpark_container" && ["open_application", "set_window_frame", "ui_control"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
           // Cleanup must never be blocked by a grant; everything else is.
           reply = { ok: false, error: { code: "not_granted", message: `this session's capability grant does not include "${req.tool}"` } };
         } else if (req.tool === "consent_status") {
@@ -473,22 +532,29 @@ async function serve(conn) {
           // driving is exactly what a model needs to explain machine state.
           // Same envelope as every backend reply so the server reads `data`.
           reply = { ok: true, platform: process.platform, tool: req.tool, data: summarizeSessions({ ownerOf: (id) => leases.get(id)?.owner, self: req.sessionId }) };
-        } else if (leases.get(req.sessionId).stopped && !["close_session", "release_session_input", "unpark_container"].includes(req.tool)) {
-          reply = { ok: false, error: { code: "control_stopped", message: "The user stopped this computer session. Start a new task after they allow control in the menu bar." } };
+        } else if (leases.get(req.sessionId).stopped && !["close_session", "release_session_input", "unpark_container", "ui_live_frame"].includes(req.tool)) {
+          const stopReason = leases.get(req.sessionId).stopReason;
+          reply = stopReason === "user_stopped_sharing"
+            ? { ok: false, error: { code: "sharing_stopped", message: "Screen sharing was stopped by the user; parked windows were returned and no input was sent." } }
+            : { ok: false, error: { code: "control_stopped", message: "The user stopped this computer session. Start a new task after they allow control in the menu bar." } };
         } else if (req.tool === "unpark_container") {
           const res = await unparkSession(req.sessionId, { force: false });
           notifyControlState();
           reply = { ok: true, ...res };
         } else if (req.tool === "ui_live_frame") {
           const lease = leases.get(req.sessionId);
-          reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension, signal: AbortSignal.any([controller.signal, lease.controller.signal]) }));
+          reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension, signal: AbortSignal.any([controller.signal, lease.controller.signal]), onStateChange: notifyControlState }));
+          if (lease.stopped && lease.stopReason === "user_stopped_sharing" && reply?.ok && reply.stopped) {
+            reply = { ...reply, error_code: "sharing_stopped" };
+          }
         } else if (["close_session", "release_session_input"].includes(req.tool)) {
           try {
             if (req.tool === "close_session") {
               leases.get(req.sessionId).stopped = true;
               leases.get(req.sessionId).controller.abort();
               consentController.cancel(req.sessionId);
-              await closeSession(req.sessionId);
+              try { await closeSession(req.sessionId); }
+              finally { notifyControlState(); }
             }
             else await releaseSessionInput(req.sessionId);
             reply = { ok: true, closed: req.tool === "close_session", inputReleased: true };
@@ -535,7 +601,8 @@ const server = net.createServer(conn => {
   serve(conn);
 });
 server.on("error", (err) => { log(`socket error: ${err.message}`); process.exit(1); });
-server.listen(sock, () => {
+await controlReady;
+if (!shuttingDown) server.listen(sock, () => {
   if (process.platform !== "win32") { try { fs.chmodSync(sock, 0o600); } catch {} }
   fs.writeFileSync(runInfoPath(), JSON.stringify(appInfo(), null, 2) + "\n");
   if (bundle) {

@@ -119,11 +119,13 @@ test("human Pause and Stop cannot be bypassed; a lost owner exits and can reopen
   assert.equal((await control("resume")).mode,"ready");
   assert.equal((await call("type",{text:"allowed again"})).ok,true);
   assert.equal((await control("stop")).mode,"stopped");
+  assert.equal((await call("type",{text:"while stopped"})).error.code,"control_stopped");
   await control("resume");
-  assert.equal((await call("type",{text:"old stopped owner"})).error.code,"control_stopped");
+  assert.equal((await call("get_app_state",{app_ref:{name:"Practice"}})).ok,true);
+  assert.equal((await call("type",{text:"after resume"})).ok,true);
   const records=fs.readFileSync(log,"utf8").trim().split("\n").map(JSON.parse);
   assert.ok(records.some(record=>record.method==="child_released"));
-  assert.deepEqual(records.filter(record=>record.method==="type").map(record=>record.text),["allowed again"]);
+  assert.deepEqual(records.filter(record=>record.method==="type").map(record=>record.text),["allowed again","after resume"]);
   // Owner loss must release input and retire the listener, so relaunching
   // restores the menu controls without silently authorizing new input.
   daemon.stdio[3].destroy();

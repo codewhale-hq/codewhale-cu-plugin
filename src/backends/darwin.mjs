@@ -149,7 +149,7 @@ export function nativeErrorCode(message) {
   if (/^user_busy:/.test(m)) return "user_busy";
   if (/^screen_locked:/.test(m)) return "screen_locked";
   if (/^element_stale:/.test(m)) return "element_stale";
-  for (const code of ["pointer_reading_toolkit", "chromium_pointer_unavailable", "drag_session_active", "drag_session_detected", "menu_item_not_found", "menu_item_disabled", "menu_item_ambiguous", "key_window_unconfirmed", "text_focus_unconfirmed", "sharing_stopped"]) if (m.startsWith(`${code}:`)) return code;
+  for (const code of ["pointer_reading_toolkit", "chromium_pointer_unavailable", "drag_session_active", "drag_session_detected", "menu_item_not_found", "menu_item_disabled", "menu_item_ambiguous", "key_window_unconfirmed", "text_focus_unconfirmed", "sharing_stopped", "screen_recording_missing"]) if (m.startsWith(`${code}:`)) return code;
   if (/ambiguous/i.test(m)) return "window_ambiguous";
   if (/not capturable/i.test(m)) return "window_not_capturable";
   if (/several running applications match/i.test(m)) return "ambiguous_application";
@@ -178,6 +178,7 @@ export function selectApps(apps, all) {
 const GUARDED_TOOLS = new Set(["type", "key_event", "bg_pointer", "bg_key", "set_value", "select_text", "perform_action", "click_element", "scroll_element", "focus_element", "invoke_menu"]);
 const callChanges = new AsyncLocalStorage();
 let sharedAgent = null;
+let sharedAgentGen = 0;
 let agentStarting = null;
 let agentRetryAt = 0;
 
@@ -235,6 +236,39 @@ export function create({ exec }) {
   const runL = (cmd, args, opts) => exec.run(cmd, args, opts);
   const ownerId = crypto.randomUUID();
   const state = { activeDisplay: 1, lastRaster: null, inputApp: null, foregroundInput: false, previewEnabled: false, pointer: null, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
+  let containerAgentGen = 0;
+  function syncContainerGeneration() {
+    if (state.container && containerAgentGen && (!sharedAgent?.alive || containerAgentGen !== sharedAgentGen)) {
+      state.container = null;
+      state.residentStreamWindowId = null;
+      containerAgentGen = 0;
+    }
+  }
+  function matchesContainerPid(appRef) {
+    syncContainerGeneration();
+    const c = state.container;
+    if (!c || !(c.pid > 0)) return false;
+    if (appRef === undefined) return Boolean(state.inputApp && c.pid === state.inputApp.pid);
+    if (!appRef || typeof appRef !== "object") return false;
+    if (Number.isInteger(appRef.pid)) return appRef.pid === c.pid;
+    if (state.inputApp && c.pid === state.inputApp.pid) {
+      if (appRef.bundle_id && state.inputApp.bundle_id && String(appRef.bundle_id).toLowerCase() === String(state.inputApp.bundle_id).toLowerCase()) return true;
+      if (appRef.name && state.inputApp.name && String(appRef.name).replace(/\.app$/i, "").toLowerCase() === String(state.inputApp.name).replace(/\.app$/i, "").toLowerCase()) return true;
+    }
+    return false;
+  }
+  function preferredWindowIdFor(appRef) {
+    syncContainerGeneration();
+    const c = state.container;
+    if (!c || !(c.window_id > 0)) return undefined;
+    return matchesContainerPid(appRef) ? c.window_id : undefined;
+  }
+  function pointInRect(x, y, rect) {
+    return Boolean(rect && Number.isFinite(x) && Number.isFinite(y)
+      && Number.isFinite(rect.x) && Number.isFinite(rect.y) && Number.isFinite(rect.w) && Number.isFinite(rect.h)
+      && rect.w > 0 && rect.h > 0
+      && x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h);
+  }
   const awakeSeconds = displayAwakeSeconds();
   const settleMs = Math.max(0, Number(process.env.CODEWHALE_CU_SETTLE_MS ?? 300) || 0);
   const containerMode = () => {
@@ -243,15 +277,17 @@ export function create({ exec }) {
     if (raw === "window" || raw === "share") return "window";
     return "virtual";
   };
-  const currentYieldArgs = () => ({
-    yield_gap_ms: process.env.CODEWHALE_CU_YIELD_GAP_MS !== undefined ? Number(process.env.CODEWHALE_CU_YIELD_GAP_MS) : (isStrict() ? 450 : 0),
+  const currentYieldArgs = (foreground = false) => ({
+    yield_gap_ms: process.env.CODEWHALE_CU_YIELD_GAP_MS !== undefined ? Number(process.env.CODEWHALE_CU_YIELD_GAP_MS) : (isStrict() || foreground ? 450 : 0),
     yield_wait_ms: Number(process.env.CODEWHALE_CU_YIELD_WAIT_MS ?? 2500),
   });
   const canForegroundFallback = () => {
+    syncContainerGeneration();
     if (isStrict()) return false;
     const fg = consent.foregroundDecision("local");
     if (fg.state === "denied") return false;
-    return state.foregroundInput === true || (fg.state === "allowed" && fg.via !== "scope:host") || process.env.CODEWHALE_CU_ALLOW_TAKEOVER === "1";
+    if (state.foregroundInput === true) return true;
+    return process.env.CODEWHALE_CU_ALLOW_TAKEOVER === "1" && state.container?.parked !== true;
   };
   const RECOVERABLE_BG_CODES = new Set([
     "pointer_reading_toolkit", "chromium_pointer_unavailable", "bg_dispatch_unavailable",
@@ -331,7 +367,7 @@ export function create({ exec }) {
       helper = path.join(dir, `accessibility-${hash}`);
       if (!fs.existsSync(helper)) {
         const tmp = `${helper}-${process.pid}`;
-        const r = await runL("clang", ["-fobjc-arc", "-Os", "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ScreenCaptureKit", "-framework", "AVFoundation", "-framework", "CoreMedia", "-framework", "Vision", source, "-o", tmp], { timeoutMs: 60_000 });
+        const r = await runL("clang", ["-fobjc-arc", "-Os", "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ImageIO", "-framework", "ScreenCaptureKit", "-framework", "AVFoundation", "-framework", "CoreMedia", "-framework", "Vision", source, "-o", tmp], { timeoutMs: 60_000 });
         if (r.code !== 0) throw new ExecError(`native accessibility helper needs a built app or Xcode Command Line Tools: ${r.stderr}`, r);
         fs.renameSync(tmp, helper);
       }
@@ -355,6 +391,7 @@ export function create({ exec }) {
       link.windowStream = hello.window_stream === 1;
       link.streamFrame = hello.stream_frame === 1;
       sharedAgent = link;
+      sharedAgentGen += 1;
       agentRetryAt = 0;
       return link;
     })().finally(() => { agentStarting = null; });
@@ -403,18 +440,26 @@ export function create({ exec }) {
     }
   }
 
-  async function attachContainer(pid, { windowId = 0, allowVirtual = true } = {}) {
+  async function attachContainer(pid, { windowId = 0, allowVirtual = true, retryNoWindow = false } = {}) {
     assertSharingActive("container");
+    syncContainerGeneration();
     const mode = containerMode();
     if (mode === "off" || !Number.isInteger(pid) || pid <= 0) return null;
     const link = await agent();
     if (!link?.container) return null;
-    const res = await link.request("container_park", { pid, window_id: windowId || 0, virtual_display: allowVirtual && mode === "virtual", owner_id: ownerId }, 8_000).catch(() => null);
+    const attempts = retryNoWindow ? 3 : 1;
+    let res = null;
+    for (let i = 0; i < attempts; i += 1) {
+      res = await link.request("container_park", { pid, window_id: windowId || 0, virtual_display: allowVirtual && mode === "virtual", owner_id: ownerId }, 8_000).catch(() => null);
+      if (!res?.ok || res.parked === true || res.reason !== "no_window" || i === attempts - 1) break;
+      await wait(200);
+    }
     if (!res?.ok) return null;
+    const resolvedWid = res.reason === "no_window" ? 0 : (res.window_id || windowId || 0);
     const info = {
       pid,
       mode: res.mode ?? (res.parked ? "virtual" : "window"),
-      window_id: res.window_id || windowId || 0,
+      window_id: resolvedWid,
       parked: res.parked === true,
       virtual_display_id: res.virtual_display_id || 0,
       virtual_bounds: res.virtual_bounds ?? null,
@@ -423,6 +468,7 @@ export function create({ exec }) {
       ...(res.reason ? { reason: res.reason } : {}),
     };
     state.container = info;
+    containerAgentGen = sharedAgentGen;
     if (!exec.persistentInputOwner && link.windowStream && info.window_id > 0) {
       const streamRes = await link.request("stream_attach", { window_id: info.window_id, pid }, 6_000).catch(() => null);
       if (streamRes && !streamRes.ok && nativeErrorCode(streamRes.error) === "sharing_stopped") {
@@ -440,6 +486,7 @@ export function create({ exec }) {
   }
 
   async function unparkContainer({ keepDisplay = false, force = true } = {}) {
+    syncContainerGeneration();
     const pid = state.container?.pid ?? state.inputApp?.pid ?? 0;
     const windowId = state.container?.window_id ?? 0;
     if (!sharedAgent?.alive || !sharedAgent?.container || (!pid && !windowId)) {
@@ -456,9 +503,14 @@ export function create({ exec }) {
       keep_display: keepDisplay,
     }, 6_000).catch(() => null);
     const restoredList = Array.isArray(res?.restored) ? res.restored : [];
+    const itemStillParked = (r) => {
+      if (typeof r?.kept === "boolean") return r.kept === true;
+      if (typeof r?.removed === "boolean") return r.removed === false;
+      return r?.restored === false;
+    };
     const stillParked = res?.virtual_display_active === true && (
       restoredList.length > 0
-        ? restoredList.every((r) => r.restored === false)
+        ? restoredList.some(itemStillParked)
         : !keepDisplay && state.container?.parked === true
     );
     if (state.container && !stillParked) {
@@ -467,11 +519,13 @@ export function create({ exec }) {
     return { unparked: !stillParked, stillParked, restored: restoredList };
   }
 
-  async function detachContainer() {
+  async function detachContainer({ keepDisplay = false } = {}) {
+    syncContainerGeneration();
     const c = state.container;
     const streamWid = state.residentStreamWindowId;
     state.container = null;
     state.residentStreamWindowId = null;
+    containerAgentGen = 0;
     if (sharedAgent?.alive && sharedAgent?.container) {
       if (streamWid) {
         await sharedAgent.request("stream_detach", { window_id: streamWid }, 4_000).catch(() => {});
@@ -481,12 +535,14 @@ export function create({ exec }) {
           ...(c.pid ? { pid: c.pid } : {}),
           ...(c.window_id ? { window_id: c.window_id } : {}),
           owner_id: ownerId,
+          ...(keepDisplay ? { keep_display: true } : {}),
         }, 6_000).catch(() => {});
       }
     }
   }
 
   async function liveFrame({ max_dimension = 960 } = {}) {
+    syncContainerGeneration();
     await checkAgentSharingRevoked();
     if (state.inputApp) assertBoundNotDenied("window_info", { app_ref: state.inputApp });
     const base = {
@@ -500,23 +556,69 @@ export function create({ exec }) {
       mode: state.foregroundInput ? "foreground" : "background",
       pointer: null,
     };
+    const exitedReply = async () => {
+      await withSignal(null, () => detachContainer()).catch(() => {});
+      state.inputApp = null;
+      state.foregroundInput = false;
+      state.heldDrag = null;
+      return { ...base, target: null, container: null, parked: false, virtual_display_id: 0, streaming: false, target_exited: true };
+    };
+    const checkTargetAlive = async () => {
+      if (!state.inputApp?.pid) return true;
+      try {
+        const info = await native("app_info", { app_ref: { pid: state.inputApp.pid }, activate: false });
+        if (info && info.found === false) return false;
+        return true;
+      } catch (err) {
+        if (err?.code === "app_not_found") return false;
+        if (err?.code === "screen_locked" || err?.code === "screen_recording_missing" || err?.code === "sharing_stopped") throw err;
+        return true;
+      }
+    };
+    const liveErrorCode = (errStr) => {
+      const s = String(errStr ?? "");
+      if (s === "screen_locked" || /^screen_locked:/i.test(s)) return "screen_locked";
+      if (s === "screen_recording_missing" || /^screen_recording_missing:/i.test(s) || /screen recording permission/i.test(s)) return "screen_recording_missing";
+      return nativeErrorCode(s);
+    };
     if (!state.container?.window_id && !state.residentStreamWindowId && !state.inputApp) return base;
     const link = await agent();
     if (!link?.streamFrame) return base;
     let wid = state.container?.window_id || state.residentStreamWindowId || 0;
     if (!wid && state.inputApp) {
-      const win = await native("window_info", { app_ref: state.inputApp, allow_off_space: true }).catch(() => null);
+      const prefWid = preferredWindowIdFor(state.inputApp);
+      let win = null;
+      try {
+        win = await native("window_info", { app_ref: state.inputApp, ...(prefWid ? { preferred_window_id: prefWid } : {}), allow_off_space: true });
+      } catch (err) {
+        if (err?.code === "app_not_found") return exitedReply();
+        if (err?.code === "screen_locked" || err?.code === "screen_recording_missing" || err?.code === "sharing_stopped") throw err;
+        win = null;
+      }
       if (win?.window_id > 0) wid = win.window_id;
     }
-    if (!wid) return base;
+    if (!wid) {
+      if (state.inputApp && !(await checkTargetAlive())) return exitedReply();
+      return base;
+    }
     const maxDim = Number.isInteger(max_dimension) ? Math.min(1280, Math.max(256, max_dimension)) : 960;
     const res = await link.request("stream_frame", { window_id: wid, max_dimension: maxDim }, 4_000).catch(() => null);
-    if (res && !res.ok && nativeErrorCode(res.error) === "sharing_stopped") {
-      latchSharingStopped(res.error);
-      await withSignal(null, () => detachContainer()).catch(() => {});
-      throw Object.assign(new ExecError(res.error), { code: "sharing_stopped" });
+    if (res && !res.ok) {
+      const errCode = liveErrorCode(res.error);
+      if (errCode === "sharing_stopped") {
+        latchSharingStopped(res.error);
+        await withSignal(null, () => detachContainer()).catch(() => {});
+        throw Object.assign(new ExecError(res.error), { code: "sharing_stopped" });
+      }
+      if (errCode === "screen_locked" || errCode === "screen_recording_missing") {
+        throw Object.assign(new ExecError(res.error || errCode), { code: errCode });
+      }
+      if (errCode === "app_not_found") return exitedReply();
     }
-    if (!res?.ok || !res.data) return base;
+    if (!res?.ok || !res.data) {
+      if (state.inputApp && !(await checkTargetAlive())) return exitedReply();
+      return base;
+    }
     const liveParked = res.parked === true;
     const liveVdisp = liveParked ? (res.virtual_display_id || 0) : 0;
     if (state.container && state.container.window_id === (res.window_id || wid)) {
@@ -695,9 +797,10 @@ export function create({ exec }) {
     const armed = guarded ? await link?.request("arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds }) : null;
     let r;
     try {
+      const wantsYield = effectiveForeground || opts.activate_if_needed === true || tool === "hid_pointer" || (tool === "app_info" && safeArgs.activate === true);
       const input = {
         ...safeArgs,
-        ...currentYieldArgs(),
+        ...currentYieldArgs(wantsYield),
         ...(agentPointer ? { agent_pointer: agentPointer } : {}),
         input_app_ref: state.inputApp,
         foreground_input: effectiveForeground,
@@ -774,9 +877,10 @@ export function create({ exec }) {
       await (await agent())?.request("intent");
     }
     try {
+      const wantsYield = effectiveForeground || opts.activate_if_needed === true;
       const input = {
         ...safeArgs,
-        ...currentYieldArgs(),
+        ...currentYieldArgs(wantsYield),
         input_app_ref: state.inputApp,
         foreground_input: effectiveForeground,
         ...(opts.activate_if_needed ? { activate_if_needed: true } : {}),
@@ -804,7 +908,8 @@ export function create({ exec }) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const temp = previewPath(owner, "next.png"), file = previewPath(owner, "png");
       try {
-        const win = await native("window_info", { app_ref: state.inputApp });
+        const prefWid = preferredWindowIdFor(state.inputApp);
+        const win = await native("window_info", { app_ref: state.inputApp, ...(prefWid ? { preferred_window_id: prefWid } : {}) });
         if (!current()) return { enabled: false };
         await captureWindowFile(win.window_id, temp);
         if (!current()) return { enabled: false };
@@ -874,6 +979,15 @@ export function create({ exec }) {
   }
 
   async function hidPointer(steps, extra = {}) {
+    syncContainerGeneration();
+    const vb = state.container?.virtual_bounds;
+    const targetsVirtual = Boolean(vb && steps.some((s) => pointInRect(s?.x, s?.y, vb)));
+    if ((state.container?.parked === true || targetsVirtual) && !state.foregroundInput) {
+      throw Object.assign(new ExecError("HID pointer input is refused on a parked container window or virtual display; unpark the window or use open_application with activate:true."), { code: "background_focus_required" });
+    }
+    if (targetsVirtual) {
+      throw Object.assign(new ExecError("HID pointer input cannot target virtual display coordinates; unpark the window first."), { code: "background_focus_required" });
+    }
     if (extra.activate && state.inputApp) {
       await native("app_info", { app_ref: state.inputApp, activate: true });
     }
@@ -983,8 +1097,8 @@ export function create({ exec }) {
 
   /**
    * Coordinate pointer click. A single click on a bound app first tries
-   * accessibility hit-testing, then window-routed delivery, and falls back to
-   * HID pointer delivery in standard mode unless strategy="a11y" fails closed.
+   * accessibility hit-testing, then window-routed delivery; foreground HID
+   * fallback requires foreground mode (activate:true) or explicit takeover.
    */
   async function pointerClick(button, x, y, clicks, strategy = "auto", target) {
     assertInScreen(x, y);
@@ -1089,7 +1203,8 @@ export function create({ exec }) {
     const disp = display ?? state.activeDisplay;
     // An explicit app reference resolves first and alone: nothing may run
     // before it and redirect the capture to another target.
-    const window = app_ref !== undefined ? await native("window_info", { app_ref, window_id, allow_off_space: true }) : null;
+    const prefWid = window_id == null ? preferredWindowIdFor(app_ref) : undefined;
+    const window = app_ref !== undefined ? await native("window_info", { app_ref, window_id, ...(prefWid ? { preferred_window_id: prefWid } : {}), allow_off_space: true }) : null;
     if (window && region) throw new ExecError("choose app_ref or region, not both");
     // On the display path, resolve displays before capturing so an unknown
     // index is a clean error instead of a raster silently labelled with another
@@ -1132,7 +1247,7 @@ export function create({ exec }) {
     const scale = d?.scale ?? 1;
     const raster = {
       file,
-      ...(window ? { app_ref, window_index: window_id ?? 0, observed_window: { id: window.window_id, pid: window.pid ?? state.inputApp?.pid, frame: window.points } } : {}),
+      ...(window ? { app_ref, window_index: Number.isInteger(window.window_index) ? window.window_index : (window_id ?? 0), observed_window: { id: window.window_id, pid: window.pid ?? state.inputApp?.pid, frame: window.points } } : {}),
       ...(capture ? { capture_route: capture.route } : {}),
       ...(window?.off_space ? { off_space: true, note: "This window is on another Space; it was captured without switching Spaces. Coordinates on it are refused (window_off_space)." } : {}),
       bytes: stat.size,
@@ -1210,9 +1325,12 @@ export function create({ exec }) {
     // start through the same window_info the AX path uses, so a background
     // window records behind the user's work. The rect is fixed at start —
     // it does not track later moves or resizes.
+    if (app_ref === undefined && display === undefined && region === undefined) app_ref = state.inputApp ?? undefined;
     let window = null;
     if (app_ref !== undefined || window_id != null) {
-      window = await native("window_info", { app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref, window_id });
+      const resolvedRef = app_ref === undefined ? state.inputApp ?? undefined : app_ref;
+      const prefWid = window_id == null ? preferredWindowIdFor(resolvedRef) : undefined;
+      window = await native("window_info", { app_ref: resolvedRef, window_id, ...(prefWid ? { preferred_window_id: prefWid } : {}) });
       if (!window?.points || !(window.points.w > 0) || !(window.points.h > 0)) throw new ExecError("the selected application has no capturable window — call list_windows");
       if (region) throw new ExecError("choose app_ref or region, not both");
       region = [window.points.x, window.points.y, window.points.w, window.points.h];
@@ -1350,8 +1468,10 @@ export function create({ exec }) {
 
   async function openApplication({ name, bundle_id: bid, pid, url: urlArg, activate = false } = {}) {
     await checkAgentSharingRevoked();
+    syncContainerGeneration();
     if (!name && !bid && !pid) throw new ExecError("open_application needs name, bundle_id or pid");
-    if (state.container) await detachContainer().catch(() => {});
+    const prevContainer = state.container;
+    const prevAgentGen = containerAgentGen;
     // Failed selection must not leave an earlier app armed for foreground
     // input, nor a buffered drag aimed at the previous binding.
     state.foregroundInput = false;
@@ -1365,76 +1485,114 @@ export function create({ exec }) {
     let p;
     let launched = false;
     let link = null, armed = null, firstWindow;
-    // Binding an already-running app must not ask LaunchServices to reopen
-    // it: reopen can raise windows even with open -g on some applications.
-    let running;
-    try { running = await native("app_info", { app_ref: find, activate: urlArg ? false : activate }); }
-    catch (error) {
-      if (!error.message.includes("application not found")) throw error;
-    }
-    if (!urlArg) p = running;
-    if (!p?.found) {
-      if (!name && !bid) throw Object.assign(new ExecError(`no running application with pid ${pid}; call list_apps for the current processes`), { code: "app_not_found" });
-      const args = [];
-      if (urlArg) args.push(urlArg);
-      if (bid) args.unshift("-b", bid); else args.unshift("-a", name);
-      if (!activate) args.unshift("-g");
-      link = await agent();
-      if (activate) await link?.request("intent");
-      else armed = await link?.request("arm", { target_pid: 0, awake_s: awakeSeconds });
-      const r = await runL("open", args, { timeoutMs: 25_000 });
-      if (r.code !== 0 && armed?.ok) link.request("settle", { action: armed.action, report_ms: 0 }).catch(() => {});
-      if (r.code !== 0) {
-        const stderr = (r.stderr ?? "").trim();
-        // A name or bundle id that resolves nowhere is a stable refusal code,
-        // not a generic opener failure — agents branch on the code.
-        const code = /Unable to find application|failed while trying to determine the application/i.test(stderr)
-          ? "app_not_found" : undefined;
-        throw Object.assign(new ExecError(`open failed: ${stderr.slice(0, 200)}`), { code });
+    try {
+      // Binding an already-running app must not ask LaunchServices to reopen
+      // it: reopen can raise windows even with open -g on some applications.
+      let running;
+      const probeOnly = Boolean(urlArg || (activate && (prevContainer?.parked === true || (sharedAgent?.alive && sharedAgent?.container))));
+      try { running = await native("app_info", { app_ref: find, activate: probeOnly ? false : activate }); }
+      catch (error) {
+        if (!error.message.includes("application not found")) throw error;
       }
-      launched = !running?.found;
-      if (link) {
-        const deadline = Date.now() + 10_000;
-        for (;;) {
-          try { p = await native("app_info", { app_ref: find, activate: false }); }
-          catch (error) { if (!error.message.includes("application not found")) throw error; }
-          if (p?.found || Date.now() >= deadline) break;
-          await wait(150);
+      if (!urlArg) p = running;
+      if (p?.found && activate && probeOnly) {
+        if (prevContainer && prevContainer.pid === p.pid) {
+          await detachContainer().catch(() => {});
+        } else if (sharedAgent?.alive && sharedAgent?.container) {
+          await sharedAgent.request("container_unpark", { pid: p.pid, owner_id: ownerId, force: true }, 6_000).catch(() => {});
         }
-        if (armed?.ok) {
-          const settled = await link.request("settle", { action: armed.action, report_ms: p?.found ? settleMs : 0, ...(p?.found ? { target_pid: p.pid } : {}) }, settleMs + 2000);
-          callChanges.getStore()?.push(windowChanges(armed, settled));
+        p = await native("app_info", { app_ref: { pid: p.pid }, activate: true });
+      }
+      if (!p?.found) {
+        if (!name && !bid) throw Object.assign(new ExecError(`no running application with pid ${pid}; call list_apps for the current processes`), { code: "app_not_found" });
+        const args = [];
+        if (urlArg) args.push(urlArg);
+        if (bid) args.unshift("-b", bid); else args.unshift("-a", name);
+        if (!activate) args.unshift("-g");
+        link = await agent();
+        if (activate) await link?.request("intent");
+        else armed = await link?.request("arm", { target_pid: 0, awake_s: awakeSeconds });
+        const r = await runL("open", args, { timeoutMs: 25_000 });
+        if (r.code !== 0 && armed?.ok) link.request("settle", { action: armed.action, report_ms: 0 }).catch(() => {});
+        if (r.code !== 0) {
+          const stderr = (r.stderr ?? "").trim();
+          // A name or bundle id that resolves nowhere is a stable refusal code,
+          // not a generic opener failure — agents branch on the code.
+          const code = /Unable to find application|failed while trying to determine the application/i.test(stderr)
+            ? "app_not_found" : undefined;
+          throw Object.assign(new ExecError(`open failed: ${stderr.slice(0, 200)}`), { code });
         }
-        if (!p?.found) throw Object.assign(new ExecError(`${find.name ?? find.bundle_id} did not start within 10 s of launching`), { code: "app_not_found" });
-        const shown = await link.request("wait_window", { pid: p.pid, timeout_ms: Math.max(500, deadline - Date.now()) }, 12_000);
-        firstWindow = shown?.window ? { window_id: shown.window.window_id, title: shown.window.title || null } : null;
-        p = await native("app_info", { app_ref: find, activate });
+        launched = !running?.found;
+        if (link) {
+          const deadline = Date.now() + 10_000;
+          for (;;) {
+            try { p = await native("app_info", { app_ref: find, activate: false }); }
+            catch (error) { if (!error.message.includes("application not found")) throw error; }
+            if (p?.found || Date.now() >= deadline) break;
+            await wait(150);
+          }
+          if (armed?.ok) {
+            const settled = await link.request("settle", { action: armed.action, report_ms: p?.found ? settleMs : 0, ...(p?.found ? { target_pid: p.pid } : {}) }, settleMs + 2000);
+            callChanges.getStore()?.push(windowChanges(armed, settled));
+          }
+          if (!p?.found) throw Object.assign(new ExecError(`${find.name ?? find.bundle_id} did not start within 10 s of launching`), { code: "app_not_found" });
+          const shown = await link.request("wait_window", { pid: p.pid, timeout_ms: Math.max(500, deadline - Date.now()) }, 12_000);
+          firstWindow = shown?.window ? { window_id: shown.window.window_id, title: shown.window.title || null } : null;
+          if (activate && sharedAgent?.alive && sharedAgent?.container) {
+            await sharedAgent.request("container_unpark", { pid: p.pid, owner_id: ownerId, force: true }, 6_000).catch(() => {});
+          }
+          p = await native("app_info", { app_ref: { pid: p.pid }, activate });
+        } else {
+          await new Promise((res) => setTimeout(res, 600));
+          p = await native("app_info", { app_ref: find, activate });
+        }
+      }
+      if (activate && p?.frontmost === false) throw Object.assign(new ExecError("The selected application did not become frontmost; no input mode was enabled. Continue with background control or wait for the user."), { code: "activation_not_confirmed" });
+      if (p?.bundle_id === "net.codewhale.computer-use") throw Object.assign(new ExecError("The Computer Use setup and safety controls belong to the user and cannot be operated by this plugin."), { code: "protected_application" });
+      assertNotPrompt(p);
+      const mode = containerMode();
+      const sameParked = !activate
+        && prevContainer?.parked === true
+        && prevContainer.pid === p.pid
+        && prevContainer.window_id > 0
+        && mode === "virtual"
+        && sharedAgent?.alive
+        && prevAgentGen === sharedAgentGen;
+      // A bare executable has no bundle id; carrying an empty one would make the
+      // identity unmatchable.
+      state.inputApp = { pid: p.pid, ...(p.bundle_id ? { bundle_id: p.bundle_id } : {}), ...(p.name ? { name: p.name } : {}) };
+      state.foregroundInput = !!activate;
+      let container = null;
+      if (activate) {
+        if (state.container) await detachContainer().catch(() => {});
+      } else if (sameParked) {
+        container = state.container;
       } else {
-        await new Promise((res) => setTimeout(res, 600));
-        p = await native("app_info", { app_ref: find, activate });
+        const keepDisplay = mode === "virtual" && prevContainer?.parked === true && prevContainer.pid !== p.pid;
+        if (state.container) await detachContainer({ keepDisplay }).catch(() => {});
+        container = await attachContainer(p.pid, {
+          windowId: firstWindow?.window_id ?? 0,
+          allowVirtual: true,
+          retryNoWindow: Boolean(running?.found && !launched),
+        }).catch((err) => {
+          if (err?.code === "sharing_stopped") throw err;
+          return null;
+        });
       }
+      if (currentSignal()?.aborted) {
+        await withSignal(null, () => rollbackBinding());
+        throw Object.assign(new ExecError("computer request cancelled"), { code: "cancelled" });
+      }
+      if (state.previewEnabled) {
+        previewActiveAt = Date.now();
+        updatePreview(true).catch(() => {});
+      }
+      return { launched, ...(firstWindow !== undefined ? { first_window: firstWindow } : {}), activate, keyboard_delivery: activate ? "foreground-guarded" : "process", input_scope: activate ? "shared-desktop" : "application", shared_pointer: false, pointer_route: "pid-routed", isolated_desktop: container?.parked === true, ...(container ? { container } : {}), url: urlArg ?? null, resolved: p?.found ? { name: p.name, pid: p.pid, bundle_id: p.bundle_id, frontmost: p.frontmost } : null,
+        ...(Number.isFinite(p?.yield_ms) && p.yield_ms > 0 ? { yield_ms: p.yield_ms } : {}) };
+    } catch (error) {
+      if (state.container) await withSignal(null, () => detachContainer()).catch(() => {});
+      throw error;
     }
-    if (activate && p?.frontmost === false) throw Object.assign(new ExecError("The selected application did not become frontmost; no input mode was enabled. Continue with background control or wait for the user."), { code: "activation_not_confirmed" });
-    if (p?.bundle_id === "net.codewhale.computer-use") throw Object.assign(new ExecError("The Computer Use setup and safety controls belong to the user and cannot be operated by this plugin."), { code: "protected_application" });
-    assertNotPrompt(p);
-    // A bare executable has no bundle id; carrying an empty one would make the
-    // identity unmatchable.
-    state.inputApp = { pid: p.pid, ...(p.bundle_id ? { bundle_id: p.bundle_id } : {}), ...(p.name ? { name: p.name } : {}) };
-    state.foregroundInput = !!activate;
-    const container = !activate ? await attachContainer(p.pid, { windowId: firstWindow?.window_id ?? 0, allowVirtual: true }).catch((err) => {
-      if (err?.code === "sharing_stopped") throw err;
-      return null;
-    }) : null;
-    if (currentSignal()?.aborted) {
-      await withSignal(null, () => rollbackBinding());
-      throw Object.assign(new ExecError("computer request cancelled"), { code: "cancelled" });
-    }
-    if (state.previewEnabled) {
-      previewActiveAt = Date.now();
-      updatePreview(true).catch(() => {});
-    }
-    return { launched, ...(firstWindow !== undefined ? { first_window: firstWindow } : {}), activate, keyboard_delivery: activate ? "foreground-guarded" : "process", input_scope: activate ? "shared-desktop" : "application", shared_pointer: false, pointer_route: "pid-routed", isolated_desktop: container?.parked === true, ...(container ? { container } : {}), url: urlArg ?? null, resolved: p?.found ? { name: p.name, pid: p.pid, bundle_id: p.bundle_id, frontmost: p.frontmost } : null,
-      ...(Number.isFinite(p?.yield_ms) && p.yield_ms > 0 ? { yield_ms: p.yield_ms } : {}) };
   }
 
   async function invokeMenu(menuPath) {
@@ -1525,14 +1683,33 @@ export function create({ exec }) {
     },
     list_apps: listApps,
     set_window_frame: async ({ app_ref, window_id, frame } = {}) => {
+      syncContainerGeneration();
       if (!frame || !Number.isFinite(frame.x) || !Number.isFinite(frame.y) || !Number.isFinite(frame.w) || !Number.isFinite(frame.h) || frame.w <= 0 || frame.h <= 0) {
         throw Object.assign(new ExecError("set_window_frame needs frame {x,y,w,h} with positive w/h"), { code: "bad_args" });
       }
       if (!Number.isSafeInteger(window_id) || window_id < 0) {
         throw Object.assign(new ExecError("set_window_frame needs window_id (a non-negative window index from list_windows)"), { code: "bad_args" });
       }
-      const r = await native("set_window_frame", { app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref, window_id, frame });
-      return { ...r, verified: r?.verified === true, note: r?.note ?? "the after frame is the app's own readback; cross-check with list_windows before relying on it" };
+      const targetAppRef = app_ref === undefined ? state.inputApp ?? undefined : app_ref;
+      let effectiveFrame = frame;
+      let clampedToContainer = false;
+      const vb = state.container?.parked === true ? state.container.virtual_bounds : null;
+      if (vb && matchesContainerPid(targetAppRef) && Number.isFinite(vb.x) && Number.isFinite(vb.y) && vb.w > 0 && vb.h > 0) {
+        const w = Math.min(frame.w, vb.w);
+        const h = Math.min(frame.h, vb.h);
+        const insideVirtual = frame.x >= vb.x && frame.x < vb.x + vb.w && frame.y >= vb.y && frame.y < vb.y + vb.h;
+        const rawX = insideVirtual ? frame.x : vb.x + Math.max(0, frame.x);
+        const rawY = insideVirtual ? frame.y : vb.y + Math.max(0, frame.y);
+        const x = Math.min(Math.max(rawX, vb.x), vb.x + vb.w - w);
+        const y = Math.min(Math.max(rawY, vb.y), vb.y + vb.h - h);
+        effectiveFrame = { x, y, w, h };
+        clampedToContainer = x !== frame.x || y !== frame.y || w !== frame.w || h !== frame.h;
+      }
+      const r = await native("set_window_frame", { app_ref: targetAppRef, window_id, frame: effectiveFrame });
+      if (clampedToContainer && state.container) {
+        state.container.parked_frame = r?.after ?? effectiveFrame;
+      }
+      return { ...r, ...(clampedToContainer ? { parked_clamped: true } : {}), verified: r?.verified === true, note: r?.note ?? "the after frame is the app's own readback; cross-check with list_windows before relying on it" };
     },
     list_windows: listWindows,
     input_owner: async (query = {}) => {
@@ -1590,7 +1767,7 @@ export function create({ exec }) {
       return t;
     },
     resolve_element: async ({ app_ref, windowIndex, path: pathArr, native_ref, role, label } = {}) => {
-      const r = await native("resolve_element", { app_ref, windowIndex: windowIndex ?? 0, path: pathArr ?? [], native_ref, role, label });
+      const r = await native("resolve_element", { app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref, windowIndex: windowIndex ?? 0, path: pathArr ?? [], native_ref, role, label });
       return { found: !!r?.found, element: r?.element ?? null, reason: r?.reason ?? null };
     },
     preview: async ({ enabled = true } = {}) => {
@@ -1835,15 +2012,36 @@ export function create({ exec }) {
         throw Object.assign(new ExecError("Update Computer Use for literal web text replacement; the installed helper cannot preserve and verify the requested text"), { code: "app_upgrade_required" });
       }
     },
-    focus: ({ target } = {}) => native("focus_element", { target }),
-    get_value: ({ target } = {}) => native("get_value", { target }),
+    focus: ({ target } = {}) => {
+      if (!target || typeof target !== "object") throw new ExecError("focus needs an element target");
+      const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
+      const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
+      if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
+      assertBoundElement(bound);
+      return native("focus_element", { target: bound });
+    },
+    get_value: ({ target } = {}) => {
+      if (!target || typeof target !== "object") throw new ExecError("get_value needs an element target");
+      const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
+      const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
+      if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
+      return native("get_value", { target: bound });
+    },
     select_text: async ({ target, text_range } = {}) => {
       if (target?.type !== "element") throw new ExecError("select_text needs an element target — {type:'element',index} from get_app_state");
-      return native("select_text", { target, text_range });
+      const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
+      const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
+      if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
+      assertBoundElement(bound);
+      return native("select_text", { target: bound, text_range });
     },
     perform_action: async ({ target, action } = {}) => {
       if (target?.type !== "element") throw new ExecError("perform_action needs an element target — {type:'element',index} from get_app_state");
-      return native("perform_action", { target, action });
+      const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
+      const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
+      if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
+      assertBoundElement(bound);
+      return native("perform_action", { target: bound, action });
     },
     invoke_menu: async ({ path: menuPath } = {}) => invokeMenu(menuPath),
     app_script: appScript,
@@ -1858,7 +2056,10 @@ export function create({ exec }) {
     unparkContainer,
     liveFrame,
     rollbackBinding,
-    containerStatus: async () => (sharedAgent?.alive && sharedAgent?.container ? sharedAgent.request("container_status", {}, 4_000) : { ok: true, virtual_display_active: false, parked_windows: [] }),
+    containerStatus: async () => {
+      syncContainerGeneration();
+      return sharedAgent?.alive && sharedAgent?.container ? sharedAgent.request("container_status", {}, 4_000) : { ok: true, virtual_display_active: false, parked_windows: [] };
+    },
     list_sessions: async () => ({
       via: "direct",
       count: 1,
@@ -1873,7 +2074,29 @@ export function create({ exec }) {
     kill_app: async (args = {}) => {
       const { name, bundle_id, pid, force } = args;
       if (!name && !bundle_id && pid == null) throw Object.assign(new ExecError("kill_app needs name, bundle_id or pid"), { code: "bad_args" });
-      return native("kill_app", { name, bundle_id, pid, force: force === true });
+      const res = await native("kill_app", { name, bundle_id, pid, force: force === true });
+      syncContainerGeneration();
+      const killedPid = Number.isInteger(res?.pid) ? res.pid : (Number.isInteger(pid) ? pid : null);
+      const killedBundle = typeof (res?.bundle_id ?? bundle_id) === "string" ? String(res?.bundle_id ?? bundle_id).trim().toLowerCase() : null;
+      const killedName = typeof (res?.name ?? name) === "string" ? String(res?.name ?? name).trim().replace(/\.app$/i, "").toLowerCase() : null;
+      const matchesRef = (ref) => {
+        if (!ref) return false;
+        if (killedPid != null) return ref.pid === killedPid;
+        if (killedBundle && String(ref.bundle_id ?? "").trim().toLowerCase() === killedBundle) return true;
+        if (killedName && String(ref.name ?? "").trim().replace(/\.app$/i, "").toLowerCase() === killedName) return true;
+        return false;
+      };
+      const matchesInput = matchesRef(state.inputApp);
+      const matchesContainer = Boolean(state.container && (killedPid != null ? state.container.pid === killedPid : matchesInput));
+      if (matchesInput || matchesContainer) {
+        await withSignal(null, () => detachContainer()).catch(() => {});
+        if (matchesInput) {
+          state.inputApp = null;
+          state.foregroundInput = false;
+          state.heldDrag = null;
+        }
+      }
+      return res;
     },
     browser_start: browser.start,
     browser_status: browser.status,
@@ -1886,8 +2109,10 @@ export function create({ exec }) {
     browser_wait: browser.wait,
     browser_screenshot: browser.screenshot,
     browser_stop: browser.stop,
-    // A held drag is buffered, not held on any real button: nothing to release.
-    releaseInput: async () => { state.heldDrag = null; },
+    releaseInput: async () => {
+      state.heldDrag = null;
+      stopPreviewLoop();
+    },
   };
   for (const [name, fn] of Object.entries(api)) {
     if (typeof fn !== "function") continue;

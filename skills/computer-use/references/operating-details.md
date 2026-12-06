@@ -277,19 +277,22 @@ semantics do not make an unverified input safe to replay.
 - macOS: you can either bind a specific app with `open_application {name}` for
   background-first control, or act directly on the desktop (`screenshot` →
   `click` / `type` / `key`) without pre-binding.
-  - **Background-first with automatic fallback:** When an app is bound, element
-    actions, accessibility text, and window-routed pointer/key events try silent
-    background delivery first so the user keeps their focus. If background
-    delivery is unavailable for that toolkit or window (`pointer_reading_toolkit`,
-    `chromium_pointer_unavailable`, `key_window_unconfirmed`, `text_focus_unconfirmed`,
-    `window_off_space`, or non-AX-pressable elements), standard mode automatically
-    falls back to standard foreground CGEvent / element-center input and reports
-    `strategy:"hid-fallback"` or `keyboard_delivery:"foreground-fallback"` with
-    `fallback_from` (honoring `foreground_denied`, `app_denied`, and strict mode).
-  - **Strict mode (`CODEWHALE_CU_APPROVAL=strict`):** Disables automatic
-    foreground fallback, keeps background-only refusals (`background_focus_required`,
-    `pointer_reading_toolkit`, `key_window_unconfirmed`), and enables hardware-input
-    yielding (`user_busy`).
+  - **Background-first, never-takeover default:** When an app is bound (or auto-bound
+    from a coordinate click), element actions, accessibility text, and window-routed
+    pointer/key events run silently in the background so the user keeps their pointer
+    and foreground focus. If background delivery is unavailable for that toolkit or
+    window (`pointer_reading_toolkit`, `chromium_pointer_unavailable`,
+    `key_window_unconfirmed`, `text_focus_unconfirmed`, `window_off_space`), the plugin
+    refuses rather than stealing focus or warping the user's cursor. Foreground
+    CGEvent / HID fallback (`strategy:"hid-fallback"` or
+    `keyboard_delivery:"foreground-fallback"` with `fallback_from`) only runs when
+    foreground mode is explicitly enabled via `open_application {activate:true}` (or
+    `CODEWHALE_CU_ALLOW_TAKEOVER=1` on an unparked window), honoring
+    `foreground_denied`, `app_denied`, `yield_gap_ms`, and strict mode.
+  - **Strict mode (`CODEWHALE_CU_APPROVAL=strict`):** Disables foreground fallback
+    even with `CODEWHALE_CU_ALLOW_TAKEOVER=1`, keeps background-only refusals
+    (`background_focus_required`, `pointer_reading_toolkit`, `key_window_unconfirmed`),
+    and enforces hardware-input yielding (`user_busy`) on every action.
   - **Modal sheets and virtualized rows:** An accessibility press refuses to
     cross a modal sheet (`window_blocked_by_modal_sheet`) and refuses collapsed
     zero-size rows (`degenerate_frame`) without falling back to raw coordinates.

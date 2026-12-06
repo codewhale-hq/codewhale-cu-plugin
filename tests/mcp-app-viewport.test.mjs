@@ -115,15 +115,20 @@ test("preview empty-args launch, structuredContent, non-blocking ui_live_frame, 
   assert.equal(shot.result.structuredContent?.pixels?.w, 1600);
   assert.equal(Object.hasOwn(shot.result.structuredContent, "data_url"), false);
 
-  const waitPromise = s.rpc("tools/call", { name: "wait", arguments: { seconds: 0.5 } });
+  let waitResolved = false;
   const t0 = Date.now();
+  const waitPromise = s.rpc("tools/call", { name: "wait", arguments: { seconds: 0.8 } }).then((res) => {
+    waitResolved = true;
+    return { res, waitMs: Date.now() - t0 };
+  });
   const frameRes = await s.rpc("tools/call", { name: "ui_live_frame", arguments: { max_dimension: 640 } });
   const frameMs = Date.now() - t0;
-  assert.ok(frameMs < 400, `ui_live_frame should bypass dispatch queue, took ${frameMs}ms`);
+  assert.equal(waitResolved, false, `ui_live_frame should finish before queued wait resolves (${frameMs}ms)`);
   assert.equal(frameRes.result.isError, undefined);
   assert.match(frameRes.result.structuredContent?.data_url ?? "", /^data:image\/(png|jpeg);base64,/);
   assert.equal(frameRes.result.structuredContent?.source, "last-raster");
-  await waitPromise;
+  const { waitMs } = await waitPromise;
+  assert.ok(frameMs < waitMs, `ui_live_frame (${frameMs}ms) should bypass queued wait (${waitMs}ms)`);
 
   const unknownFrame = await s.rpc("tools/call", { name: "ui_live_frame", arguments: { computer: "ghost" } });
   assert.equal(unknownFrame.error, undefined);
@@ -165,11 +170,19 @@ test("ui_control stop stays allowed while a native approval dialog is open", (t)
   assert.equal(prompt.refusal("ui_control", { action: "unpark" })?.code, "consent_pending");
 });
 
-test("capability grants enforce pixel permission for ui_live_frame and movement permission for ui_control unpark", async (t) => {
-  const launchOnly = await startServer(t, { CODEWHALE_CU_GRANT: "open_application" });
-  const deniedFrame = await launchOnly.rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+test("capability grants enforce viewport permission for ui_live_frame and movement permission for ui_control unpark", async (t) => {
+  const listOnly = await startServer(t, { CODEWHALE_CU_GRANT: "list_apps" });
+  const deniedFrame = await listOnly.rpc("tools/call", { name: "ui_live_frame", arguments: {} });
   assert.equal(deniedFrame.result.isError, true);
   assert.match(deniedFrame.result.content[0].text, /not_granted/);
+
+  const launchOnly = await startServer(t, { CODEWHALE_CU_GRANT: "open_application" });
+  const openFrame = await launchOnly.rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(openFrame.result.isError, undefined);
+
+  const previewOnly = await startServer(t, { CODEWHALE_CU_GRANT: "preview" });
+  const previewFrame = await previewOnly.rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(previewFrame.result.isError, undefined);
 
   const readOnly = await startServer(t, { CODEWHALE_CU_GRANT: "screenshot" });
   const allowedFrame = await readOnly.rpc("tools/call", { name: "ui_live_frame", arguments: {} });

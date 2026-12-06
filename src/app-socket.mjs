@@ -246,6 +246,17 @@ export function appRequest(request, options) { return requestConnection(request,
 // daemon and every socket it owned), the dead lease is dropped so the next
 // request re-opens one instead of failing forever.
 const sessionLeases = new Map();
+const openedSessionIds = new Set();
+const reconnectListeners = new Set();
+let localSessionEpoch = 0;
+
+export function getLocalSessionEpoch() { return localSessionEpoch; }
+export function onAppSessionReconnect(fn) {
+  if (typeof fn !== "function") return () => {};
+  reconnectListeners.add(fn);
+  return () => reconnectListeners.delete(fn);
+}
+
 export function openAppSession(sessionId) {
   if (!sessionLeases.has(sessionId)) {
     // Carry the capability grant to the daemon so a narrowed server cannot
@@ -262,12 +273,13 @@ export function openAppSession(sessionId) {
     const identity = hostIdentity();
     const host = { publicKey: identity.publicKey, label: appHostLabel, persistent: identity.persistent };
     const bridgeToken = process.env.CODEWHALE_CU_BRIDGE_TOKEN?.trim();
+    const replacing = openedSessionIds.has(sessionId);
     const pending = requestConnection({ tool: "open_session", sessionId, host, owner: { pid: process.pid, host_pid: process.ppid }, ...(bridgeToken ? { bridgeToken } : {}), ...(transportGrant ? { grant: [...transportGrant] } : {}) }, { timeoutMs: 3_000, signal: null, keepOpen: true }).then(async ({ reply, socket }) => {
       if (!reply?.ok || typeof reply.leaseToken !== "string") {
         socket.destroy();
         throw Object.assign(new ExecError(reply?.error?.message ?? "Computer session lease was refused"), { code: reply?.error?.code ?? "app_session_closed" });
       }
-      const lease = { token: reply.leaseToken, socket, closed: socket.destroyed, deliberate: false };
+      const lease = { token: reply.leaseToken, socket, closed: socket.destroyed, deliberate: false, epoch: localSessionEpoch };
       socket.once("close", () => {
         lease.closed = true;
         if (sessionLeases.get(sessionId) === pending && !lease.deliberate) sessionLeases.delete(sessionId);
@@ -290,6 +302,15 @@ export function openAppSession(sessionId) {
         socket.destroy();
         throw error;
       }
+      if (replacing) {
+        localSessionEpoch += 1;
+        lease.epoch = localSessionEpoch;
+        for (const fn of reconnectListeners) {
+          try { fn({ sessionId, epoch: localSessionEpoch }); } catch {}
+        }
+      } else {
+        openedSessionIds.add(sessionId);
+      }
       return lease;
     }).catch((error) => {
       // Opening a lease sends no input, so its failure is never
@@ -306,16 +327,42 @@ export function openAppSession(sessionId) {
 
 export async function appSessionRequest(request, options = {}) {
   throwIfAborted(options.signal === undefined ? currentSignal() : options.signal);
-  let lease = await openAppSession(request.sessionId);
+  const sessionId = request.sessionId;
+  const epochBefore = localSessionEpoch;
+  let lease = await openAppSession(sessionId);
   if (lease.closed) {
     if (lease.deliberate) throw Object.assign(new ExecError("Computer session was closed; start a new session to continue"), { code: "app_session_closed" });
     // The fresh lease is on a daemon that holds no input for this session,
     // so nothing the old lease held can replay across the reconnect.
-    lease = await openAppSession(request.sessionId);
+    if (sessionLeases.get(sessionId) && (await sessionLeases.get(sessionId).catch(() => null)) === lease) {
+      sessionLeases.delete(sessionId);
+    }
+    lease = await openAppSession(sessionId);
     if (lease.closed) throw Object.assign(new ExecError("Computer session lease could not be re-established with the helper; retry the request"), { code: "app_session_closed" });
   }
-  try { return await appRequest({ ...request, leaseToken: lease.token }, options); }
-  finally { if (request.tool === "close_session") { lease.deliberate = true; lease.socket.destroy(); } }
+  const safeAfterRestart = options.safeAfterRestart instanceof Set ? options.safeAfterRestart : null;
+  if (localSessionEpoch !== epochBefore && safeAfterRestart && !safeAfterRestart.has(request.tool)) {
+    throw Object.assign(new ExecError("the local helper session restarted — rebind with open_application and observe before acting"), { code: "remote_session_restarted" });
+  }
+  try {
+    let reply = await appRequest({ ...request, leaseToken: lease.token }, options);
+    if (reply?.ok === false && reply.error?.code === "session_owner_required" && !lease.deliberate && request.tool !== "close_session") {
+      const current = sessionLeases.get(sessionId);
+      if (current && (await current.catch(() => null)) === lease) {
+        sessionLeases.delete(sessionId);
+      }
+      lease.closed = true;
+      lease.socket.destroy();
+      const preRetryEpoch = localSessionEpoch;
+      lease = await openAppSession(sessionId);
+      if (lease.closed) throw Object.assign(new ExecError("Computer session lease could not be re-established with the helper; retry the request"), { code: "app_session_closed" });
+      if (localSessionEpoch !== preRetryEpoch && safeAfterRestart && !safeAfterRestart.has(request.tool)) {
+        throw Object.assign(new ExecError("the local helper session restarted — rebind with open_application and observe before acting"), { code: "remote_session_restarted" });
+      }
+      reply = await appRequest({ ...request, leaseToken: lease.token }, options);
+    }
+    return reply;
+  } finally { if (request.tool === "close_session") { lease.deliberate = true; lease.socket.destroy(); } }
 }
 
 /** App identity if it is running, else null. Cheap: one connect. */

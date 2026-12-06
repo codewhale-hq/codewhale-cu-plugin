@@ -37,7 +37,7 @@ Prefer `run_actions` for 1–20 known related `{tool,arguments}` steps (`args` i
 - Filter an already returned `elements` array in host code; use `get_app_state {query,role}` for a fresh narrow view.
 - Default summary/compact views omit empty layout groups and report `omitted_containers`. Full views and explicit query/role searches retain them. Original indices and target identities stay in the cache.
 - `wait_for {query|role, exact?, state, timeout?}` — poll until UI appears/disappears.
-- `screenshot {app_ref?|region?|display?, max_dimension?}` — raster geometry and `raster_id` for visual work (default captures scale `max_dimension` to `1568` on macOS/Windows/Linux).
+- `screenshot {app_ref?|region?|display?, window_id?, max_dimension?}` — raster geometry and `raster_id` for visual work (pass `window_id` from `list_windows` on multi-window apps or after `window_not_capturable`; default captures scale `max_dimension` to `1568` on macOS/Windows/Linux).
 - `zoom {region, raster_id}` — crop that parent; returns a new child `raster_id`.
 - `get_value {target}` — read an element's value.
 - `cursor_position` — hardware pointer.
@@ -71,7 +71,7 @@ a raster ID. Browser viewport points use the browser's separate contract.
 - `select_text {target, text_range}` · `focus {target}` · `perform_action {target, action}`
 - `scroll {target, direction, amount?}` · `drag {from_target, to}`
 - `invoke_menu {path:["File","New"]}` — app-level/menu-only commands. For document Save use `key {text:"cmd+s",target}` with its observed window ref; use its close button for Close.
-- `pointer {action, target?}` — move/down/up primitives (background-first with automatic foreground fallback).
+- `pointer {action, target?}` — move/down/up primitives (background window-routed by default; foreground HID requires `open_application {activate:true}`).
 - `app_script {script, language?, timeout?}` — macOS local only: AppleScript
   (default) or JXA through osascript. `result` is stdout; respects the app
   blocklist and macOS Automation permissions (`automation_denied`). Strict mode
@@ -83,7 +83,7 @@ a raster ID. Browser viewport points use the browser's separate contract.
 - `list_apps {installed:true}` — the installed catalog (openable apps, running or not, one subdirectory deep) instead of the running list.
 - `kill_app {name|bundle_id|pid, force?}` — quit an app; refuses an ambiguous name match (pass pid); never the helper itself. Linux: closes the window first; `still_running` means the app refused to quit; `force:true` sends SIGKILL and discards unsaved work.
 - `set_window_frame {app_ref?, window_id, frame:{x,y,w,h}}` — move/resize one window; readbacks report what the app actually did (`verified`, `ax_errors`).
-- `preview {enabled}` — optional floating panel with captured window and agent/user cursors; off by default. Enable only when the user asks to watch.
+- `preview {}` / `preview {enabled}` — `preview {}` opens the live MCP App container viewport pane; `enabled:true|false` toggles the optional macOS floating panel with captured window and agent/user cursors.
 - `computer {action, id?}` — list / switch / register / **spawn** / remove.
   `spawn {id, transport:"docker", image?}` provisions a task-owned disposable
   Linux desktop (registered `owned:true`, becomes active) — the default

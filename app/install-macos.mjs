@@ -65,8 +65,10 @@ export function replaceMacBundle(source, destination, { prepare = () => {}, veri
   assertStandaloneMacBundle(destination);
   const parent = path.dirname(destination);
   fs.mkdirSync(parent, { recursive: true });
-  if (fs.existsSync(destination) && !fs.existsSync(path.join(destination, "Contents", "Resources", "plugin", "app", "daemon.mjs"))) throw new Error("The installation destination contains a different application.");
-  if (fs.existsSync(destination) && fs.lstatSync(destination).isSymbolicLink()) throw new Error("The installation destination must not be a symlink.");
+  let existingStat = null;
+  try { existingStat = fs.lstatSync(destination); } catch (error) { if (error.code !== "ENOENT") throw error; }
+  if (existingStat?.isSymbolicLink()) throw new Error("The installation destination must not be a symlink.");
+  if (existingStat && !fs.existsSync(path.join(destination, "Contents", "Resources", "plugin", "app", "daemon.mjs"))) throw new Error("The installation destination contains a different application.");
   const staging = fs.mkdtempSync(path.join(parent, ".codewhale-cu-update-"));
   const next = path.join(staging, path.basename(destination));
   let backup = null;
@@ -74,7 +76,7 @@ export function replaceMacBundle(source, destination, { prepare = () => {}, veri
     fs.cpSync(source, next, { recursive: true });
     prepare(next);
     verify(next);
-    if (fs.existsSync(destination)) {
+    if (existingStat) {
       const backups = path.join(parent, ".codewhale-cu-backups");
       fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
       backup = path.join(backups, `${Date.now()}-${crypto.randomUUID()}.app`);

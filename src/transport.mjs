@@ -5,7 +5,7 @@
 //           so no tool argument can ever become remote shell syntax)
 //  - hdc:   HarmonyOS device over `hdc` shell / file push-pull
 import { run, runOk, runInputLease, startAgent, ExecError, currentSignal } from "./exec.mjs";
-import { ensureApp, appSessionRequest } from "./app-socket.mjs";
+import { ensureApp, appSessionRequest, getLocalSessionEpoch, onAppSessionReconnect } from "./app-socket.mjs";
 import { sshArgv, sshDestination, sshOptions, validateSshTarget } from "./ssh-args.mjs";
 import { PLATFORMS } from "./registry.mjs";
 import { spawn } from "node:child_process";
@@ -68,6 +68,14 @@ export function localExec() {
  * App executor: the local computer driven through the desktop app's socket.
  * Same `remote()` contract as ssh, but files the app writes are on this disk.
  */
+export { getLocalSessionEpoch as localSessionEpoch, onAppSessionReconnect as onLocalSessionReconnect };
+const APP_SAFE_AFTER_RESTART = new Set([
+  "platform", "probe", "list_displays", "switch_display", "list_apps", "list_windows", "list_sessions",
+  "get_app_state", "resolve_element", "screenshot", "cursor_position", "read_clipboard",
+  "recordingList", "recordingStatus", "open_application", "preview",
+  "ui_live_frame", "unpark_container", "close_session", "release_session_input",
+  "consent_status", "consent_request", "consent_deny", "consent_revoke",
+]);
 export function appExec(app, sessionId = SESSION_ID) {
   return {
     ...localExec(),
@@ -77,7 +85,7 @@ export function appExec(app, sessionId = SESSION_ID) {
     remote(request, opts = {}) {
       if (sessionId === SESSION_ID && appSessionClosed) throw Object.assign(new ExecError("Computer session was closed; start a new MCP session to use the local helper again"), { code: "app_session_closed" });
       usedApp = true;
-      return appSessionRequest({ ...request, sessionId }, { timeoutMs: opts.timeoutMs ?? 30_000 });
+      return appSessionRequest({ ...request, sessionId }, { timeoutMs: opts.timeoutMs ?? 30_000, safeAfterRestart: APP_SAFE_AFTER_RESTART });
     },
   };
 }

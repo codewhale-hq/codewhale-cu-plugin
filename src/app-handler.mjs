@@ -61,8 +61,8 @@ let cleanupPending = false;
 /** Human-facing state contains app identity and action names, never task text. */
 export function controlStatus() {
   return { mode: controlMode, cleanupPending, sessions: [...sessions.entries()]
-    .filter(([, s]) => !s.closed && (s.displayTarget ?? s.target))
-    .map(([key, s]) => ({ sessionId: key.slice(key.indexOf(":") + 1), target: s.displayTarget ?? s.target, mode: s.mode, action: s.action ?? null })) };
+    .filter(([, s]) => !s.closed && (s.target ?? s.displayTarget))
+    .map(([key, s]) => ({ sessionId: key.slice(key.indexOf(":") + 1), target: s.target ?? s.displayTarget, mode: s.mode, action: s.action ?? null })) };
 }
 
 // Called only by the launcher's inherited control channel, never an MCP tool.
@@ -103,6 +103,31 @@ function dropAppWriters(key) {
   for (const [app, writer] of appWriters) if (writer.key === key) appWriters.delete(app);
 }
 
+function conflictingAppWriter(computerId, selfKey, ref) {
+  if (!ref || typeof ref !== "object") return null;
+  const wantPid = Number.isInteger(ref.pid) && ref.pid > 0 ? ref.pid : null;
+  const wantBundle = typeof ref.bundle_id === "string" && ref.bundle_id.trim() ? ref.bundle_id.trim().toLowerCase() : null;
+  const wantName = typeof ref.name === "string" && ref.name.trim() ? ref.name.trim().replace(/\.app$/i, "").toLowerCase() : null;
+  if (wantPid != null) {
+    const writer = appWriters.get(`${computerId}:${wantPid}`);
+    if (writer && writer.key !== selfKey && !inputOwnerIdle(writer.key)) {
+      return sessions.get(writer.key)?.target?.name ?? `pid ${wantPid}`;
+    }
+    return null;
+  }
+  if (!wantBundle && !wantName) return null;
+  for (const [appKey, writer] of appWriters) {
+    if (!appKey.startsWith(`${computerId}:`) || writer.key === selfKey || inputOwnerIdle(writer.key)) continue;
+    const ownerSession = sessions.get(writer.key);
+    const ownerBundle = String(ownerSession?.targetRef?.bundle_id ?? "").trim().toLowerCase();
+    const ownerName = String(ownerSession?.target?.name ?? ownerSession?.targetRef?.name ?? "").trim().replace(/\.app$/i, "").toLowerCase();
+    if ((wantBundle && ownerBundle === wantBundle) || (wantName && ownerName === wantName)) {
+      return ownerSession?.target?.name ?? ref.name ?? ref.bundle_id;
+    }
+  }
+  return null;
+}
+
 /** Cancel this host's work, then release only input held by its backend. */
 export function releaseSessionInput(sessionId, computerId = "local", { close = false } = {}) {
   const key = `${computerId}:${sessionId}`;
@@ -135,17 +160,34 @@ export function unparkSession(sessionId, { force = true } = {}, computerId = "lo
     const instance = backends.get(key);
     const session = sessions.get(key);
     const res = instance?.unparkContainer ? await withSignal(null, () => instance.unparkContainer({ force })) : { unparked: false, restored: [] };
-    if (session?.target && res?.stillParked !== true) {
-      session.target = { ...session.target, parked: false, virtualDisplayId: 0 };
-      if (session.displayTarget?.pid === session.target.pid) {
-        session.displayTarget = { ...session.displayTarget, parked: false, virtualDisplayId: 0 };
+    if (res?.stillParked !== true) {
+      const pids = new Set();
+      const wids = new Set();
+      if (Number.isInteger(session?.target?.pid)) pids.add(session.target.pid);
+      if (Number.isInteger(session?.target?.windowId) && session.target.windowId > 0) wids.add(session.target.windowId);
+      for (const item of Array.isArray(res?.restored) ? res.restored : []) {
+        if (item?.kept === true) continue;
+        if (Number.isInteger(item?.pid) && item.pid > 0) pids.add(item.pid);
+        if (Number.isInteger(item?.window_id) && item.window_id > 0) wids.add(item.window_id);
+      }
+      for (const [sKey, s] of sessions) {
+        if (!sKey.startsWith(`${computerId}:`)) continue;
+        const matches = sKey === key
+          || (s.target && ((Number.isInteger(s.target.pid) && pids.has(s.target.pid)) || (s.target.windowId > 0 && wids.has(s.target.windowId))));
+        if (!matches) continue;
+        if (s.target) {
+          s.target = { ...s.target, parked: false, virtualDisplayId: 0 };
+          if (s.displayTarget?.pid === s.target.pid) {
+            s.displayTarget = { ...s.displayTarget, parked: false, virtualDisplayId: 0 };
+          }
+        }
       }
     }
     return res;
   });
 }
 
-export async function liveFrameSession(sessionId, { max_dimension = 960, signal } = {}, computerId = "local") {
+export async function liveFrameSession(sessionId, { max_dimension = 960, signal, onStateChange } = {}, computerId = "local") {
   const key = `${computerId}:${sessionId}`;
   const session = sessions.get(key);
   const instance = backends.get(key);
@@ -163,6 +205,28 @@ export async function liveFrameSession(sessionId, { max_dimension = 960, signal 
       }
       if (controlMode === "paused") {
         return { ok: true, paused: true, target: session?.target ?? null };
+      }
+      if (frame?.target_exited === true) {
+        if (session) {
+          if (Number.isInteger(session.target?.pid)) appWriters.delete(`${computerId}:${session.target.pid}`);
+          session.target = null;
+          session.targetRef = null;
+          session.displayTarget = null;
+          session.mode = null;
+          onStateChange?.();
+        }
+        return { ...frame, target: null };
+      }
+      if (session?.target && typeof frame?.parked === "boolean") {
+        const nextParked = frame.parked === true;
+        const nextVdisp = nextParked ? (frame.virtual_display_id || 0) : 0;
+        if (Boolean(session.target.parked) !== nextParked || (session.target.virtualDisplayId || 0) !== nextVdisp) {
+          session.target = { ...session.target, parked: nextParked, virtualDisplayId: nextVdisp };
+          if (session.displayTarget?.pid === session.target.pid) {
+            session.displayTarget = { ...session.displayTarget, parked: nextParked, virtualDisplayId: nextVdisp };
+          }
+          onStateChange?.();
+        }
       }
       return { ...frame, ...(session?.target && !frame.target ? { target: session.target } : {}) };
     } catch (error) {
@@ -924,7 +988,11 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       if (backends.has(id)) {
         const colon = id.indexOf(":");
         try { await closeSession(id.slice(colon + 1), id.slice(0, colon)); }
-        catch (err) { return { ok: false, error: { code: "input_release_failed", message: String(err?.message ?? err) } }; }
+        catch (err) {
+          process.stderr.write(`abandoned session cleanup failed (${id}): ${err?.message ?? err}\n`);
+          backends.delete(id);
+          sessions.delete(id);
+        }
       } else sessions.delete(id);
     }
     if ([...sessions.values()].filter((entry) => !entry.closed).length >= 256) return { ok: false, error: { code: "session_limit", message: "Too many active computer sessions; close unused hosts or restart the helper." } };
@@ -964,10 +1032,26 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       }
       if (consentRefusal) return { ok: false, platform: process.platform, tool, error: consentRefusal };
       throwIfAborted();
+      if (tool === "kill_app" || tool === "set_window_frame" || (tool === "open_application" && rawArgs.activate === true)) {
+        const targetRef = tool === "set_window_frame"
+          ? (rawArgs.app_ref ?? session.targetRef ?? session.target)
+          : { pid: rawArgs.pid, bundle_id: rawArgs.bundle_id, name: rawArgs.name };
+        const conflict = conflictingAppWriter(computerId, key, targetRef);
+        if (conflict) {
+          return { ok: false, error: { code: "input_busy", message: `Another computer session is sending input to ${conflict}. Wait for it to finish or work in another app; its claim lapses after ${INPUT_IDLE_MS / 1000} s without a request from that session (list_sessions shows who holds it).` } };
+        }
+      }
       session.action = tool;
-      if (session.target && BOUND_TARGET_TOOLS.has(tool) && !rawArgs.app_ref && !rawArgs.target?.app_ref) session.displayTarget = session.target;
+      if (tool === "open_application") {
+        session.target = null;
+        session.targetRef = null;
+        session.displayTarget = null;
+        session.mode = null;
+        dropAppWriters(key);
+      } else if (session.target && BOUND_TARGET_TOOLS.has(tool) && !rawArgs.app_ref && !rawArgs.target?.app_ref) {
+        session.displayTarget = session.target;
+      }
       onStateChange();
-      if (tool === "open_application") { session.target = null; session.targetRef = null; session.displayTarget = null; session.mode = null; dropAppWriters(key); }
       const holder = heldPointers.get(computerId);
       if (INPUT_MUTATIONS.has(tool) && holder && holder !== key) {
         if (!inputOwnerIdle(holder)) {
@@ -1007,6 +1091,35 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         throw error;
       }
       if (tool === "left_mouse_up" && heldPointers.get(computerId) === key) heldPointers.delete(computerId);
+      if (tool === "kill_app" && data) {
+        const killedPid = Number.isInteger(data.pid) ? data.pid : (Number.isInteger(callArgs.pid) ? callArgs.pid : null);
+        const killedBundle = typeof (data.bundle_id ?? callArgs.bundle_id) === "string" ? String(data.bundle_id ?? callArgs.bundle_id).trim().toLowerCase() : null;
+        const killedName = typeof (data.name ?? callArgs.name) === "string" ? String(data.name ?? callArgs.name).trim().replace(/\.app$/i, "").toLowerCase() : null;
+        const matchesKilled = (t, ref) => {
+          if (!t && !ref) return false;
+          if (killedPid != null) return t?.pid === killedPid || ref?.pid === killedPid;
+          if (killedBundle && String(ref?.bundle_id ?? "").trim().toLowerCase() === killedBundle) return true;
+          if (killedName && String(t?.name ?? ref?.name ?? "").trim().replace(/\.app$/i, "").toLowerCase() === killedName) return true;
+          return false;
+        };
+        let cleared = false;
+        for (const [sKey, s] of sessions) {
+          if (!sKey.startsWith(`${computerId}:`)) continue;
+          if (matchesKilled(s.target, s.targetRef)) {
+            if (Number.isInteger(s.target?.pid)) appWriters.delete(`${computerId}:${s.target.pid}`);
+            s.target = null;
+            s.targetRef = null;
+            s.displayTarget = null;
+            s.mode = null;
+            cleared = true;
+          } else if (matchesKilled(s.displayTarget, null)) {
+            s.displayTarget = null;
+            cleared = true;
+          }
+        }
+        if (killedPid != null) appWriters.delete(`${computerId}:${killedPid}`);
+        if (cleared) onStateChange();
+      }
       if (tool === "open_application" && data?.resolved) {
         const windowId = data.container?.window_id || data.first_window?.window_id || 0;
         const parked = data.container?.parked === true;

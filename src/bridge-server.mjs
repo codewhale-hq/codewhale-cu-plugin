@@ -160,7 +160,7 @@ export function createBridgeServer({
             }
           } else if (!leases.has(req.sessionId) || leases.get(req.sessionId).token !== req.leaseToken) {
             reply = { ok: false, error: { code: "session_owner_required", message: "Computer request needs its live session owner lease." } };
-          } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "zoom"].some((t) => leases.get(req.sessionId).grant.has(t))) && !(req.tool === "unpark_container" && ["open_application", "set_window_frame", "ui_control"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
+          } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "zoom", "open_application", "preview"].some((t) => leases.get(req.sessionId).grant.has(t))) && !(req.tool === "unpark_container" && ["open_application", "set_window_frame", "ui_control"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
             reply = { ok: false, error: { code: "not_granted", message: `this session's capability grant does not include "${req.tool}"` } };
           } else if (req.tool === "consent_status") {
             const lease = leases.get(req.sessionId);
@@ -172,15 +172,21 @@ export function createBridgeServer({
             }));
           } else if (req.tool === "list_sessions") {
             reply = { ok: true, platform: process.platform, tool: req.tool, data: summarizeSessions({ ownerOf: (id) => leases.get(id)?.owner, self: req.sessionId }) };
-          } else if (leases.get(req.sessionId).stopped && !["close_session", "release_session_input", "unpark_container"].includes(req.tool)) {
-            reply = { ok: false, error: { code: "control_stopped", message: "The user stopped this computer session. Start a new task after allowing control." } };
+          } else if (leases.get(req.sessionId).stopped && !["close_session", "release_session_input", "unpark_container", "ui_live_frame"].includes(req.tool)) {
+            const stopReason = leases.get(req.sessionId).stopReason;
+            reply = stopReason === "user_stopped_sharing"
+              ? { ok: false, error: { code: "sharing_stopped", message: "Screen sharing was stopped by the user; parked windows were returned and no input was sent." } }
+              : { ok: false, error: { code: "control_stopped", message: "The user stopped this computer session. Start a new task after allowing control." } };
           } else if (req.tool === "unpark_container") {
             const res = await unparkSession(req.sessionId, { force: false });
             emitStateChange();
             reply = { ok: true, ...res };
           } else if (req.tool === "ui_live_frame") {
             const lease = leases.get(req.sessionId);
-            reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension, signal: AbortSignal.any([controller.signal, lease.controller.signal]) }));
+            reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension, signal: AbortSignal.any([controller.signal, lease.controller.signal]), onStateChange: emitStateChange }));
+            if (lease.stopped && lease.stopReason === "user_stopped_sharing" && reply?.ok && reply.stopped) {
+              reply = { ...reply, error_code: "sharing_stopped" };
+            }
           } else if (["close_session", "release_session_input"].includes(req.tool)) {
             try {
               if (req.tool === "close_session") {
@@ -306,6 +312,27 @@ export function createBridgeServer({
 
   async function resume() {
     await setControlMode("ready");
+    for (const [sid, lease] of leases) {
+      if (lease.stopped) {
+        lease.stopped = false;
+        lease.stopReason = null;
+        lease.controller = new AbortController();
+        reopenSession(sid);
+      }
+    }
+    const next = snapshot();
+    onStateChange(next);
+    return next;
+  }
+
+  async function stopSession(sessionId, reason = null) {
+    const lease = leases.get(sessionId);
+    if (!lease) return snapshot();
+    lease.stopped = true;
+    lease.stopReason = typeof reason === "string" && reason.length ? reason.slice(0, 80) : null;
+    lease.controller.abort();
+    consentController.cancel(sessionId);
+    await closeSession(sessionId).catch(() => {});
     const next = snapshot();
     onStateChange(next);
     return next;
@@ -359,6 +386,7 @@ export function createBridgeServer({
     status: snapshot,
     pause,
     resume,
+    stopSession,
     stopControl,
     revokeAll,
     respondConsent,
