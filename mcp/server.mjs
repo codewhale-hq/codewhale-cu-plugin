@@ -2716,6 +2716,7 @@ function sanitizeKeycap(rawText) {
   const special = SPECIAL_KEYCAPS[main] ?? (fMatch ? `F${fMatch[1]}` : null);
   if (!mods.length) return special;
   if (special) return `${mods.join("")}${special}`;
+  if (!mods.some((m) => m !== "⇧")) return null;
   if (/^[a-z0-9]$/.test(main)) return `${mods.join("")}${main.toUpperCase()}`;
   if (/^[,.\/;'\[\]\\\-=`+]$/.test(main)) return `${mods.join("")}${main}`;
   return null;
@@ -3019,7 +3020,7 @@ async function handleUiLiveFrame(args = {}) {
         if (err?.code === "app_session_closed") {
           const sc = {
             ok: true, stopped: true, paused: false, session_paused: false, daemon_paused: false,
-            container_capable: containerCapable, computer: computer.id, target: currentTarget(),
+            container_capable: containerCapable, container_mode: containerMode, computer: computer.id, target: currentTarget(),
             active_action: null, recent_actions: [], action_seq: actionSeq,
           };
           return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
@@ -3231,6 +3232,10 @@ async function handleUiControl(args = {}) {
     sessionPaused = false;
     const sc = { ok: true, session_paused: false, paused: false, stopped: false };
     return { content: [{ type: "text", text: JSON.stringify(receipt(null, sc)) }], structuredContent: sc };
+  }
+  if (controlStopped && (action === "focus" || action === "park")) {
+    const err = fail(null, "control_stopped", "Computer Use was stopped; start a new session to continue.", { stopped: true, session_paused: false });
+    return { content: [{ type: "text", text: JSON.stringify(err) }], structuredContent: err, isError: true };
   }
   const cid = args.computer ?? activeComputerId;
   let computer = null;

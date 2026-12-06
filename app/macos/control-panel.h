@@ -501,7 +501,9 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   NSString *current=[self.state[@"approval"] isKindOfClass:NSString.class]?self.state[@"approval"]:@"standard";
   NSString *wanted=sender.indexOfSelectedItem==1?@"strict":@"standard";
   if([wanted isEqual:current]) return;
+  self.trustActionError=nil;
   if([wanted isEqual:@"strict"]) {
+    [self renderHosts];
     cuSendJSON(@{@"command":@"set_approval_mode",@"mode":@"strict"});
     return;
   }
@@ -511,13 +513,16 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.approvalAuthContext=context;
   context.localizedFallbackTitle=@"Use Password";
   self.renderedState=nil;
+  [self renderHosts];
   if(self.state) [self render:self.state];
   [context evaluatePolicy:LAPolicyDeviceOwnerAuthentication localizedReason:@"switch Computer Use from Strict mode to Standard mode" reply:^(BOOL success,NSError *error) {
     dispatch_async(dispatch_get_main_queue(),^{
       if(self.approvalAuthContext!=context) { [context release]; return; }
       self.approvalAuthContext=nil;
-      if(success) cuSendJSON(@{@"command":@"set_approval_mode",@"mode":@"standard"});
-      else self.trustActionError=@"Approval mode stayed Strict. Switching to Standard requires Touch ID or your Mac password.";
+      if(success) {
+        self.trustActionError=nil;
+        cuSendJSON(@{@"command":@"set_approval_mode",@"mode":@"standard"});
+      } else self.trustActionError=@"Approval mode stayed Strict. Switching to Standard requires Touch ID or your Mac password.";
       self.renderedState=nil;
       [self renderHosts];
       if(self.state) [self render:self.state];

@@ -1108,6 +1108,7 @@ API_AVAILABLE(macos(14.0))
 - (BOOL)updateWithState:(NSDictionary *)state {
   self.state = state;
   NSDictionary *settings = [state[@"settings"] isKindOfClass:NSDictionary.class] ? state[@"settings"] : nil;
+  BOOL containerModeOff = settings && [settings[@"containerMode"] isKindOfClass:NSString.class] && [settings[@"containerMode"] isEqual:@"off"];
   BOOL nextAutoShow = settings ? cuNumberBool(settings[@"autoShowPreview"]) : NO;
   BOOL nextReduce = settings ? cuNumberBool(settings[@"reduceMotion"]) : NO;
   BOOL prevAutoShow = self.autoShowPreviewPref;
@@ -1116,6 +1117,10 @@ API_AVAILABLE(macos(14.0))
   self.reduceMotionPref = nextReduce;
   self.hasAppliedSettings = YES;
   if(self.videoView) self.videoView.reduceMotionOverride = nextReduce;
+  if(containerModeOff) {
+    [self invalidate];
+    return NO;
+  }
   NSArray *sessions = [state[@"sessions"] isKindOfClass:NSArray.class] ? state[@"sessions"] : nil;
   NSMutableSet *activeIds = [NSMutableSet set];
   for(NSDictionary *candidate in sessions) {

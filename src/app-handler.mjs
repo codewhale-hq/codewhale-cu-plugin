@@ -12,6 +12,7 @@ import { launchRefusal } from "./launch-policy.mjs";
 import * as consent from "./consent.mjs";
 import { stateDir } from "./registry.mjs";
 import { isStrict, unnamedAppCode } from "./approval-mode.mjs";
+import { effectiveContainerMode } from "./settings.mjs";
 import { liveMarker, visible, DECLINED_MESSAGE } from "./native-prompt.mjs";
 
 export const ALLOWED = new Set([
@@ -157,7 +158,7 @@ export function releaseSessionInput(sessionId, computerId = "local", { close = f
 }
 
 function isContainerModeEnabled() {
-  return !["off", "0", "false", "none"].includes(String(process.env.CODEWHALE_CU_CONTAINER ?? "auto").trim().toLowerCase());
+  return effectiveContainerMode() !== "off";
 }
 
 function syncUnparkedSessions(computerId, key, session, res) {

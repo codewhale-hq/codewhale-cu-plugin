@@ -606,6 +606,7 @@ test("rebuilt codewhale-cu universal binary linkage, signature, and native sourc
   assert.match(previewSrc, /Click to bring %@ to front/);
   assert.match(previewSrc, /reduceMotionOverride/);
   assert.match(previewSrc, /autoShowPreviewPref/);
+  assert.match(previewSrc, /containerModeOff/);
   assert.match(previewSrc, /@"chevron\.down"/);
   assert.match(previewSrc, /Hide mini view \(agent keeps running\)/);
   assert.match(previewSrc, /@"stop\.fill"/);

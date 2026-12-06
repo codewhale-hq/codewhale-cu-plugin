@@ -1535,9 +1535,9 @@ body[data-mode="fullscreen"] button.icon-btn {
       serverReduceMotion = data.reduce_motion;
       shell.setAttribute("data-reduced-motion", data.reduce_motion ? "true" : "false");
     }
-    if (data.container_mode === "virtual" || data.container_mode === "window") {
+    if (data.container_mode === "virtual" || data.container_mode === "window" || data.container_mode === "off") {
       containerModeVal = data.container_mode;
-    } else if (data.container && (data.container.mode === "virtual" || data.container.mode === "window")) {
+    } else if (data.container && (data.container.mode === "virtual" || data.container.mode === "window" || data.container.mode === "off")) {
       containerModeVal = data.container.mode;
     }
     if (typeof data.action_seq === "number" && data.action_seq !== lastActionSeq) {
@@ -1690,7 +1690,7 @@ body[data-mode="fullscreen"] button.icon-btn {
 
     if (hasVisual || isUnchangedVisual) {
       shell.setAttribute("data-state", "active");
-      modeBadge.textContent = parked ? "Isolated" : (containerModeVal === "window" && !windowFocused && data.mode !== "foreground") ? "Background" : streaming ? "On screen" : targetName ? "Background" : "Desktop";
+      modeBadge.textContent = parked ? "Isolated" : containerModeVal === "off" ? "Direct" : (containerModeVal === "window" && !windowFocused && data.mode !== "foreground") ? "Background" : streaming ? "On screen" : targetName ? "Background" : "Desktop";
       emptyState.hidden = true;
       frameImg.hidden = false;
       if (hasVisual) {
@@ -1706,7 +1706,7 @@ body[data-mode="fullscreen"] button.icon-btn {
       }
     } else if (targetName) {
       shell.setAttribute("data-state", "active");
-      modeBadge.textContent = parked ? "Isolated" : (containerModeVal === "window" && !windowFocused && data.mode !== "foreground") ? "Background" : streaming ? "On screen" : "Background";
+      modeBadge.textContent = parked ? "Isolated" : containerModeVal === "off" ? "Direct" : (containerModeVal === "window" && !windowFocused && data.mode !== "foreground") ? "Background" : streaming ? "On screen" : "Background";
       if (!lastDataUrl) {
         setEmpty("Connecting to " + targetName, parked ? "Parked in isolated virtual display — loading live preview…" : "Loading live window preview…");
       }
@@ -1742,6 +1742,8 @@ body[data-mode="fullscreen"] button.icon-btn {
         ? "Snapshot paused · click Live to resume"
         : parked
           ? "Isolated · Your screen stays free"
+          : containerModeVal === "off"
+            ? "Direct mode"
           : (containerModeVal === "window" && !windowFocused && data.mode !== "foreground")
             ? "Background · Click preview to focus"
             : "On screen · Click preview to focus";

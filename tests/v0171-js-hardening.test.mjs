@@ -18,7 +18,7 @@ import { approvalMode, setApprovalMode } from "../src/approval-mode.mjs";
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cu-v0171-hardening-"));
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cu-h-"));
 const prevStateDir = process.env.CODEWHALE_CU_STATE_DIR;
 process.env.CODEWHALE_CU_STATE_DIR = tmpRoot;
 after(() => {
@@ -33,10 +33,12 @@ const { handle: handleApp, controlStatus, unparkSession, focusSession, parkSessi
 
 const PNG_1X1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 
+let endpointSeq = 0;
 function endpoint(name) {
+  endpointSeq += 1;
   return process.platform === "win32"
-    ? `\\\\.\\pipe\\cu-v0171-${process.pid}-${name}-${Date.now()}`
-    : path.join(tmpRoot, `${name}-${Date.now()}.sock`);
+    ? `\\\\.\\pipe\\cu-v0171-${process.pid}-${name}-${endpointSeq}`
+    : path.join(tmpRoot, `${name}-${endpointSeq}.sock`);
 }
 
 function saveEnv(t, keys) {
@@ -391,8 +393,8 @@ test("liveFrame propagates screen_locked/screen_recording_missing and reports ta
 });
 
 test("daemon stop_session sharing_stopped, resume recovery, ui_live_frame exemption, FD3 trust gate, and clean SIGTERM shutdown", { timeout: 20_000 }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(tmpRoot, "daemon-"));
-  const sock = process.platform === "win32" ? endpoint("daemon-fd3") : path.join(dir, "app.sock");
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "d-"));
+  const sock = endpoint("d-fd3");
   const log = path.join(dir, "calls.jsonl");
   const env = {
     ...process.env,
@@ -1015,9 +1017,9 @@ test("replaceMacBundle rejects a dangling symlink destination cleanly", (t) => {
 });
 
 test("cold preview connects to live daemon and daemon restart clears stale MCP boundApps/lastRasters", async (t) => {
-  const dir = fs.mkdtempSync(path.join(tmpRoot, "mcp-cold-reconnect-"));
-  const recDir = fs.mkdtempSync(path.join(tmpRoot, "rec-cold-reconnect-"));
-  const sock = process.platform === "win32" ? endpoint("mcp-cold") : path.join(dir, "app.sock");
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "cr-"));
+  const recDir = fs.mkdtempSync(path.join(tmpRoot, "rcr-"));
+  const sock = endpoint("cold");
   const shotFile = path.join(recDir, "shot.png");
   fs.writeFileSync(shotFile, PNG_1X1);
 
@@ -1208,8 +1210,8 @@ test("recordingStart defaults app_ref to bound app with preferred_window_id and 
 
 test("daemon skips readMacGrants on hello(includeGrants:false), caches full grants for 15s, keeps 1.5s TTL when partial, and deduplicates FD3 status pushes", { timeout: 25_000 }, async (t) => {
   saveEnv(t, ["CODEWHALE_CU_APP_SOCKET"]);
-  const dir = fs.mkdtempSync(path.join(tmpRoot, "daemon-grants-"));
-  const sock = process.platform === "win32" ? endpoint("daemon-grants") : path.join(dir, "app.sock");
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "dg1-"));
+  const sock = endpoint("dg1");
   const hitsLog = path.join(dir, "grants-hits.log");
   const modeFile = path.join(dir, "grants-mode.json");
   fs.writeFileSync(modeFile, JSON.stringify({ trusted: true, screen_recording: true }));
@@ -1315,8 +1317,8 @@ cat ${JSON.stringify(modeFile)}
   assert.equal(unsolicitedPushes.length, pushesBefore, "identical notifyControlState status pushes must be deduplicated");
 
   if (process.platform === "darwin") {
-    const dir2 = fs.mkdtempSync(path.join(tmpRoot, "daemon-grants-partial-"));
-    const sock2 = path.join(dir2, "app.sock");
+    const dir2 = fs.mkdtempSync(path.join(tmpRoot, "dg2-"));
+    const sock2 = endpoint("dg2");
     const hits2 = path.join(dir2, "hits.log");
     const bundle2 = path.join(dir2, "Codewhale Computer Use.app");
     fs.mkdirSync(path.join(bundle2, "Contents", "MacOS"), { recursive: true });
@@ -1467,9 +1469,9 @@ test("zero-bandwidth if_none_match/unchanged, cached appExec, and darwin capture
   assert.equal(agentReqs.findLast((r) => r.cmd === "capture")?.payload?.max_dimension, 1120);
   await backend.closeSession();
 
-  const dir = fs.mkdtempSync(path.join(tmpRoot, "mcp-etags-"));
-  const recDir = fs.mkdtempSync(path.join(tmpRoot, "rec-etags-"));
-  const sock = process.platform === "win32" ? endpoint("mcp-etags") : path.join(dir, "app.sock");
+  const dir = fs.mkdtempSync(path.join(tmpRoot, "et-"));
+  const recDir = fs.mkdtempSync(path.join(tmpRoot, "ret-"));
+  const sock = endpoint("etags");
   const shotFile = path.join(recDir, "shot.png");
   fs.writeFileSync(shotFile, PNG_1X1);
 
@@ -1682,7 +1684,7 @@ export function create() {
   assert.equal(parkedBg.returned_focus, true);
   assert.equal(controlStatus().sessions.find((s) => s.sessionId === sa)?.mode, "background");
 
-  const sock = process.platform === "win32" ? endpoint("daemon-fd3-sec") : path.join(dir, "app.sock");
+  const sock = endpoint("fp-sec");
   process.env.CODEWHALE_CU_APP_SOCKET = sock;
   const daemon = spawn(process.execPath, [path.join(ROOT, "app/daemon.mjs")], {
     env: {
@@ -1691,6 +1693,7 @@ export function create() {
       CODEWHALE_CU_APP_SOCKET: sock,
       CODEWHALE_CU_APP_WARM: "off",
       CODEWHALE_CU_TEST_BACKEND: customBackend,
+      CU_SELECTOR_PLATFORM: "darwin",
       CODEWHALE_CU_CONTROL_FD: "3",
     },
     stdio: ["ignore", "ignore", "pipe", "overlapped"],
@@ -1809,8 +1812,10 @@ export function create() {
   assert.equal(frameWhileDaemonStopped.result.structuredContent?.stopped, true);
 
   await sendCtrl({ command: "resume" });
-  await rpc("tools/call", { name: "open_application", arguments: { name: "Notes" } });
-  await rpc("tools/call", { name: "get_app_state", arguments: {} });
+  const openAfterResume = await rpc("tools/call", { name: "open_application", arguments: { name: "Notes" } });
+  assert.equal(openAfterResume.result.isError, undefined, JSON.stringify(openAfterResume.result));
+  const stateAfterResume = await rpc("tools/call", { name: "get_app_state", arguments: {} });
+  assert.equal(stateAfterResume.result.isError, undefined, JSON.stringify(stateAfterResume.result));
   const sessPause = await rpc("tools/call", { name: "ui_control", arguments: { action: "pause" } });
   assert.equal(sessPause.result.structuredContent?.session_paused, true);
   const blockedBySessPause = await rpc("tools/call", { name: "type", arguments: { text: "blocked-local" } });
@@ -1820,6 +1825,14 @@ export function create() {
   await rpc("tools/call", { name: "ui_control", arguments: { action: "resume" } });
   const okAfterSessResume = await rpc("tools/call", { name: "type", arguments: { text: "works-again" } });
   assert.equal(okAfterSessResume.result.isError, undefined);
+
+  await rpc("tools/call", { name: "stop_computer_control", arguments: {} });
+  const focusAfterKill = await rpc("tools/call", { name: "ui_control", arguments: { action: "focus" } });
+  assert.equal(focusAfterKill.result.isError, true);
+  assert.equal(focusAfterKill.result.structuredContent?.error?.code, "control_stopped");
+  const parkAfterKill = await rpc("tools/call", { name: "ui_control", arguments: { action: "park" } });
+  assert.equal(parkAfterKill.result.isError, true);
+  assert.equal(parkAfterKill.result.structuredContent?.error?.code, "control_stopped");
 });
 
 test("privacy-safe viewport telemetry strips typed secrets, bare keys, clipboard/script text, and normalizes rich pointer events", async (t) => {
@@ -1949,6 +1962,23 @@ export function create() {
     ],
   );
   assert.equal(fKeys.pointer?.keycap, "↩");
+
+  await rpc("tools/call", { name: "key", arguments: { text: "shift+p" } });
+  await rpc("tools/call", { name: "key", arguments: { text: "shift+1" } });
+  await rpc("tools/call", { name: "key", arguments: { text: "shift+/" } });
+  await rpc("tools/call", { name: "key", arguments: { text: "shift+tab" } });
+  await rpc("tools/call", { name: "key", arguments: { text: "cmd+shift+p" } });
+  const fShift = (await rpc("tools/call", { name: "ui_live_frame", arguments: {} })).result.structuredContent;
+  assert.deepEqual(
+    fShift.recent_actions.map((a) => ({ label: a.label, keycap: a.keycap ?? null })),
+    [
+      { label: "Key press", keycap: null },
+      { label: "Key press", keycap: null },
+      { label: "Key press", keycap: null },
+      { label: "Pressed ⇧⇥", keycap: "⇧⇥" },
+      { label: "Pressed ⌘⇧P", keycap: "⌘⇧P" },
+    ],
+  );
 
   await rpc("tools/call", { name: "screenshot", arguments: {} });
   await rpc("tools/call", { name: "double_click", arguments: { target: { type: "coordinate", space: "screen", x: 600, y: 450 } } });
@@ -2203,6 +2233,14 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   await delay(10);
   assert.equal(els.returnBtn.getAttribute("aria-label"), "Return to container");
 
+  sendFromParent({
+    jsonrpc: "2.0",
+    method: "ui/notifications/tool-result",
+    params: { structuredContent: { ok: true, target: { name: "Notes", pid: 42 }, parked: false, container_capable: false, container_mode: "off", active_action: null, data_url: imgUrl } },
+  });
+  assert.equal(els.modeBadge.textContent, "Direct");
+  assert.equal(els.statusLine.textContent, "Direct mode");
+
   for (const t of timers) clearTimeout(t);
   timers.clear();
 });
@@ -2267,13 +2305,26 @@ test("settings store normalizes values, honors env overrides, and enforces FD3-o
   assert.equal(approvalMode(), "standard");
   assert.throws(() => setApprovalMode("invalid"), /standard or strict/);
 
+  const mockBackend = path.join(dir, "mock-backend.mjs");
+  fs.writeFileSync(mockBackend, `export function create() {
+  return {
+    platform: "darwin",
+    async open_application(args) {
+      return { launched: false, activate: false, resolved: { name: args?.name || "Notes", pid: 4410, bundle_id: "com.apple.Notes", frontmost: false } };
+    },
+    async releaseInput() {},
+    async closeSession() {},
+  };
+}
+`);
   const daemon = spawn(process.execPath, [path.join(ROOT, "app", "daemon.mjs")], {
     env: {
       ...process.env,
       CODEWHALE_CU_STATE_DIR: dir,
       CODEWHALE_CU_APP_SOCKET: sock,
       CODEWHALE_CU_APP_WARM: "off",
-      CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "session-backend.mjs"),
+      CODEWHALE_CU_TEST_BACKEND: mockBackend,
+      CU_SELECTOR_PLATFORM: "darwin",
       CODEWHALE_CU_CONTROL_FD: "3",
     },
     stdio: ["ignore", "ignore", "pipe", "overlapped"],
@@ -2333,10 +2384,20 @@ test("settings store normalizes values, honors env overrides, and enforces FD3-o
     assert.equal(res.error?.code, "tool_not_allowed");
   }
 
+  const stOff = await sendCtrl({ command: "set_settings", settings: { containerMode: "off" } });
+  assert.equal(stOff.settings.containerMode, "off");
+  const openOff = await appRequest({ tool: "open_application", args: { name: "Notes", activate: false }, sessionId: "s-settings-guard", leaseToken: sess.reply.leaseToken });
+  assert.equal(openOff.ok, true);
+  const stAfterOffOpen = await sendCtrl({ command: "status" });
+  const offSession = stAfterOffOpen.sessions.find((s) => s.sessionId === "s-settings-guard");
+  assert.equal(offSession?.target?.containerEnabled, false, "containerMode=off in settings.json must set containerEnabled=false");
+
   const panelSrc = fs.readFileSync(path.join(ROOT, "app", "macos", "control-panel.h"), "utf8");
   assert.ok(panelSrc.includes("NSVariableStatusItemLength"));
   assert.ok(panelSrc.includes("updateStatusBarWithMode:"));
   assert.ok(panelSrc.includes("set_settings"));
   assert.ok(panelSrc.includes("set_approval_mode"));
   assert.equal(panelSrc.includes("CODEWHALE_CU_APPROVAL"), false, "control-panel UI copy must not expose raw env var names");
+  const previewSrc = fs.readFileSync(path.join(ROOT, "app", "macos", "container-preview.h"), "utf8");
+  assert.ok(previewSrc.includes("containerModeOff"));
 });
