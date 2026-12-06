@@ -274,10 +274,10 @@ static NSRect cuPreviewFrame(NSRect screen) {
     [@"dismissed" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
   } else self.legacyPreviewDismissed=YES;
   [self.previewTimer invalidate]; self.previewTimer=nil;
-  [self.previewPanel orderOut:nil]; self.previewOwner=nil; self.controls.previewItem.enabled=NO;
+  [self.previewPanel orderOut:nil]; self.previewOwner=nil; self.controls.previewItem.enabled=NO; self.controls.previewItem.hidden=YES;
 }
 - (void)expirePreview:(NSTimer *)timer {
-  [self.previewPanel orderOut:nil]; self.previewOwner=nil; self.previewTimer=nil; self.controls.previewItem.enabled=NO;
+  [self.previewPanel orderOut:nil]; self.previewOwner=nil; self.previewTimer=nil; self.controls.previewItem.enabled=NO; self.controls.previewItem.hidden=YES;
 }
 - (void)updatePreview:(NSNotification *)notification {
   NSDictionary *data=[notification.userInfo isKindOfClass:NSDictionary.class]?notification.userInfo:nil;
@@ -290,7 +290,7 @@ static NSRect cuPreviewFrame(NSRect screen) {
     if(owner) [self retirePreviewOwner:owner]; else self.legacyPreviewDismissed=NO;
     if([self.previewOwner isEqualToString:key]) {
       [self.previewTimer invalidate]; self.previewTimer=nil;
-      [self.previewPanel orderOut:nil]; self.previewOwner=nil; self.controls.previewItem.enabled=NO;
+      [self.previewPanel orderOut:nil]; self.previewOwner=nil; self.controls.previewItem.enabled=NO; self.controls.previewItem.hidden=YES;
     }
     return;
   }
@@ -337,7 +337,7 @@ static NSRect cuPreviewFrame(NSRect screen) {
     if(!onScreen && screen) [self.previewPanel setFrame:cuPreviewFrame(screen.visibleFrame) display:NO];
   }
   if(show) {
-    [self.previewPanel orderFrontRegardless]; self.controls.previewItem.enabled=YES;
+    [self.previewPanel orderFrontRegardless]; self.controls.previewItem.enabled=YES; self.controls.previewItem.hidden=NO;
   }
   [self.previewTimer invalidate];
   self.previewTimer=[NSTimer scheduledTimerWithTimeInterval:65 target:self selector:@selector(expirePreview:) userInfo:nil repeats:NO];
@@ -348,6 +348,11 @@ static NSRect cuPreviewFrame(NSRect screen) {
 - (void)updateAgentCursor:(NSNotification *)notification {
   NSDictionary *data=[notification.userInfo isKindOfClass:NSDictionary.class]?notification.userInfo:nil;
   if(!data) return;
+  if(self.controls && !self.controls.agentCursorEnabled) {
+    if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.controls.containerPreview updateAgentCursor:@{@"hide":@YES}];
+    [self hideAgentCursor:nil];
+    return;
+  }
   if(@available(macOS 14.0, *)) {
     [(CUContainerPreviewController *)self.controls.containerPreview updateAgentCursor:data];
   }
@@ -370,16 +375,28 @@ static NSRect cuPreviewFrame(NSRect screen) {
   CUAgentCursorPanel *w=self.cursorPanel;
   CGFloat b=kCUAgentCursorBox, top=NSMaxY(NSScreen.screens.firstObject.frame);
   NSRect target=NSMakeRect(round(x-b/2),round(top-y-b/2),b,b);
-  BOOL click=cuNumberBool(data[@"click"]);
+  BOOL reduceMotion=NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || (self.controls && self.controls.reduceMotionEnabled);
+  BOOL click=cuNumberBool(data[@"click"]) && !reduceMotion;
   CGFloat shown=cuNumberBool(data[@"covered"])?0.35:1;
-  double glide=MIN(MAX(cuNumberDouble(data[@"glide_ms"],0),0),600)/1000.0;
+  double glide=reduceMotion?0.0:MIN(MAX(cuNumberDouble(data[@"glide_ms"],0),0),600)/1000.0;
   [self.cursorIdle invalidate];
   self.cursorIdle=[NSTimer scheduledTimerWithTimeInterval:8 target:self selector:@selector(hideAgentCursor:) userInfo:nil repeats:NO];
   CUAgentCursorView *view=self.cursorView;
   if(!w.isVisible || w.alphaValue<0.05) {
-    [w setFrame:target display:NO]; w.alphaValue=0; [w orderFrontRegardless];
+    [w setFrame:target display:NO];
+    if(reduceMotion) {
+      w.alphaValue=shown;
+      [w orderFrontRegardless];
+      return;
+    }
+    w.alphaValue=0; [w orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){ ctx.duration=MAX(glide,0.12); [[w animator] setAlphaValue:shown]; }
                         completionHandler:^{ if(click) [view pulse]; }];
+    return;
+  }
+  if(reduceMotion) {
+    [w setFrame:target display:NO];
+    w.alphaValue=shown;
     return;
   }
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){

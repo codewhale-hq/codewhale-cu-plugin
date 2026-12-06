@@ -90,6 +90,7 @@ static CGImageRef cuCodewhaleCursorImage(void) {
 @property(assign) BOOL mouseDownActive;
 @property(assign) BOOL hovering;
 @property(assign) BOOL hasCursor;
+@property(assign) BOOL reduceMotionOverride;
 @property(retain) NSTimer *cursorFade;
 - (void)presentSurface:(IOSurfaceRef)surface size:(CGSize)size;
 - (void)clearVideo;
@@ -178,7 +179,7 @@ static CGImageRef cuCodewhaleCursorImage(void) {
 }
 - (void)setHoverPillVisible:(BOOL)visible {
   if(!self.hoverPill) return;
-  BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+  BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || self.reduceMotionOverride;
   [CATransaction begin];
   if(reduceMotion) {
     [CATransaction setDisableActions:YES];
@@ -397,7 +398,7 @@ static CGImageRef cuCodewhaleCursorImage(void) {
   CGRect r = [self renderedContentRect];
   CGPoint pt = CGPointMake(r.origin.x + nx * r.size.width, r.origin.y + (1.0 - ny) * r.size.height);
   self.lastCursorPoint = pt;
-  BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+  BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || self.reduceMotionOverride;
   BOOL animate = !reduceMotion && wasVisible;
   [CATransaction begin];
   [CATransaction setDisableActions:!animate];
@@ -499,6 +500,9 @@ API_AVAILABLE(macos(14.0))
 @property(assign) BOOL streaming;
 @property(assign) BOOL attaching;
 @property(assign) BOOL userHidden;
+@property(assign) BOOL autoShowPreviewPref;
+@property(assign) BOOL reduceMotionPref;
+@property(assign) BOOL hasAppliedSettings;
 @property(assign) BOOL panelVisibleFlag;
 @property(assign) BOOL frameDispatchPending;
 @property(assign) uint64_t attachGeneration;
@@ -753,6 +757,7 @@ API_AVAILABLE(macos(14.0))
 
   self.videoView = [[[CUContainerVideoView alloc] initWithFrame:NSMakeRect(0, 0, w, h - barH)] autorelease];
   self.videoView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  self.videoView.reduceMotionOverride = self.reduceMotionPref;
   __block CUContainerPreviewController *weakSelf = self;
   self.videoView.onClickZoom = ^{ [weakSelf focusCurrentSession]; };
   [root addSubview:self.videoView];
@@ -1102,6 +1107,15 @@ API_AVAILABLE(macos(14.0))
 }
 - (BOOL)updateWithState:(NSDictionary *)state {
   self.state = state;
+  NSDictionary *settings = [state[@"settings"] isKindOfClass:NSDictionary.class] ? state[@"settings"] : nil;
+  BOOL nextAutoShow = settings ? cuNumberBool(settings[@"autoShowPreview"]) : NO;
+  BOOL nextReduce = settings ? cuNumberBool(settings[@"reduceMotion"]) : NO;
+  BOOL prevAutoShow = self.autoShowPreviewPref;
+  BOOL settingsInitialized = self.hasAppliedSettings;
+  self.autoShowPreviewPref = nextAutoShow;
+  self.reduceMotionPref = nextReduce;
+  self.hasAppliedSettings = YES;
+  if(self.videoView) self.videoView.reduceMotionOverride = nextReduce;
   NSArray *sessions = [state[@"sessions"] isKindOfClass:NSArray.class] ? state[@"sessions"] : nil;
   NSMutableSet *activeIds = [NSMutableSet set];
   for(NSDictionary *candidate in sessions) {
@@ -1136,24 +1150,32 @@ API_AVAILABLE(macos(14.0))
   self.session = selected;
   if(sessionChanged) {
     self.retryCount = 0;
+    self.userHidden = !self.autoShowPreviewPref;
+  } else if(settingsInitialized && nextAutoShow != prevAutoShow) {
+    if(nextAutoShow) {
+      self.userHidden = NO;
+    } else {
+      [self hideContainer];
+    }
   }
   if(!self.panel) [self buildPanel];
   NSDictionary *target = selected[@"target"];
   NSString *name = [target[@"name"] isKindOfClass:NSString.class] ? target[@"name"] : @"Application";
   BOOL paused = [state[@"mode"] isEqual:@"paused"];
   BOOL parked = cuNumberBool(target[@"parked"]);
+  BOOL foreground = [selected[@"mode"] isEqual:@"foreground"];
   BOOL pending = cuNumberBool(state[@"cleanupPending"]);
-  NSDictionary *headerKey = @{ @"name": name, @"paused": @(paused), @"parked": @(parked), @"pending": @(pending) };
+  NSDictionary *headerKey = @{ @"name": name, @"paused": @(paused), @"parked": @(parked), @"foreground": @(foreground), @"pending": @(pending) };
   if(![self.renderedHeader isEqual:headerKey]) {
     self.renderedHeader = headerKey;
     self.titleLabel.stringValue = name;
-    self.subtitleLabel.stringValue = paused ? @"Paused" : (parked ? @"Isolated" : @"On screen");
-    self.subtitleLabel.textColor = paused ? cuPreviewColor(0xF0, 0xBE, 0x82, 0.95) : (parked ? cuPreviewColor(0x7F, 0xDF, 0xC8, 0.95) : cuPreviewColor(0xB2, 0xBF, 0xCD, 0.95));
-    self.statusDot.layer.backgroundColor = (paused ? cuPreviewColor(0xF0, 0xBE, 0x82, 1.0) : cuPreviewColor(0x7F, 0xDF, 0xC8, 1.0)).CGColor;
+    self.subtitleLabel.stringValue = paused ? @"Paused" : (parked ? @"Virtual container" : (foreground ? @"Foreground" : @"Background"));
+    self.subtitleLabel.textColor = paused ? cuPreviewColor(0xF0, 0xBE, 0x82, 0.95) : (foreground ? cuPreviewColor(0xF0, 0xBE, 0x82, 0.95) : cuPreviewColor(0x7F, 0xDF, 0xC8, 0.95));
+    self.statusDot.layer.backgroundColor = (paused || foreground ? cuPreviewColor(0xF0, 0xBE, 0x82, 1.0) : cuPreviewColor(0x7F, 0xDF, 0xC8, 1.0)).CGColor;
     self.panel.contentView.layer.borderColor = (paused ? cuPreviewColor(0xF0, 0xBE, 0x82, 0.42) : [NSColor colorWithCalibratedWhite:1.0 alpha:0.14]).CGColor;
     self.returnButton.hidden = NO;
     self.returnButton.enabled = !pending;
-    NSString *toggleTip = parked ? [NSString stringWithFormat:@"Open %@ on your screen", name] : [NSString stringWithFormat:@"Return %@ to container", name];
+    NSString *toggleTip = parked ? [NSString stringWithFormat:@"Open %@ on your screen", name] : [NSString stringWithFormat:@"Send %@ to background", name];
     NSImage *toggleImg = parked
       ? [NSImage imageWithSystemSymbolName:@"arrow.up.left.and.arrow.down.right" accessibilityDescription:toggleTip]
       : ([NSImage imageWithSystemSymbolName:@"pip.enter" accessibilityDescription:toggleTip] ?: [NSImage imageWithSystemSymbolName:@"arrow.down.right.and.arrow.up.left" accessibilityDescription:toggleTip]);
@@ -1168,7 +1190,7 @@ API_AVAILABLE(macos(14.0))
     self.pauseButton.accessibilityLabel = paused ? @"Resume computer use" : @"Pause computer use";
     [self.videoView setHoverHintText:parked
       ? [NSString stringWithFormat:@"Click to open %@ on your screen", name]
-      : [NSString stringWithFormat:@"Click to focus %@", name]];
+      : [NSString stringWithFormat:@"Click to bring %@ to front", name]];
   }
   pid_t pid = cuNumberInt(target[@"pid"]);
   uint32_t wantWid = cuNumberUInt32(target[@"windowId"]);

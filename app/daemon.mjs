@@ -24,7 +24,8 @@ import { checkForUpdate, prepareUpdate, restartWithUpdate, readUpdateResult } fr
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, socketPath, runInfoPath, readRegistration, writeRegistration, defaultLaunch, hello, runtimeFingerprint, hostPublicKey, managedBundleIdentity } from "../src/app-socket.mjs";
 import { stateDir } from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
-import { isStrict, approvalMode } from "../src/approval-mode.mjs";
+import { isStrict, approvalMode, setApprovalMode } from "../src/approval-mode.mjs";
+import { readSettings, writeSettings } from "../src/settings.mjs";
 
 const startedAt = new Date().toISOString();
 let bundle = process.env.CODEWHALE_CU_APP_BUNDLE || null;
@@ -318,7 +319,7 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
   });
   let input = "";
   control.setEncoding("utf8");
-  const status = () => ({ ...controlStatus(), approval: approvalMode(), version: APP_VERSION, checking, backgroundCheck, error: controlError,
+  const status = () => ({ ...controlStatus(), approval: approvalMode(), settings: readSettings(), version: APP_VERSION, checking, backgroundCheck, error: controlError,
     consent: consentController.activePromptPayload(),
     update: update ? { available: update.available, version: update.version, message: update.message, busy: updating } : null });
   let lastPushedStatus = null;
@@ -374,6 +375,25 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
         continue;
       }
       if (command === "status") send(id);
+      else if (command === "set_settings") {
+        try {
+          writeSettings(request.settings);
+          controlError = null;
+          send(id);
+        } catch (error) {
+          send(id, error);
+        }
+      }
+      else if (command === "set_approval_mode") {
+        try {
+          setApprovalMode(request.mode);
+          controlError = null;
+          try { if (fs.existsSync(runInfoPath())) fs.writeFileSync(runInfoPath(), JSON.stringify(appInfo(), null, 2) + "\n"); } catch {}
+          send(id);
+        } catch (error) {
+          send(id, error);
+        }
+      }
       else if (command === "stop_session") {
         const lease = leases.get(request.sessionId);
         if (!lease) { send(id); continue; }

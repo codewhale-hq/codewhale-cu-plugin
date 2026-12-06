@@ -23,4 +23,16 @@ export function approvalMode() {
 export const isStrict = () => approvalMode() === "strict";
 export const strictFor = () => isStrict();
 
+export function setApprovalMode(mode) {
+  if (mode !== "standard" && mode !== "strict") throw new Error("approval mode must be standard or strict");
+  const dir = stateDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "approval.json");
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify({ mode }) + "\n", { mode: 0o600 });
+  fs.renameSync(temporary, file);
+  cached = { at: Date.now(), dir, mode };
+  return approvalMode();
+}
+
 export const unnamedAppCode = () => (isStrict() ? "consent_required" : "app_not_identified");

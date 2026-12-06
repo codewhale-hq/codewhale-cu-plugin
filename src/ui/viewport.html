@@ -851,6 +851,30 @@ body[data-mode="fullscreen"] button.icon-btn {
   font-size: 10.5px;
   border-radius: 999px;
 }
+.shell[data-reduced-motion="true"],
+.shell[data-reduced-motion="true"] button,
+.shell[data-reduced-motion="true"] .cursor,
+.shell[data-reduced-motion="true"] .dot,
+.shell[data-reduced-motion="true"] .drag-svg,
+.shell[data-reduced-motion="true"] .action-pill,
+.shell[data-reduced-motion="true"] .keycap-badge,
+.shell[data-reduced-motion="true"] .zoom-pill,
+.shell[data-reduced-motion="true"] .rail-bottom {
+  transition: none !important;
+}
+.shell[data-reduced-motion="true"][data-state="active"][data-working="true"] .dot,
+.shell[data-reduced-motion="true"] .cursor.click::before,
+.shell[data-reduced-motion="true"] .cursor.double-click::after,
+.shell[data-reduced-motion="true"] .cursor.right-click::before,
+.shell[data-reduced-motion="true"] .wake-trail.active,
+.shell[data-reduced-motion="true"] .scroll-pulse.active {
+  animation: none !important;
+}
+.shell[data-reduced-motion="true"] .cursor.click::before,
+.shell[data-reduced-motion="true"] .cursor.right-click::before {
+  opacity: 0.85;
+  transform: scale(1.2);
+}
 @media (prefers-reduced-motion: reduce) {
   .shell, button, .cursor, .dot, .drag-svg, .action-pill, .keycap-badge, .zoom-pill, .rail-bottom {
     transition: none !important;
@@ -1058,8 +1082,10 @@ body[data-mode="fullscreen"] button.icon-btn {
   let bootAttempts = 0;
   let resizeObserver = null;
   let lastHeight = 0;
+  let serverReduceMotion = false;
 
   function prefersReducedMotion() {
+    if (serverReduceMotion) return true;
     try {
       return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     } catch {
@@ -1504,6 +1530,10 @@ body[data-mode="fullscreen"] button.icon-btn {
     }
     if (typeof data.container_capable === "boolean") {
       containerCapable = data.container_capable;
+    }
+    if (typeof data.reduce_motion === "boolean") {
+      serverReduceMotion = data.reduce_motion;
+      shell.setAttribute("data-reduced-motion", data.reduce_motion ? "true" : "false");
     }
     if (data.container_mode === "virtual" || data.container_mode === "window") {
       containerModeVal = data.container_mode;

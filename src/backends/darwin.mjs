@@ -14,6 +14,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { run, runOk, ExecError, tryJson, have, withSignal, wait, throwIfAborted, currentSignal } from "../exec.mjs";
 import { stateDir } from "../registry.mjs";
 import { isStrict } from "../approval-mode.mjs";
+import { effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion } from "../settings.mjs";
 import * as consent from "../consent.mjs";
 import { createBrowser } from "../browser-cdp.mjs";
 import { chromiumPointer } from "./darwin-chromium.mjs";
@@ -312,12 +313,7 @@ export function create({ exec }) {
   }
   const awakeSeconds = displayAwakeSeconds();
   const settleMs = Math.max(0, Number(process.env.CODEWHALE_CU_SETTLE_MS ?? 300) || 0);
-  const containerMode = () => {
-    const raw = String(process.env.CODEWHALE_CU_CONTAINER ?? "").trim().toLowerCase();
-    if (raw === "off" || raw === "0" || raw === "false" || raw === "none") return "off";
-    if (raw === "virtual" || raw === "virtual_display" || raw === "isolated") return "virtual";
-    return "window";
-  };
+  const containerMode = () => effectiveContainerMode();
   const currentYieldArgs = (foreground = false) => ({
     yield_gap_ms: process.env.CODEWHALE_CU_YIELD_GAP_MS !== undefined ? Number(process.env.CODEWHALE_CU_YIELD_GAP_MS) : (isStrict() || foreground ? 450 : 0),
     yield_wait_ms: Number(process.env.CODEWHALE_CU_YIELD_WAIT_MS ?? 2500),
@@ -689,6 +685,7 @@ export function create({ exec }) {
       virtual_display_id: state.container?.virtual_display_id || 0,
       streaming: state.container?.streaming === true,
       mode: state.foregroundInput ? "foreground" : "background",
+      reduce_motion: effectiveReduceMotion(),
       pointer: null,
     };
     const exitedReply = async () => {
@@ -965,7 +962,7 @@ export function create({ exec }) {
       state.pointerMeta = { ...cursorMeta, x: point.x, y: point.y, seq: ++state.pointerSeq, at: Date.now() };
     }
     let agentPointer;
-    if (point && state.agentCursor && AGENT_CURSOR_TOOLS.has(tool) && (tool !== "hit_test" || safeArgs.perform)) {
+    if (point && effectiveAgentCursor() && AGENT_CURSOR_TOOLS.has(tool) && (tool !== "hit_test" || safeArgs.perform)) {
       const caps = await native("input_capabilities");
       if (caps?.agent_cursor === 1) {
         const last = state.agentCursorAt;
@@ -975,7 +972,7 @@ export function create({ exec }) {
           agentPointer = {
             ...point,
             click: cursorMeta.click,
-            glide_ms: same || parkedNow ? 0 : AGENT_CURSOR_GLIDE_MS,
+            glide_ms: same || parkedNow || effectiveReduceMotion() ? 0 : AGENT_CURSOR_GLIDE_MS,
             ...(caps?.container === 1 ? {
               ...(cursorMeta.clicks ? { clicks: cursorMeta.clicks } : {}),
               ...(cursorMeta.kind ? { kind: cursorMeta.kind } : {}),

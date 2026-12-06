@@ -21,6 +21,7 @@ import { launchRefusal } from "../src/launch-policy.mjs";
 import { checkAppScript } from "../src/app-script-policy.mjs";
 import { createNativePrompt, DECLINED_MESSAGE } from "../src/native-prompt.mjs";
 import { isStrict, strictFor, approvalMode, unnamedAppCode } from "../src/approval-mode.mjs";
+import { effectiveContainerMode, effectiveReduceMotion } from "../src/settings.mjs";
 import { createRecorder, readTrajectory, listTrajectories, resolveTrajectory, isTrajectoryTool, containsObservationPin } from "../src/trajectory.mjs";
 
 const SERVER_NAME = "codewhale-cu";
@@ -2944,10 +2945,7 @@ function normalizeViewportPointer(computerId, frame) {
 function configuredContainerMode(computer, binding) {
   if (!computer || computer.transport !== "local") return "off";
   if (computerPlatform(computer, binding?.backend) !== "darwin") return "off";
-  const raw = String(process.env.CODEWHALE_CU_CONTAINER ?? "").trim().toLowerCase();
-  if (raw === "off" || raw === "0" || raw === "false" || raw === "none") return "off";
-  if (raw === "virtual" || raw === "virtual_display" || raw === "isolated") return "virtual";
-  return "window";
+  return effectiveContainerMode();
 }
 
 function isContainerCapable(computer, binding) {
@@ -3134,6 +3132,7 @@ async function handleUiLiveFrame(args = {}) {
     daemon_paused: daemonPaused,
     container_capable: containerCapable,
     container_mode: frame?.container?.mode ?? containerMode,
+    reduce_motion: frame?.reduce_motion === true || effectiveReduceMotion(),
     stopped: frame?.stopped === true,
     ...(frame?.unchanged === true ? { unchanged: true } : {}),
     ...(typeof frame?.frame_hash === "string" ? { frame_hash: frame.frame_hash } : {}),

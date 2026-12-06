@@ -13,6 +13,8 @@ import { TOOLS } from "../src/tools.mjs";
 import { replaceMacBundle } from "../app/install-macos.mjs";
 import { APP_VERSION, appRequest, appSessionRequest, ensureApp, getLocalSessionEpoch, hello, onAppSessionReconnect } from "../src/app-socket.mjs";
 import { createBridgeServer } from "../src/bridge-server.mjs";
+import { DEFAULT_SETTINGS, readSettings, writeSettings, normalizeSettings, effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion } from "../src/settings.mjs";
+import { approvalMode, setApprovalMode } from "../src/approval-mode.mjs";
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -2189,8 +2191,9 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   sendFromParent({
     jsonrpc: "2.0",
     method: "ui/notifications/tool-result",
-    params: { structuredContent: { ok: true, target: { name: "Notes", pid: 42 }, parked: true, container_capable: true, container_mode: "virtual", data_url: imgUrl } },
+    params: { structuredContent: { ok: true, target: { name: "Notes", pid: 42 }, parked: true, container_capable: true, container_mode: "virtual", reduce_motion: true, data_url: imgUrl } },
   });
+  assert.equal(els.shell.getAttribute("data-reduced-motion"), "true");
   assert.equal(els.modeBadge.textContent, "Isolated");
   assert.equal(els.returnBtn.getAttribute("aria-label"), "Open on screen");
   els.returnBtn.dispatch("click");
@@ -2202,4 +2205,138 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
 
   for (const t of timers) clearTimeout(t);
   timers.clear();
+});
+
+test("settings store normalizes values, honors env overrides, and enforces FD3-only mutations on daemon", { timeout: 20_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-v0171-settings-"));
+  const sock = endpoint("settings");
+  const savedEnv = {
+    CODEWHALE_CU_STATE_DIR: process.env.CODEWHALE_CU_STATE_DIR,
+    CODEWHALE_CU_APP_SOCKET: process.env.CODEWHALE_CU_APP_SOCKET,
+    CODEWHALE_CU_CONTAINER: process.env.CODEWHALE_CU_CONTAINER,
+    CODEWHALE_CU_AGENT_CURSOR: process.env.CODEWHALE_CU_AGENT_CURSOR,
+    CODEWHALE_CU_REDUCE_MOTION: process.env.CODEWHALE_CU_REDUCE_MOTION,
+    CODEWHALE_CU_APPROVAL: process.env.CODEWHALE_CU_APPROVAL,
+  };
+  process.env.CODEWHALE_CU_STATE_DIR = dir;
+  process.env.CODEWHALE_CU_APP_SOCKET = sock;
+  delete process.env.CODEWHALE_CU_CONTAINER;
+  delete process.env.CODEWHALE_CU_AGENT_CURSOR;
+  delete process.env.CODEWHALE_CU_REDUCE_MOTION;
+  delete process.env.CODEWHALE_CU_APPROVAL;
+
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  assert.deepEqual(readSettings({ fresh: true }), DEFAULT_SETTINGS);
+  assert.deepEqual(normalizeSettings({ containerMode: "bogus", agentCursor: "nope", reduceMotion: true }), {
+    ...DEFAULT_SETTINGS,
+    reduceMotion: true,
+  });
+
+  const saved = writeSettings({ containerMode: "virtual", agentCursor: false, reduceMotion: true, showMenuBarLabel: false, autoShowPreview: true });
+  assert.deepEqual(saved, {
+    containerMode: "virtual",
+    showMenuBarLabel: false,
+    agentCursor: false,
+    reduceMotion: true,
+    autoShowPreview: true,
+  });
+  assert.equal(effectiveContainerMode(), "virtual");
+  assert.equal(effectiveAgentCursor(), false);
+  assert.equal(effectiveReduceMotion(), true);
+
+  process.env.CODEWHALE_CU_CONTAINER = "off";
+  process.env.CODEWHALE_CU_AGENT_CURSOR = "1";
+  process.env.CODEWHALE_CU_REDUCE_MOTION = "0";
+  assert.equal(effectiveContainerMode(), "off");
+  assert.equal(effectiveAgentCursor(), true);
+  assert.equal(effectiveReduceMotion(), false);
+  delete process.env.CODEWHALE_CU_CONTAINER;
+  delete process.env.CODEWHALE_CU_AGENT_CURSOR;
+  delete process.env.CODEWHALE_CU_REDUCE_MOTION;
+
+  assert.equal(setApprovalMode("strict"), "strict");
+  assert.equal(approvalMode(), "strict");
+  assert.equal(setApprovalMode("standard"), "standard");
+  assert.equal(approvalMode(), "standard");
+  assert.throws(() => setApprovalMode("invalid"), /standard or strict/);
+
+  const daemon = spawn(process.execPath, [path.join(ROOT, "app", "daemon.mjs")], {
+    env: {
+      ...process.env,
+      CODEWHALE_CU_STATE_DIR: dir,
+      CODEWHALE_CU_APP_SOCKET: sock,
+      CODEWHALE_CU_APP_WARM: "off",
+      CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "session-backend.mjs"),
+      CODEWHALE_CU_CONTROL_FD: "3",
+    },
+    stdio: ["ignore", "ignore", "pipe", "overlapped"],
+  });
+  const daemonExited = new Promise((resolve) => daemon.once("exit", resolve));
+  const openSockets = [];
+  let cbuf = "";
+  let seq = 0;
+  const pendingCtrl = new Map();
+  daemon.stdio[3].setEncoding("utf8");
+  daemon.stdio[3].on("data", (chunk) => {
+    cbuf += chunk;
+    let i;
+    while ((i = cbuf.indexOf("\n")) >= 0) {
+      const line = cbuf.slice(0, i);
+      cbuf = cbuf.slice(i + 1);
+      try {
+        const msg = JSON.parse(line);
+        if (msg.id != null && pendingCtrl.has(msg.id)) { pendingCtrl.get(msg.id)(msg); pendingCtrl.delete(msg.id); }
+      } catch {}
+    }
+  });
+  const sendCtrl = (payload) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => { pendingCtrl.delete(id); reject(new Error(`FD3 timeout: ${payload.command}`)); }, 5_000);
+    pendingCtrl.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    daemon.stdio[3].write(JSON.stringify({ id, ...payload }) + "\n");
+  });
+
+  t.after(async () => {
+    for (const s of openSockets) s.destroy();
+    daemon.stdio[3].destroy();
+    if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill("SIGTERM");
+    await Promise.race([daemonExited, delay(3_000)]);
+  });
+
+  await Promise.all([
+    sendCtrl({ command: "host_trust_state", hosts: [] }),
+    sendCtrl({ command: "capabilities", consent: 1, hostTrust: 0 }),
+  ]);
+  for (let i = 0; i < 200 && !fs.existsSync(path.join(dir, "app-run.json")); i += 1) await delay(25);
+  assert.ok(fs.existsSync(path.join(dir, "app-run.json")));
+
+  const st1 = await sendCtrl({ command: "set_settings", settings: { containerMode: "window", showMenuBarLabel: true, agentCursor: true, reduceMotion: false, autoShowPreview: false } });
+  assert.deepEqual(st1.settings, DEFAULT_SETTINGS);
+
+  const st2 = await sendCtrl({ command: "set_approval_mode", mode: "strict" });
+  assert.equal(st2.approval, "strict");
+  const st3 = await sendCtrl({ command: "set_approval_mode", mode: "standard" });
+  assert.equal(st3.approval, "standard");
+
+  const sess = await appRequest({ tool: "open_session", sessionId: "s-settings-guard" }, { keepOpen: true, timeoutMs: 5_000 });
+  openSockets.push(sess.socket);
+  for (const forbidden of ["set_settings", "set_approval_mode"]) {
+    const res = await appRequest({ tool: forbidden, sessionId: "s-settings-guard", leaseToken: sess.reply.leaseToken, settings: { agentCursor: false }, mode: "standard" });
+    assert.equal(res.ok, false);
+    assert.equal(res.error?.code, "tool_not_allowed");
+  }
+
+  const panelSrc = fs.readFileSync(path.join(ROOT, "app", "macos", "control-panel.h"), "utf8");
+  assert.ok(panelSrc.includes("NSVariableStatusItemLength"));
+  assert.ok(panelSrc.includes("updateStatusBarWithMode:"));
+  assert.ok(panelSrc.includes("set_settings"));
+  assert.ok(panelSrc.includes("set_approval_mode"));
+  assert.equal(panelSrc.includes("CODEWHALE_CU_APPROVAL"), false, "control-panel UI copy must not expose raw env var names");
 });
