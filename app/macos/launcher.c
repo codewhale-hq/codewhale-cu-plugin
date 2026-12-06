@@ -328,7 +328,11 @@ static NSRect cuPreviewFrame(NSRect screen) {
 // so a session that died without hiding it does not leave one behind.
 - (void)updateAgentCursor:(NSNotification *)notification {
   NSDictionary *data=notification.userInfo;
+  if(@available(macOS 14.0, *)) {
+    [(CUContainerPreviewController *)self.controls.containerPreview updateAgentCursor:data];
+  }
   if([data[@"hide"] boolValue]) { [self hideAgentCursor:nil]; return; }
+  if([data[@"in_container"] boolValue]) { [self hideAgentCursor:nil]; return; }
   double x=[data[@"x"] doubleValue], y=[data[@"y"] doubleValue];
   if(![data[@"x"] isKindOfClass:NSNumber.class] || ![data[@"y"] isKindOfClass:NSNumber.class] || !isfinite(x) || !isfinite(y)) return;
   if(!self.cursorPanel) {
@@ -371,6 +375,7 @@ static NSRect cuPreviewFrame(NSRect screen) {
                       completionHandler:^{ if(!self.cursorIdle && w.alphaValue<0.05) [w orderOut:nil]; }];
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+  if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.controls.containerPreview invalidate];
   forward(SIGTERM);
   return NSTerminateNow;
 }

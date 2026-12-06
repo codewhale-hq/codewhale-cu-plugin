@@ -18,7 +18,7 @@ import net from "node:net";
 import crypto from "node:crypto";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSession, ALLOWED, controlStatus, setControlMode, summarizeSessions, createConsentController } from "../src/app-handler.mjs";
+import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSession, unparkSession, ALLOWED, controlStatus, setControlMode, summarizeSessions, createConsentController } from "../src/app-handler.mjs";
 import { runBackgroundCheck } from "./background-check.mjs";
 import { checkForUpdate, prepareUpdate, restartWithUpdate, readUpdateResult } from "./updates.mjs";
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, socketPath, runInfoPath, readRegistration, writeRegistration, defaultLaunch, hello, runtimeFingerprint, hostPublicKey, managedBundleIdentity } from "../src/app-socket.mjs";
@@ -338,8 +338,13 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
       else if (command === "stop_session") {
         const lease = leases.get(request.sessionId);
         if (!lease) { send(id); continue; }
+        if (typeof request.reason === "string" && request.reason.length) log(`session ${request.sessionId} stopped (${request.reason.slice(0, 80)})`);
         lease.stopped = true; lease.controller.abort(); consentController.cancel(request.sessionId);
         closeSession(request.sessionId).then(() => send(id)).catch(error => send(id, error));
+      }
+      else if (command === "unpark_session") {
+        if (!leases.has(request.sessionId)) { send(id); continue; }
+        unparkSession(request.sessionId).then(() => send(id)).catch(error => send(id, error));
       }
       else if (["pause", "resume", "stop"].includes(command)) {
         const mode = { pause: "paused", resume: "ready", stop: "stopped" }[command];

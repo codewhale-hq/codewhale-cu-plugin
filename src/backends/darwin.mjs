@@ -149,7 +149,7 @@ export function nativeErrorCode(message) {
   if (/^user_busy:/.test(m)) return "user_busy";
   if (/^screen_locked:/.test(m)) return "screen_locked";
   if (/^element_stale:/.test(m)) return "element_stale";
-  for (const code of ["pointer_reading_toolkit", "chromium_pointer_unavailable", "drag_session_active", "drag_session_detected", "menu_item_not_found", "menu_item_disabled", "menu_item_ambiguous", "key_window_unconfirmed", "text_focus_unconfirmed"]) if (m.startsWith(`${code}:`)) return code;
+  for (const code of ["pointer_reading_toolkit", "chromium_pointer_unavailable", "drag_session_active", "drag_session_detected", "menu_item_not_found", "menu_item_disabled", "menu_item_ambiguous", "key_window_unconfirmed", "text_focus_unconfirmed", "sharing_stopped"]) if (m.startsWith(`${code}:`)) return code;
   if (/ambiguous/i.test(m)) return "window_ambiguous";
   if (/not capturable/i.test(m)) return "window_not_capturable";
   if (/several running applications match/i.test(m)) return "ambiguous_application";
@@ -233,14 +233,25 @@ function agentCursorClick(tool, args) {
 
 export function create({ exec }) {
   const runL = (cmd, args, opts) => exec.run(cmd, args, opts);
-  const state = { activeDisplay: 1, lastRaster: null, inputApp: null, foregroundInput: false, previewEnabled: false, pointer: null, heldDrag: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
+  const state = { activeDisplay: 1, lastRaster: null, inputApp: null, foregroundInput: false, previewEnabled: false, pointer: null, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
   const awakeSeconds = displayAwakeSeconds();
   const settleMs = Math.max(0, Number(process.env.CODEWHALE_CU_SETTLE_MS ?? 300) || 0);
+  const containerMode = () => {
+    const raw = String(process.env.CODEWHALE_CU_CONTAINER ?? "").trim().toLowerCase();
+    if (raw === "off" || raw === "0" || raw === "false" || raw === "none") return "off";
+    if (raw === "window" || raw === "share") return "window";
+    return "virtual";
+  };
   const currentYieldArgs = () => ({
     yield_gap_ms: process.env.CODEWHALE_CU_YIELD_GAP_MS !== undefined ? Number(process.env.CODEWHALE_CU_YIELD_GAP_MS) : (isStrict() ? 450 : 0),
     yield_wait_ms: Number(process.env.CODEWHALE_CU_YIELD_WAIT_MS ?? 2500),
   });
-  const canForegroundFallback = () => !isStrict() && consent.foregroundDecision("local").state !== "denied";
+  const canForegroundFallback = () => {
+    if (isStrict()) return false;
+    const fg = consent.foregroundDecision("local");
+    if (fg.state === "denied") return false;
+    return state.foregroundInput === true || (fg.state === "allowed" && fg.via !== "scope:host") || process.env.CODEWHALE_CU_ALLOW_TAKEOVER === "1";
+  };
   const RECOVERABLE_BG_CODES = new Set([
     "pointer_reading_toolkit", "chromium_pointer_unavailable", "bg_dispatch_unavailable",
     "app_upgrade_required", "window_off_space", "key_window_unconfirmed",
@@ -250,7 +261,7 @@ export function create({ exec }) {
     "cancelled", "screen_locked", "protected_application", "element_stale",
     "degenerate_frame", "window_blocked_by_modal_sheet", "user_busy", "input_busy",
     "app_denied", "foreground_denied", "control_paused", "control_stopped",
-    "app_not_found", "app_upgrade_required",
+    "app_not_found", "app_upgrade_required", "sharing_stopped",
   ]);
   const isRecoverableBackgroundError = (error) => RECOVERABLE_BG_CODES.has(error?.code)
     || /no window of the bound application covers|every pointer step must remain inside|window-routed text requires|no focused window for a window-routed key|open_application first to bind/i.test(String(error?.message ?? ""));
@@ -313,7 +324,7 @@ export function create({ exec }) {
     }
     if (!helper || !fs.existsSync(helper)) {
       const source = fileURLToPath(new URL("./darwin-accessibility.m", import.meta.url));
-      const hash = crypto.createHash("sha256").update(fs.readFileSync(source)).update(fs.readFileSync(new URL("./darwin-recording.h", import.meta.url))).update(fs.readFileSync(new URL("./darwin-ocr.h", import.meta.url))).digest("hex").slice(0, 16);
+      const hash = crypto.createHash("sha256").update(fs.readFileSync(source)).update(fs.readFileSync(new URL("./darwin-recording.h", import.meta.url))).update(fs.readFileSync(new URL("./darwin-ocr.h", import.meta.url))).update(fs.readFileSync(new URL("./darwin-container.h", import.meta.url))).digest("hex").slice(0, 16);
       const dir = path.join(os.homedir(), ".codewhale-cu", "bin");
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       helper = path.join(dir, `accessibility-${hash}`);
@@ -338,6 +349,9 @@ export function create({ exec }) {
       const hello = link ? await link.request("hello", {}, 3000) : null;
       if (hello?.agent !== 1) { link?.close(); return null; }
       link.nativeRpc = hello.native_rpc === 1;
+      link.container = hello.container === 1;
+      link.virtualDisplay = hello.virtual_display === 1;
+      link.windowStream = hello.window_stream === 1;
       sharedAgent = link;
       agentRetryAt = 0;
       return link;
@@ -345,11 +359,170 @@ export function create({ exec }) {
     return agentStarting;
   }
 
+  const SHARING_EXEMPT_TOOLS = new Set(["input_capabilities", "permissions", "displays", "list_apps", "installed_apps", "preview_notify", "agent_cursor", "cursor_position"]);
+  const BOUND_CLEANUP_OR_META_TOOLS = new Set(["input_capabilities", "permissions", "displays", "list_apps", "installed_apps", "preview_notify", "agent_cursor", "cursor_position", "input_owner", "app_info", "kill_app", "recognize_text"]);
+  const EXPLICIT_APP_REF_TOOLS = new Set(["get_app_state", "list_windows", "window_info", "set_window_frame"]);
+
+  function latchSharingStopped(message) {
+    state.sharingStopped = true;
+    state.sharingStoppedMessage = String(message || "sharing_stopped: Screen sharing was stopped by the user; no input was sent");
+    state.inputApp = null;
+    state.foregroundInput = false;
+    state.heldDrag = null;
+  }
+
+  function assertSharingActive(tool) {
+    if (!state.sharingStopped || (tool && SHARING_EXEMPT_TOOLS.has(tool))) return;
+    throw Object.assign(new ExecError(state.sharingStoppedMessage || "sharing_stopped: Screen sharing was stopped by the user; no input was sent"), { code: "sharing_stopped" });
+  }
+
+  async function checkAgentSharingRevoked() {
+    assertSharingActive();
+    if (exec.persistentInputOwner || !sharedAgent?.alive || !sharedAgent?.windowStream) return;
+    const cs = await sharedAgent.request("container_status", {}, 2_000).catch(() => null);
+    if (cs?.stream?.revoked) {
+      const msg = `sharing_stopped: ${cs.stream.revoke_reason || "Screen sharing was stopped by the user"}; no input was sent`;
+      latchSharingStopped(msg);
+      await withSignal(null, () => detachContainer()).catch(() => {});
+      throw Object.assign(new ExecError(msg), { code: "sharing_stopped" });
+    }
+  }
+
+  function assertBoundNotDenied(tool, safeArgs) {
+    if (BOUND_CLEANUP_OR_META_TOOLS.has(tool)) return;
+    const ref = (EXPLICIT_APP_REF_TOOLS.has(tool) && safeArgs?.app_ref && typeof safeArgs.app_ref === "object")
+      ? safeArgs.app_ref
+      : state.inputApp;
+    if (!ref) return;
+    const keys = consent.appKeys(ref);
+    if (keys.length && consent.decisionFor("local", keys, { pidName: ref.name ?? null }).state === "denied") {
+      const desc = ref.name ?? ref.bundle_id ?? `pid ${ref.pid}`;
+      throw Object.assign(new ExecError(`the user denied access to ${desc} on this computer`), { code: "app_denied" });
+    }
+  }
+
+  async function attachContainer(pid, { windowId = 0, allowVirtual = true } = {}) {
+    assertSharingActive("container");
+    const mode = containerMode();
+    if (mode === "off" || !Number.isInteger(pid) || pid <= 0) return null;
+    const link = await agent();
+    if (!link?.container) return null;
+    const res = await link.request("container_park", { pid, window_id: windowId || 0, virtual_display: allowVirtual && mode === "virtual" }, 8_000).catch(() => null);
+    if (!res?.ok) return null;
+    const info = {
+      pid,
+      mode: res.mode ?? (res.parked ? "virtual" : "window"),
+      window_id: res.window_id || windowId || 0,
+      parked: res.parked === true,
+      virtual_display_id: res.virtual_display_id || 0,
+      virtual_bounds: res.virtual_bounds ?? null,
+      orig_frame: res.orig_frame ?? null,
+      parked_frame: res.parked_frame ?? null,
+      ...(res.reason ? { reason: res.reason } : {}),
+    };
+    state.container = info;
+    if (!exec.persistentInputOwner && link.windowStream && info.window_id > 0) {
+      const streamRes = await link.request("stream_attach", { window_id: info.window_id, pid }, 6_000).catch(() => null);
+      if (streamRes && !streamRes.ok && nativeErrorCode(streamRes.error) === "sharing_stopped") {
+        latchSharingStopped(streamRes.error);
+        await withSignal(null, () => detachContainer()).catch(() => {});
+        throw Object.assign(new ExecError(streamRes.error), { code: "sharing_stopped" });
+      }
+      if (streamRes?.ok) {
+        info.streaming = streamRes.streaming === true;
+        if (streamRes.streaming) state.residentStreamWindowId = info.window_id;
+        else if (streamRes.reason) info.stream_reason = streamRes.reason;
+      }
+    }
+    return info;
+  }
+
+  async function unparkContainer({ keepDisplay = false } = {}) {
+    const pid = state.container?.pid ?? state.inputApp?.pid ?? 0;
+    const windowId = state.container?.window_id ?? 0;
+    if (!sharedAgent?.alive || !sharedAgent?.container || (!pid && !windowId)) {
+      if (state.container) {
+        state.container = { ...state.container, parked: false, mode: "window", virtual_display_id: 0, virtual_bounds: null };
+      }
+      return { unparked: true, restored: [] };
+    }
+    const res = await sharedAgent.request("container_unpark", {
+      ...(pid ? { pid } : {}),
+      ...(windowId ? { window_id: windowId } : {}),
+      keep_display: keepDisplay,
+    }, 6_000).catch(() => null);
+    if (state.container) {
+      state.container = { ...state.container, parked: false, mode: "window", virtual_display_id: 0, virtual_bounds: null };
+    }
+    return { unparked: true, restored: res?.restored ?? [] };
+  }
+
+  async function detachContainer() {
+    const c = state.container;
+    const streamWid = state.residentStreamWindowId;
+    state.container = null;
+    state.residentStreamWindowId = null;
+    if (sharedAgent?.alive && sharedAgent?.container) {
+      if (streamWid) {
+        await sharedAgent.request("stream_detach", { window_id: streamWid }, 4_000).catch(() => {});
+      }
+      if (c && (c.pid || c.window_id)) {
+        await sharedAgent.request("container_unpark", {
+          ...(c.pid ? { pid: c.pid } : {}),
+          ...(c.window_id ? { window_id: c.window_id } : {}),
+        }, 6_000).catch(() => {});
+      }
+    }
+  }
+
+  async function rollbackBinding() {
+    state.inputApp = null;
+    state.foregroundInput = false;
+    state.heldDrag = null;
+    await detachContainer().catch(() => {});
+  }
+
+  async function autoBindPoint(x, y) {
+    assertSharingActive("input_owner");
+    if (state.inputApp || isStrict() || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const caps = await native("input_capabilities");
+    if (caps?.input_owner !== 1) return null;
+    const owner = await native("input_owner", { kind: "pointer", point: { x, y } });
+    if (!owner || !Number.isInteger(owner.pid) || owner.pid <= 0) return null;
+    if (owner.bundle_id === "net.codewhale.computer-use") {
+      throw Object.assign(new ExecError("Computer Use safety controls belong to the user."), { code: "protected_application" });
+    }
+    assertNotPrompt(owner);
+    const keys = consent.appKeys({ bundle_id: owner.bundle_id, name: owner.name, pid: owner.pid });
+    if (consent.decisionFor("local", keys, { pidName: owner.name ?? null }).state === "denied") {
+      const desc = owner.name ?? owner.bundle_id ?? `pid ${owner.pid}`;
+      throw Object.assign(new ExecError(`the user denied access to ${desc} on this computer`), { code: "app_denied" });
+    }
+    state.inputApp = { pid: owner.pid, ...(owner.bundle_id ? { bundle_id: owner.bundle_id } : {}), ...(owner.name ? { name: owner.name } : {}) };
+    state.foregroundInput = false;
+    const container = await attachContainer(owner.pid, { allowVirtual: false }).catch((err) => {
+      if (err?.code === "sharing_stopped") throw err;
+      return null;
+    });
+    if (currentSignal()?.aborted) {
+      await withSignal(null, () => rollbackBinding());
+      throw Object.assign(new ExecError("computer request cancelled"), { code: "cancelled" });
+    }
+    return { app: state.inputApp, ...(container ? { container } : {}) };
+  }
+
   async function captureWindowFile(windowId, file) {
+    assertSharingActive("capture");
     const link = await agent();
     const format = /\.png$/i.test(file) ? "png" : "jpg";
     const cap = link ? await link.request("capture", { window_id: windowId, file, format }, 12_000) : null;
     if (cap?.ok) return { route: cap.route, on_current_space: cap.on_current_space };
+    if (cap?.error === "sharing_stopped" || nativeErrorCode(cap?.error) === "sharing_stopped") {
+      const msg = cap?.message || cap?.error || "sharing_stopped: Screen sharing was stopped by the user; no input was sent";
+      latchSharingStopped(msg);
+      await withSignal(null, () => detachContainer()).catch(() => {});
+      throw Object.assign(new ExecError(msg), { code: "sharing_stopped" });
+    }
     if (cap?.error === "screen_locked") throw Object.assign(new ExecError("screen_locked: the Mac is locked; apps cannot be read or controlled until the person unlocks it. No input was sent."), { code: "screen_locked" });
     const r = await runL("screencapture", ["-x", "-t", format, "-o", "-l", String(windowId), file], { timeoutMs: 8000 });
     if (r.code !== 0) throw Object.assign(new ExecError(`window capture failed: ${(cap?.tried ?? []).map((t) => `${t.route}: ${t.reason}`).join("; ") || r.stderr.trim().slice(0, 300)}`, r), { code: "window_not_capturable" });
@@ -390,8 +563,10 @@ export function create({ exec }) {
 
   let nativeCapabilities;
   async function native(tool, args = {}, opts = {}) {
+    assertSharingActive(tool);
     const safeArgs = stripInternalArgs(args);
     assertNotPrompt(safeArgs?.app_ref, safeArgs?.target?.app_ref, safeArgs?.from_target?.app_ref, safeArgs?.to?.app_ref, tool === "kill_app" ? safeArgs : null, state.inputApp);
+    assertBoundNotDenied(tool, safeArgs);
     if (["bg_pointer", "hid_pointer", "bg_key"].includes(tool)) requireFocusControl();
     const effectiveForeground = opts.foreground_input === true || state.foregroundInput;
     if (tool === "type" && !effectiveForeground && isStrict() && (await native("input_capabilities"))?.background_focus_guard !== 1) {
@@ -444,7 +619,10 @@ export function create({ exec }) {
         const reply = await link.request("execute", { tool, args: input }, 20_000, { signal: currentSignal() });
         r = { code: reply?.ok ? 0 : 1, stdout: reply?.ok ? JSON.stringify(reply.data) : "", stderr: reply?.error ?? "native command owner disconnected",
           aborted: reply?.aborted === true, timedOut: !reply || reply.timed_out === true, spawned: reply?.request_dispatched !== false };
-      } else r = await runL(helper, [JSON.stringify({ tool, args: input })], { timeoutMs: 20_000, ownerPipe: true });
+      } else {
+        if (!SHARING_EXEMPT_TOOLS.has(tool)) await checkAgentSharingRevoked();
+        r = await runL(helper, [JSON.stringify({ tool, args: input })], { timeoutMs: 20_000, ownerPipe: true });
+      }
     } finally {
       const changes = callChanges.getStore();
       if (armed?.ok) {
@@ -457,6 +635,10 @@ export function create({ exec }) {
       const error = new ExecError(r.aborted ? "computer request cancelled" : r.timedOut ? "native accessibility helper timed out" : r.stderr.trim() || "native accessibility helper failed", r);
       if (r.aborted) error.code = "cancelled";
       else error.code = nativeErrorCode(error.message) ?? undefined;
+      if (error.code === "sharing_stopped") {
+        latchSharingStopped(error.message);
+        await withSignal(null, () => detachContainer()).catch(() => {});
+      }
       const postsPress = (tool === "key_event" && safeArgs.down) || ["type", "perform_action", "click_element", "scroll_element", "set_value", "focus_element", "select_text", "bg_pointer", "hid_pointer", "bg_key", "invoke_menu"].includes(tool) || (tool === "hit_test" && safeArgs.perform);
       error.inputMayHaveBeenSent = postsPress && r.spawned === true && (r.aborted || r.timedOut || /^drag_session_detected:/.test(r.stderr));
       if (error.inputMayHaveBeenSent) error.message += "; input may already have been sent — observe the target before doing anything else";
@@ -484,10 +666,12 @@ export function create({ exec }) {
   }
 
   async function nativeLease(tool, args = {}, opts = {}) {
+    await checkAgentSharingRevoked();
     if (!exec.runInputLease) throw new ExecError("This executor cannot safely own held input; update Computer Use");
     if ((await native("input_capabilities"))?.input_lease !== 1) throw new ExecError("The native helper needs an update for disconnect-safe held input");
     const helper = await nativeHelper();
     let safeArgs = stripInternalArgs(args);
+    assertBoundNotDenied(tool, safeArgs);
     if (safeArgs.target?.native_ref) {
       const resolved = await native("resolve_element", { ...safeArgs.target });
       if (!resolved?.found) throw Object.assign(new ExecError("the observed native target no longer resolves; observe again before pointer input"), { code: "element_stale" });
@@ -616,11 +800,18 @@ export function create({ exec }) {
 
   async function windowPointer(steps, extra = {}, binding = {}) {
     requireFocusControl();
-    assertUnboundAllowed();
-    if (!state.inputApp && canForegroundFallback()) {
-      const caps = await native("input_capabilities");
-      if (caps?.hid_pointer === 1) return hidPointer(steps);
+    let autoBound = null;
+    if (!state.inputApp) {
+      if (canForegroundFallback()) {
+        assertUnboundAllowed();
+        const caps = await native("input_capabilities");
+        if (caps?.hid_pointer === 1) return hidPointer(steps);
+      } else {
+        const first = steps.find((s) => Number.isFinite(s?.x) && Number.isFinite(s?.y));
+        if (first) autoBound = await autoBindPoint(first.x, first.y);
+      }
     }
+    if (!state.inputApp) assertUnboundAllowed();
     if (binding.off_space && canForegroundFallback()) {
       const caps = await native("input_capabilities");
       if (caps?.hid_pointer === 1) return { ...(await hidPointer(steps, { activate: true })), fallback_from: "window_off_space" };
@@ -646,7 +837,7 @@ export function create({ exec }) {
             const prepared = lease.receipt;
             const expected = JSON.stringify({ window: prepared.window, web: prepared.web });
             const observed_window = { pid: prepared.pid, id: prepared.window.id, frame: { x: prepared.window.x, y: prepared.window.y, w: prepared.window.w, h: prepared.window.h } };
-            return await chromiumPointer(prepared, steps, { run: runL, validate: async () => {
+            const res = await chromiumPointer(prepared, steps, { run: runL, validate: async () => {
               if (caps.pointer_owner_validation === 1) {
                 const checked = await lease.send({ validate: true });
                 if (checked.validated !== true) throw Object.assign(new ExecError(checked.error ?? "The native pointer owner refused further input"), { code: nativeErrorCode(checked.error) ?? "element_stale" });
@@ -655,6 +846,7 @@ export function create({ exec }) {
               const current = await native("pointer_context", { steps, observed_window });
               if (JSON.stringify({ window: current.window, web: current.web }) !== expected) throw new ExecError("The bound web window changed during the gesture; observe before retrying");
             } });
+            return { ...res, ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
           } finally {
             try { await lease?.release(); }
             finally {
@@ -668,6 +860,7 @@ export function create({ exec }) {
       }
       const r = await native("bg_pointer", { steps, ...extra, ...binding });
       return { action_sent: true, strategy: r.strategy ?? "pid-routed", input_scope: "application-window", pointer_moved: false,
+               ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}),
                ...(r.drag_session_detected !== undefined ? { drag_session_detected: r.drag_session_detected } : {}),
                ...(typeof r.verified === "boolean" ? { verified: r.verified, verification_required: r.verification_required } : {}),
                front_lease: false, window: r.window ?? null,
@@ -678,6 +871,7 @@ export function create({ exec }) {
         const outsideBound = /no window of the bound application covers|every pointer step must remain inside/i.test(String(error?.message ?? ""));
         return { ...(await hidPointer(steps, { activate: !outsideBound && Boolean(state.inputApp) && !state.foregroundInput })), fallback_from: error.code ?? "background_unavailable" };
       }
+      if (autoBound) await withSignal(null, () => rollbackBinding());
       throw error;
     }
   }
@@ -701,36 +895,46 @@ export function create({ exec }) {
   async function pointerClick(button, x, y, clicks, strategy = "auto", target) {
     assertInScreen(x, y);
     if (!["auto", "a11y", "event", "app"].includes(strategy)) throw new ExecError(`strategy must be auto, a11y, app or event (got ${JSON.stringify(strategy)})`);
-    const binding = pointerBinding(target);
-    let a11yReason = null;
-    if (state.inputApp && strategy !== "event" && ["left", "right"].includes(button) && clicks === 1) {
-      if (button === "right") await requireBackgroundActions();
-      let hit = null;
-      try {
-        hit = await native("hit_test", { x, y, perform: true, ...binding, ...(button === "right" ? { operation: "context" } : {}) });
-      } catch (error) {
-        if (strategy !== "a11y" && canForegroundFallback() && isRecoverableBackgroundError(error)) {
-          a11yReason = error.code ?? "background_unavailable";
-        } else throw error;
-      }
-      if (hit?.action_sent) {
-        return { action_sent: true, strategy: "a11y", action: hit.action, pointer_moved: false, at: { x, y }, button, clicks,
-                 element: { role: hit.element?.role ?? null, label: hit.element?.label ?? null },
-                 ...(Number.isFinite(hit.yield_ms) ? { yield_ms: hit.yield_ms } : {}),
-                 ...(typeof hit.caret_placed === "boolean" ? { caret_placed: hit.caret_placed, ...(Number.isFinite(hit.caret_offset) ? { caret_offset: hit.caret_offset } : {}),
-                   ...(hit.caret_placed ? {} : { note: "The text control took focus but its insertion point was not moved to the clicked point; typing lands wherever the caret already was. Use select_text or set_value to choose the position." }) } : {}),
-                 ...(hit.menu_lease_held ? { menu_lease_held: true, menu_holds_key_focus: true } : {}) };
-      }
-      a11yReason ??= hit?.reason ?? "not_found";
-      if (strategy === "a11y") {
-        throw new ExecError(`no supported accessibility click at (${x}, ${y}) in the bound application (${a11yReason}) — observe the available actions, use strategy "app" for a window-routed pointer click, or a separate computer`);
-      }
-    } else if (strategy === "a11y") {
-      throw new ExecError(`strategy "a11y" is only available for a left single click on this backend; ${mouseName(button)} x${clicks} has no accessibility equivalent`);
+    let autoBound = null;
+    if (!state.inputApp && !canForegroundFallback()) {
+      autoBound = await autoBindPoint(x, y);
     }
-    const r = await windowPointer(clickSteps(button, x, y, clicks),
-      a11yReason === "web_popup_requires_real_click" ? { menu_poll_ms: 6000 } : {}, binding);
-    return { ...r, at: { x, y }, button, clicks, ...(a11yReason ? { a11y_reason: a11yReason } : {}) };
+    try {
+      const binding = pointerBinding(target);
+      let a11yReason = null;
+      if (state.inputApp && strategy !== "event" && ["left", "right"].includes(button) && clicks === 1) {
+        if (button === "right") await requireBackgroundActions();
+        let hit = null;
+        try {
+          hit = await native("hit_test", { x, y, perform: true, ...binding, ...(button === "right" ? { operation: "context" } : {}) });
+        } catch (error) {
+          if (strategy !== "a11y" && canForegroundFallback() && isRecoverableBackgroundError(error)) {
+            a11yReason = error.code ?? "background_unavailable";
+          } else throw error;
+        }
+        if (hit?.action_sent) {
+          return { action_sent: true, strategy: "a11y", action: hit.action, pointer_moved: false, at: { x, y }, button, clicks,
+                   ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}),
+                   element: { role: hit.element?.role ?? null, label: hit.element?.label ?? null },
+                   ...(Number.isFinite(hit.yield_ms) ? { yield_ms: hit.yield_ms } : {}),
+                   ...(typeof hit.caret_placed === "boolean" ? { caret_placed: hit.caret_placed, ...(Number.isFinite(hit.caret_offset) ? { caret_offset: hit.caret_offset } : {}),
+                     ...(hit.caret_placed ? {} : { note: "The text control took focus but its insertion point was not moved to the clicked point; typing lands wherever the caret already was. Use select_text or set_value to choose the position." }) } : {}),
+                   ...(hit.menu_lease_held ? { menu_lease_held: true, menu_holds_key_focus: true } : {}) };
+        }
+        a11yReason ??= hit?.reason ?? "not_found";
+        if (strategy === "a11y") {
+          throw new ExecError(`no supported accessibility click at (${x}, ${y}) in the bound application (${a11yReason}) — observe the available actions, use strategy "app" for a window-routed pointer click, or a separate computer`);
+        }
+      } else if (strategy === "a11y") {
+        throw new ExecError(`strategy "a11y" is only available for a left single click on this backend; ${mouseName(button)} x${clicks} has no accessibility equivalent`);
+      }
+      const r = await windowPointer(clickSteps(button, x, y, clicks),
+        a11yReason === "web_popup_requires_real_click" ? { menu_poll_ms: 6000 } : {}, binding);
+      return { ...r, at: { x, y }, button, clicks, ...(autoBound && !r.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), ...(a11yReason ? { a11y_reason: a11yReason } : {}) };
+    } catch (error) {
+      if (autoBound) await withSignal(null, () => rollbackBinding());
+      throw error;
+    }
   }
 
   async function withPressedKey(code, flags, action, opts = {}) {
@@ -771,6 +975,7 @@ export function create({ exec }) {
 
   // ---------- screenshots ----------
   async function screenshot({ display, region, app_ref, window_id, path: outPath, max_dimension } = {}) {
+    await checkAgentSharingRevoked();
     await refuseLocked();
     if (max_dimension !== undefined && (!Number.isInteger(max_dimension) || max_dimension < 256 || max_dimension > 8192)) {
       throw new ExecError("max_dimension must be an integer between 256 and 8192");
@@ -987,6 +1192,7 @@ export function create({ exec }) {
 
   async function closeSession() {
     await retirePreview(true).catch(() => {});
+    await detachContainer().catch(() => {});
     await browser.close().catch(() => {});
     const owned = [...rec.entries()];
     for (const [, recording] of owned) requestRecordingStop(recording);
@@ -1048,7 +1254,9 @@ export function create({ exec }) {
   async function listWindows({ app_ref } = {}) { return native("list_windows", { app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref }); }
 
   async function openApplication({ name, bundle_id: bid, pid, url: urlArg, activate = false } = {}) {
+    await checkAgentSharingRevoked();
     if (!name && !bid && !pid) throw new ExecError("open_application needs name, bundle_id or pid");
+    if (state.container) await detachContainer().catch(() => {});
     // Failed selection must not leave an earlier app armed for foreground
     // input, nor a buffered drag aimed at the previous binding.
     state.foregroundInput = false;
@@ -1118,11 +1326,19 @@ export function create({ exec }) {
     // identity unmatchable.
     state.inputApp = { pid: p.pid, ...(p.bundle_id ? { bundle_id: p.bundle_id } : {}), ...(p.name ? { name: p.name } : {}) };
     state.foregroundInput = !!activate;
+    const container = !activate ? await attachContainer(p.pid, { windowId: firstWindow?.window_id ?? 0, allowVirtual: true }).catch((err) => {
+      if (err?.code === "sharing_stopped") throw err;
+      return null;
+    }) : null;
+    if (currentSignal()?.aborted) {
+      await withSignal(null, () => rollbackBinding());
+      throw Object.assign(new ExecError("computer request cancelled"), { code: "cancelled" });
+    }
     if (state.previewEnabled) {
       previewActiveAt = Date.now();
       updatePreview(true).catch(() => {});
     }
-    return { launched, ...(firstWindow !== undefined ? { first_window: firstWindow } : {}), activate, keyboard_delivery: activate ? "foreground-guarded" : "process", input_scope: activate ? "shared-desktop" : "application", shared_pointer: false, pointer_route: "pid-routed", isolated_desktop: false, url: urlArg ?? null, resolved: p?.found ? { name: p.name, pid: p.pid, bundle_id: p.bundle_id, frontmost: p.frontmost } : null,
+    return { launched, ...(firstWindow !== undefined ? { first_window: firstWindow } : {}), activate, keyboard_delivery: activate ? "foreground-guarded" : "process", input_scope: activate ? "shared-desktop" : "application", shared_pointer: false, pointer_route: "pid-routed", isolated_desktop: container?.parked === true, ...(container ? { container } : {}), url: urlArg ?? null, resolved: p?.found ? { name: p.name, pid: p.pid, bundle_id: p.bundle_id, frontmost: p.frontmost } : null,
       ...(Number.isFinite(p?.yield_ms) && p.yield_ms > 0 ? { yield_ms: p.yield_ms } : {}) };
   }
 
@@ -1135,10 +1351,12 @@ export function create({ exec }) {
 
   // ---------- clipboard / cursor / waits ----------
   async function readClipboard() {
+    await checkAgentSharingRevoked();
     const r = await runL("pbpaste", [], { timeoutMs: 5_000, maxBuffer: 4 * 1024 * 1024 });
     return { text: r.stdout, encoding: "utf8" };
   }
   async function writeClipboard({ text }) {
+    await checkAgentSharingRevoked();
     const child = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
     child.stdin.end(String(text ?? ""));
     await new Promise((res, rej) => { child.on("close", res); child.on("error", rej); });
@@ -1153,6 +1371,7 @@ export function create({ exec }) {
   // receipts — which is why it ranks above clicking wherever a dictionary
   // exists. The script travels as one argv entry; no shell ever parses it.
   async function appScript({ script, language = "applescript", timeout } = {}) {
+    await checkAgentSharingRevoked();
     if (typeof script !== "string" || !script.trim()) {
       throw Object.assign(new ExecError("app_script needs a non-empty script string"), { code: "bad_args" });
     }
@@ -1196,7 +1415,7 @@ export function create({ exec }) {
     const bundles = perms.screen_capture === "ok" ? [] : process.execPath.split(path.sep).filter((part) => part.endsWith(".app"));
     const screenRecordingApp = bundles[0]?.slice(0, -4);
     const setup = screenRecordingApp ? { screen_recording_app: screenRecordingApp, setup_hint: `Ask the person to turn on ${screenRecordingApp} in System Settings > Privacy & Security > Screen & System Audio Recording${bundles.length > 1 ? `. macOS grants screen capture to ${screenRecordingApp} because Computer Use runs inside it` : ""}, then quit and reopen it.` } : {};
-    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: "macOS does not expose Screen-Recording TCC state to CLI; a black/empty screenshot means Screen Recording permission is missing. Standard mode prefers silent background accessibility and window-routed input and automatically falls back to standard foreground events when needed (unless foreground is denied or strict mode is active)." };
+    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: "macOS does not expose Screen-Recording TCC state to CLI; a black/empty screenshot means Screen Recording permission is missing. Background container mode is the default (virtual display parking + window-scoped ScreenCaptureKit sharing + background accessibility and window-routed input without taking over the user's pointer or foreground); foreground takeover requires explicit foreground consent or activate:true." };
   }
 
   const api = {
@@ -1392,31 +1611,41 @@ export function create({ exec }) {
     },
     scroll: async ({ target, direction = "down", amount = 5 } = {}) => {
       assertInScreen(target?.x, target?.y);
-      if (!state.foregroundInput && state.inputApp) {
-        await requireBackgroundActions();
-        if (target.type === "element") {
-          assertBoundElement(target);
-          return native("scroll_element", { target, direction, amount });
-        }
-        let receipt = null;
-        try {
-          receipt = await native("hit_test", { x: target.x, y: target.y, perform: true, direction, amount, ...pointerBinding(target),
-            operation: ["left", "right"].includes(direction) ? "scroll-horizontal" : "scroll-vertical" });
-        } catch (error) {
-          if (!(canForegroundFallback() && isRecoverableBackgroundError(error))) throw error;
-        }
-        if (receipt?.action_sent) return receipt;
-        const caps = await native("input_capabilities");
-        if (caps?.window_record !== 1 && !(canForegroundFallback() && caps?.hid_pointer === 1)) {
-          throw Object.assign(new ExecError(`No background scrollbar at this point (${receipt?.reason ?? "not_found"}); choose an observed scroll area or a separate computer.`), { code: "background_scroll_unavailable" });
-        }
+      let autoBound = null;
+      if (!state.inputApp && !canForegroundFallback()) {
+        autoBound = await autoBindPoint(target.x, target.y);
       }
-      const dx = direction === "left" ? amount : direction === "right" ? -amount : 0;
-      const dy = direction === "up" ? amount : direction === "down" ? -amount : 0;
-      const notches = Math.max(1, Math.min(100, Math.round(amount)));
-      const steps = [];
-      for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: target.x, y: target.y, delayMs: 15 });
-      return { ...(await windowPointer(steps, {}, pointerBinding(target))), direction, amount, verified: false, verification_required: "observation" };
+      try {
+        if (!state.foregroundInput && state.inputApp) {
+          await requireBackgroundActions();
+          if (target.type === "element") {
+            assertBoundElement(target);
+            return await native("scroll_element", { target, direction, amount });
+          }
+          let receipt = null;
+          try {
+            receipt = await native("hit_test", { x: target.x, y: target.y, perform: true, direction, amount, ...pointerBinding(target),
+              operation: ["left", "right"].includes(direction) ? "scroll-horizontal" : "scroll-vertical" });
+          } catch (error) {
+            if (!(canForegroundFallback() && isRecoverableBackgroundError(error))) throw error;
+          }
+          if (receipt?.action_sent) return { ...receipt, ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
+          const caps = await native("input_capabilities");
+          if (caps?.window_record !== 1 && !(canForegroundFallback() && caps?.hid_pointer === 1)) {
+            throw Object.assign(new ExecError(`No background scrollbar at this point (${receipt?.reason ?? "not_found"}); choose an observed scroll area or a separate computer.`), { code: "background_scroll_unavailable" });
+          }
+        }
+        const dx = direction === "left" ? amount : direction === "right" ? -amount : 0;
+        const dy = direction === "up" ? amount : direction === "down" ? -amount : 0;
+        const notches = Math.max(1, Math.min(100, Math.round(amount)));
+        const steps = [];
+        for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: target.x, y: target.y, delayMs: 15 });
+        const res = await windowPointer(steps, {}, pointerBinding(target));
+        return { ...res, ...(autoBound && !res.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, verified: false, verification_required: "observation" };
+      } catch (error) {
+        if (autoBound) await withSignal(null, () => rollbackBinding());
+        throw error;
+      }
     },
     type: async ({ text, delivery, target } = {}) => {
       assertUnboundAllowed();
@@ -1531,6 +1760,9 @@ export function create({ exec }) {
     recordingStatus,
     recordingList,
     closeSession,
+    unparkContainer,
+    rollbackBinding,
+    containerStatus: async () => (sharedAgent?.alive && sharedAgent?.container ? sharedAgent.request("container_status", {}, 4_000) : { ok: true, virtual_display_active: false, parked_windows: [] }),
     list_sessions: async () => ({
       via: "direct",
       count: 1,

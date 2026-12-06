@@ -56,6 +56,7 @@ static NSView *cuSeparator(void) {
 #include "host-trust.h"
 #include "consent-panel.h"
 #include "session-pill.h"
+#include "container-preview.h"
 
 @interface CUControlDocumentView : NSView
 @end
@@ -76,6 +77,7 @@ static NSView *cuSeparator(void) {
 @interface CUControlPanel : NSObject <NSMenuDelegate, NSWindowDelegate>
 @property(retain) CUConsentPanel *consent;
 @property(retain) CUSessionPillController *sessionPill;
+@property(retain) id containerPreview;
 @property(retain) NSStatusItem *item;
 @property(retain) NSTimer *timer;
 @property(retain) NSWindow *window;
@@ -103,6 +105,7 @@ static NSView *cuSeparator(void) {
 @property(retain) NSButton *stopButton;
 @property(retain) NSButton *updateButton;
 @property(retain) NSMenuItem *previewItem;
+@property(retain) NSMenuItem *containerItem;
 @property(retain) NSMenuItem *pauseItem;
 @property(retain) NSMenuItem *stopItem;
 @property(retain) NSDictionary *state;
@@ -139,6 +142,8 @@ static NSView *cuSeparator(void) {
   NSMenu *menu=[NSMenu new];
   menu.autoenablesItems=NO;
   NSMenuItem *show=[menu addItemWithTitle:@"Computer Use…" action:@selector(show:) keyEquivalent:@""]; show.target=self;
+  self.containerItem=[menu addItemWithTitle:@"Show container preview" action:@selector(toggleContainerPreview:) keyEquivalent:@""];
+  self.containerItem.target=self; self.containerItem.enabled=NO;
   self.previewItem=[menu addItemWithTitle:@"Close preview" action:@selector(dismissPreview:) keyEquivalent:@""];
   self.previewItem.target=NSApp.delegate; self.previewItem.enabled=NO;
   [menu addItem:NSMenuItem.separatorItem];
@@ -159,6 +164,7 @@ static NSView *cuSeparator(void) {
   }
   self.consent=[[CUConsentPanel new] autorelease];
   self.sessionPill=[[CUSessionPillController new] autorelease];
+  if(@available(macOS 14.0, *)) self.containerPreview=[[CUContainerPreviewController new] autorelease];
   cuSendJSON(cuTrustSnapshot());
   cuSendJSON(@{@"command":@"capabilities",@"consent":@1,@"hostTrust":@1});
   cuSend(@"status");
@@ -249,6 +255,15 @@ static NSView *cuSeparator(void) {
   [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
 }
 - (void)pause:(id)sender { cuSend([self.state[@"mode"] isEqual:@"ready"]?@"pause":@"resume"); }
+- (void)toggleContainerPreview:(id)sender {
+  if(@available(macOS 14.0, *)) {
+    CUContainerPreviewController *cp=(CUContainerPreviewController *)self.containerPreview;
+    if(!cp || !cp.isActiveSession) return;
+    if(cp.isPanelVisible) [cp hideContainer];
+    else [cp showContainer];
+    self.containerItem.title=cp.isPanelVisible?@"Hide container preview":@"Show container preview";
+  }
+}
 - (void)stop:(id)sender { [self.trustAuthContext invalidate]; self.trustAuthContext=nil; cuSend(@"stop"); }
 - (void)check:(id)sender { self.checkResult.stringValue=@"Checking the practice window…"; cuSend(@"check"); }
 - (void)help:(id)sender { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/codewhale-hq/codewhale-cu-plugin/blob/main/docs/TROUBLESHOOTING.md"]]; }
@@ -341,14 +356,23 @@ static NSView *cuSeparator(void) {
 - (void)render:(NSDictionary *)state {
   self.state=state;
   [self.consent handle:state[@"consent"]];
-  [self.sessionPill updateWithState:state controlTarget:self];
+  BOOL containerStreaming=NO;
+  if(@available(macOS 14.0, *)) {
+    CUContainerPreviewController *cp=(CUContainerPreviewController *)self.containerPreview;
+    containerStreaming=[cp updateWithState:state];
+    self.containerItem.enabled=cp!=nil && cp.isActiveSession;
+    self.containerItem.title=(cp!=nil && cp.isPanelVisible)?@"Hide container preview":@"Show container preview";
+  }
+  if(containerStreaming) [self.sessionPill invalidate];
+  else [self.sessionPill updateWithState:state controlTarget:self];
   [self renderHosts];
   NSString *mode=state[@"mode"]?:@"stopped"; BOOL ready=[mode isEqual:@"ready"], pending=[state[@"cleanupPending"] boolValue];
   NSArray *sessions=state[@"sessions"]?:@[];
   BOOL foreground=NO, running=NO; NSMutableArray *lines=[NSMutableArray new];
   for(NSDictionary *session in sessions) {
     BOOL shared=[session[@"mode"] isEqual:@"foreground"]; foreground|=shared; running|=[session[@"action"] isKindOfClass:NSString.class];
-    if(lines.count<4) [lines addObject:[NSString stringWithFormat:@"%@ · %@",session[@"target"][@"name"]?:@"Application",shared?@"Foreground":@"Background"]];
+    BOOL parked=[session[@"target"][@"parked"] boolValue];
+    if(lines.count<4) [lines addObject:[NSString stringWithFormat:@"%@ · %@",session[@"target"][@"name"]?:@"Application",shared?@"Foreground":parked?@"Container":@"Background"]];
   }
   if(sessions.count>4) [lines addObject:[NSString stringWithFormat:@"And %lu more sessions",(unsigned long)sessions.count-4]];
   BOOL setupRequired=!AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess(), waiting=[state[@"consent"] isKindOfClass:NSDictionary.class];
@@ -404,7 +428,7 @@ static NSView *cuSeparator(void) {
   if(cuControlFD<0) return;
   char bytes[4096]; ssize_t count;
   while((count=read(cuControlFD,bytes,sizeof bytes))>0) [cuControlBuffer appendBytes:bytes length:(NSUInteger)count];
-  if(count==0) { cuControlFD=-1; if(cuControlWriter) { if(cuControlWriterSuspended) { cuControlWriterSuspended=NO; dispatch_resume(cuControlWriter); } dispatch_source_cancel(cuControlWriter); cuControlWriter=NULL; } dispatch_source_cancel(cuControlReader); [self.trustAuthContext invalidate]; self.trustAuthContext=nil; [self.consent withdraw]; [self.sessionPill invalidate]; self.activity.stringValue=@"Helper disconnected"; self.targets.stringValue=@"Quit and reopen Computer Use to reconnect."; self.pauseButton.enabled=NO; self.stopButton.enabled=NO; self.checkButton.enabled=NO; self.pauseItem.enabled=NO; self.stopItem.enabled=NO; self.updateButton.enabled=NO; [self renderHosts]; return; }
+  if(count==0) { cuControlFD=-1; if(cuControlWriter) { if(cuControlWriterSuspended) { cuControlWriterSuspended=NO; dispatch_resume(cuControlWriter); } dispatch_source_cancel(cuControlWriter); cuControlWriter=NULL; } dispatch_source_cancel(cuControlReader); [self.trustAuthContext invalidate]; self.trustAuthContext=nil; [self.consent withdraw]; [self.sessionPill invalidate]; if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.containerPreview invalidate]; self.containerItem.enabled=NO; self.activity.stringValue=@"Helper disconnected"; self.targets.stringValue=@"Quit and reopen Computer Use to reconnect."; self.pauseButton.enabled=NO; self.stopButton.enabled=NO; self.checkButton.enabled=NO; self.pauseItem.enabled=NO; self.stopItem.enabled=NO; self.updateButton.enabled=NO; [self renderHosts]; return; }
   if(cuControlBuffer.length>262144) { [cuControlBuffer setLength:0]; shutdown(cuControlFD,SHUT_RDWR); return; }
   while(YES) {
     const char *start=cuControlBuffer.bytes; const char *end=memchr(start,'\n',cuControlBuffer.length); if(!end) break;

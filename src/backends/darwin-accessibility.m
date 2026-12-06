@@ -42,6 +42,10 @@ static void cuLockInput(void) {
   NSString *dir=[NSHomeDirectory() stringByAppendingPathComponent:@".codewhale-cu"];
 #ifdef CU_TEST
   if(cuTestLockDir) dir=cuTestLockDir;
+  else {
+    const char *envLock=getenv("CODEWHALE_CU_TEST_LOCK_DIR");
+    if(envLock && envLock[0]) dir=[NSString stringWithUTF8String:envLock];
+  }
 #endif
   [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:nil];
   int fd=open([[dir stringByAppendingPathComponent:@"input.lock"] fileSystemRepresentation],O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
@@ -57,6 +61,10 @@ static BOOL cuFrontmostIsPid(pid_t pid);
 static pid_t cuAgentFrontPid(void);
 static BOOL cuScreenLocked(void);
 static NSNumber *cuWindowOnCurrentSpace(uint32_t wid);
+static BOOL cuIsSharingIndicatorWindow(NSDictionary *w);
+static BOOL cuIsContainerDisplayID(CGDirectDisplayID did);
+static BOOL cuIsRetiredContainerDisplayID(CGDirectDisplayID did);
+static BOOL cuContainerContainsPoint(CGPoint p);
 static BOOL cuIsOwnHelper(NSRunningApplication *a) {
   if(a.processIdentifier == getpid()) return YES;
   NSString *bid = a.bundleIdentifier;
@@ -202,6 +210,7 @@ static BOOL cuWindowAtPointForPid(pid_t pid, CGPoint p, uint32_t *outWin, CGRect
   NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
   for(NSDictionary *w in windows) {
     if([w[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid || [w[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+    if(cuIsSharingIndicatorWindow(w)) continue;
     NSNumber *alpha = w[(__bridge NSString *)kCGWindowAlpha];
     if(alpha && alpha.doubleValue <= 0) continue;
     CGRect frame;
@@ -480,6 +489,7 @@ static BOOL cuWindowNumberForFrame(pid_t pid, CGRect axFrame, uint32_t *outWin) 
   for(NSDictionary *w in windows) {
     if([w[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid) continue;
     if([w[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+    if(cuIsSharingIndicatorWindow(w)) continue;
     CGRect b;
     if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], &b)) continue;
     if(fabs(b.origin.x - axFrame.origin.x) > 2 || fabs(b.origin.y - axFrame.origin.y) > 2) continue;
@@ -1061,10 +1071,12 @@ static BOOL cuElementWindow(id element, pid_t preferPid, uint32_t *outWin, pid_t
   }
   return NO;
 }
+#import "darwin-container.h"
 static NSDictionary *capturableWindow(NSArray *windows, pid_t pid, NSString *name, CGRect preferred) {
   NSDictionary *matched=nil;
   for(NSDictionary *w in windows) {
     if([w[(__bridge NSString *)kCGWindowOwnerPID] intValue]!=pid || [w[(__bridge NSString *)kCGWindowLayer] intValue]!=0) continue;
+    if(cuIsSharingIndicatorWindow(w)) continue;
     CGRect b; if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds],&b) || b.size.width<1 || b.size.height<1) continue;
     if(fabs(b.origin.x-preferred.origin.x)>1 || fabs(b.origin.y-preferred.origin.y)>1 || fabs(b.size.width-preferred.size.width)>1 || fabs(b.size.height-preferred.size.height)>1) continue;
     if(matched) @throw [NSException exceptionWithName:@"window" reason:@"the selected window is ambiguous; observe the app windows again" userInfo:nil];
@@ -1722,6 +1734,7 @@ static NSDictionary *windowAtPoint(NSArray *windows, CGPoint p) {
       NSNumber *alpha=w[(__bridge NSString *)kCGWindowAlpha], *layer=w[(__bridge NSString *)kCGWindowLayer]?:@0;
       if(alpha && [alpha doubleValue]<=0) { [skipped addObject:@{@"owner":name,@"why":@"transparent"}]; continue; }
       if(cuIsAgentCursorWindow(w)) { [skipped addObject:@{@"owner":name,@"why":@"agent_cursor"}]; continue; }
+      if(cuIsSharingIndicatorWindow(w)) { [skipped addObject:@{@"owner":name,@"why":@"sharing_indicator"}]; continue; }
       return @{@"found":@YES,@"owner_pid":@(owner),@"owner_name":name,
                @"window_id":w[(__bridge NSString *)kCGWindowNumber]?:@0,@"layer":layer,
                @"skipped":skipped};
@@ -1804,7 +1817,7 @@ static BOOL cuPointCovered(NSArray *windows, CGPoint p, pid_t target, NSArray *o
     CGRect b;
     if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds],&b) || !CGRectContainsPoint(b,p)) continue;
     NSNumber *owner=w[(__bridge NSString *)kCGWindowOwnerPID], *alpha=w[(__bridge NSString *)kCGWindowAlpha];
-    if((alpha && [alpha doubleValue]<=0) || [ownPids containsObject:owner?:@0] || [w[(__bridge NSString *)kCGWindowLayer] intValue]>=kCGDockWindowLevel) continue;
+    if((alpha && [alpha doubleValue]<=0) || [ownPids containsObject:owner?:@0] || [w[(__bridge NSString *)kCGWindowLayer] intValue]>=kCGDockWindowLevel || cuIsSharingIndicatorWindow(w)) continue;
     return [owner intValue]!=target;
   }
   return NO;
@@ -1830,7 +1843,7 @@ static id execute(NSDictionary *p) {
     return cuPostKey(args,[args[@"input_app_ref"][@"pid"] intValue]);
   }
   cuCheckCancelled();
-  if([tool isEqual:@"input_capabilities"]) return @{@"pid_input":@1,@"agent_cursor":@1,@"agent":@1,@"screen_lock_check":@1,@"input_lease":@1,@"owner_pipe":@YES,@"record_owner_pipe":@1,@"window_ocr":@1,@"element_identity":@1,@"background_actions":@1,@"background_focus_guard":@1,@"focus_lease":@1,@"focused_control":@1,@"window_record":@(cuResolveBgPointer()?1:0),@"hid_pointer":@1,@"input_owner":@1,@"observed_window_input":@1,@"targeted_keys":@1,@"window_text_input":@1,@"literal_text_replace":@1,@"pointer_context":@1,@"pointer_owner_validation":@1,@"menu_path":@1};
+  if([tool isEqual:@"input_capabilities"]) return @{@"pid_input":@1,@"agent_cursor":@1,@"agent":@1,@"screen_lock_check":@1,@"input_lease":@1,@"owner_pipe":@YES,@"record_owner_pipe":@1,@"window_ocr":@1,@"element_identity":@1,@"background_actions":@1,@"background_focus_guard":@1,@"focus_lease":@1,@"focused_control":@1,@"window_record":@(cuResolveBgPointer()?1:0),@"hid_pointer":@1,@"input_owner":@1,@"observed_window_input":@1,@"targeted_keys":@1,@"window_text_input":@1,@"literal_text_replace":@1,@"pointer_context":@1,@"pointer_owner_validation":@1,@"menu_path":@1,@"container":@1,@"virtual_display":@(NSClassFromString(@"CGVirtualDisplay")!=nil?1:0),@"window_stream":@1};
   if([tool isEqual:@"front_lease_watchdog"]) {
     long long remaining = [args[@"deadline"] longLongValue] - (long long)([NSDate new].timeIntervalSince1970 * 1000);
     if(remaining > 0 && remaining < 30000) usleep((useconds_t)remaining * 1000);
@@ -1923,11 +1936,17 @@ static id execute(NSDictionary *p) {
     return @{@"apps":apps};
   }
   if([tool isEqual:@"displays"]) {
-    uint32_t n=0; CGGetActiveDisplayList(0,NULL,&n); CGDirectDisplayID ids[n]; CGGetActiveDisplayList(n,ids,&n);
+    uint32_t n=0; CGGetActiveDisplayList(0,NULL,&n); CGDirectDisplayID ids[n > 0 ? n : 1]; if(n > 0) CGGetActiveDisplayList(n,ids,&n);
     NSMutableArray *out=[NSMutableArray array];
-    for(uint32_t i=0;i<n;i++){ CGRect b=CGDisplayBounds(ids[i]); CGDisplayModeRef mode=CGDisplayCopyDisplayMode(ids[i]);
+    for(uint32_t i=0;i<n;i++){
+      if(cuIsRetiredContainerDisplayID(ids[i])) continue;
+      BOOL isContainer=cuIsContainerDisplayID(ids[i]);
+      CGDisplayModeRef mode=CGDisplayCopyDisplayMode(ids[i]);
+      if(!mode) continue;
+      CGRect b=CGDisplayBounds(ids[i]);
       size_t w=CGDisplayModeGetPixelWidth(mode),h=CGDisplayModeGetPixelHeight(mode); CGDisplayModeRelease(mode);
-      [out addObject:@{@"index":@(i+1),@"id":@(ids[i]),@"main":@(ids[i]==CGMainDisplayID()),@"points":@{@"x":@(b.origin.x),@"y":@(b.origin.y),@"w":@(b.size.width),@"h":@(b.size.height)},@"pixels":@{@"w":@(w),@"h":@(h)},@"scale":@(w/b.size.width)}]; }
+      if(b.size.width < 1 || b.size.height < 1) continue;
+      [out addObject:@{@"index":@(out.count+1),@"id":@(ids[i]),@"main":@(ids[i]==CGMainDisplayID()),@"virtual":@(isContainer),@"container":@(isContainer),@"points":@{@"x":@(b.origin.x),@"y":@(b.origin.y),@"w":@(b.size.width),@"h":@(b.size.height)},@"pixels":@{@"w":@(w),@"h":@(h)},@"scale":@(w/b.size.width)}]; }
     return out;
   }
   if([tool isEqual:@"preview_notify"]) {
@@ -1949,6 +1968,7 @@ static id execute(NSDictionary *p) {
     if(!valid && [args[@"allow_off_space"] boolValue] && index==0) {
       for(NSDictionary *w in windows) {
         if([w[(__bridge NSString *)kCGWindowOwnerPID] intValue]!=a.processIdentifier || [w[(__bridge NSString *)kCGWindowLayer] intValue]!=0) continue;
+        if(cuIsSharingIndicatorWindow(w)) continue;
         CGRect b; if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds],&b) || b.size.width<40 || b.size.height<40) continue;
         uint32_t wid=[w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
         if(![cuWindowOnCurrentSpace(wid) isEqual:@NO]) continue;
@@ -2158,9 +2178,12 @@ static id execute(NSDictionary *p) {
     double glide=MIN(MAX([agentPointer[@"glide_ms"] doubleValue],0),600);
     NSArray *ownPids=[[NSRunningApplication runningApplicationsWithBundleIdentifier:@"net.codewhale.computer-use"] valueForKey:@"processIdentifier"];
     NSArray *onScreen=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
-    BOOL covered=cuPointCovered(onScreen,CGPointMake([agentPointer[@"x"] doubleValue],[agentPointer[@"y"] doubleValue]),resolve(args[@"input_app_ref"]).processIdentifier,ownPids);
+    CGPoint ap=CGPointMake([agentPointer[@"x"] doubleValue],[agentPointer[@"y"] doubleValue]);
+    pid_t targetPid=resolve(args[@"input_app_ref"]).processIdentifier;
+    BOOL covered=cuPointCovered(onScreen,ap,targetPid,ownPids);
+    BOOL inContainer=cuContainerContainsPoint(ap);
     [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.agent-cursor" object:nil
-      userInfo:@{@"x":agentPointer[@"x"],@"y":agentPointer[@"y"],@"click":@([agentPointer[@"click"] boolValue] && !covered),@"covered":@(covered),@"glide_ms":@(glide)} deliverImmediately:YES];
+      userInfo:@{@"x":agentPointer[@"x"],@"y":agentPointer[@"y"],@"click":@([agentPointer[@"click"] boolValue] && (!covered || inContainer)),@"covered":@(covered),@"in_container":@(inContainer),@"pid":@(targetPid),@"glide_ms":@(glide)} deliverImmediately:YES];
     if(glide>0) usleep((useconds_t)(glide*1000));
   }
   if(mutates) { cuCheckCancelled(); cuLockInput(); }
@@ -2595,6 +2618,7 @@ static NSArray<NSDictionary *> *cuAgentWindows(void) {
     int layer = [w[(__bridge NSString *)kCGWindowLayer] intValue];
     pid_t pid = [w[(__bridge NSString *)kCGWindowOwnerPID] intValue];
     if(pid == own || !((layer >= 0 && layer <= 20) || layer == kCGPopUpMenuWindowLevel)) continue;
+    if(cuIsSharingIndicatorWindow(w)) continue;
     CGRect b = CGRectZero;
     CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], &b);
     if(b.size.width < 2 || b.size.height < 2) continue;
@@ -3015,13 +3039,30 @@ static void cuAgentCapture(NSDictionary *req, void (^reply)(NSDictionary *)) {
   BOOL png = [req[@"format"] isEqual:@"png"];
   if(!wid || ![file isKindOfClass:NSString.class] || !file.length) { reply(@{ @"ok": @NO, @"error": @"bad_args" }); return; }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+    NSString *revokeReason = nil;
+    if(cuResidentStreamIsRevoked(&revokeReason)) {
+      reply(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"sharing_stopped: %@; capture refused", revokeReason] });
+      return;
+    }
     if(cuScreenLocked()) { reply(@{ @"ok": @NO, @"error": @"screen_locked" }); return; }
     NSNumber *onSpace = cuWindowOnCurrentSpace(wid);
     NSMutableArray *tried = [NSMutableArray array];
     CGImageRef image = NULL;
     NSString *route = nil;
+    CGImageRef streamImg = cuResidentStreamCopyFrame(wid);
+    if(streamImg) {
+      if(cuImageBlank(streamImg)) {
+        CGImageRelease(streamImg);
+        [tried addObject:@{ @"route": @"screencapturekit-stream", @"ok": @NO, @"reason": @"blank frame" }];
+      } else {
+        image = streamImg;
+        route = @"screencapturekit-stream";
+        [tried addObject:@{ @"route": @"screencapturekit-stream", @"ok": @YES, @"reason": NSNull.null }];
+      }
+    }
     NSArray *order = [onSpace isEqual:@NO] ? @[@"window-backing-store", @"screencapturekit"] : @[@"screencapturekit", @"window-backing-store"];
     for(NSString *r in order) {
+      if(image) break;
       NSString *why = nil;
       CGImageRef candidate = NULL;
       if([r isEqual:@"screencapturekit"]) {
@@ -3072,6 +3113,10 @@ static void cuAgentExecute(NSDictionary *req, void (^reply)(NSDictionary *)) {
     NSDictionary *body;
     @try {
       cuCheckCancelled();
+      NSString *revokeReason = nil;
+      if(![tool isEqual:@"agent_cursor"] && ![tool isEqual:@"input_capabilities"] && ![tool isEqual:@"permissions"] && ![tool isEqual:@"displays"] && ![tool isEqual:@"list_apps"] && cuResidentStreamIsRevoked(&revokeReason)) {
+        @throw [NSException exceptionWithName:@"sharing_stopped" reason:[NSString stringWithFormat:@"sharing_stopped: %@; no input was sent", revokeReason] userInfo:nil];
+      }
       NSMutableDictionary *input=[args mutableCopy]; input[@"owner_pipe"]=@NO;
       id result=execute(@{@"tool":tool,@"args":input});
       cuCheckCancelled();
@@ -3095,7 +3140,7 @@ static void cuAgentHandle(NSDictionary *req) {
   @try {
     if([cmd isEqual:@"hello"]) {
       cuAgentResolve();
-      reply(@{ @"ok": @YES, @"agent": @1, @"capture": @1, @"native_rpc": @1, @"pid": @(getpid()), @"key_focus_guard": @(cuStealFocus && cuReleaseFocus && cuMainConn && cuKeyFocus ? 1 : 0),
+      reply(@{ @"ok": @YES, @"agent": @1, @"capture": @1, @"native_rpc": @1, @"container": @1, @"virtual_display": @(NSClassFromString(@"CGVirtualDisplay") != nil ? 1 : 0), @"window_stream": @1, @"pid": @(getpid()), @"key_focus_guard": @(cuStealFocus && cuReleaseFocus && cuMainConn && cuKeyFocus ? 1 : 0),
                @"display_awake": @(cuPMCreate ? 1 : 0), @"accessibility": @(AXIsProcessTrusted()) });
     } else if([cmd isEqual:@"status"]) {
       NSDictionary *live = @{ @"screen_locked": @(cuScreenLocked()), @"front_pid": @(cuAgentFrontPid()), @"key_focus_pid": @(cuAgentKeyFocusPid()) };
@@ -3113,15 +3158,39 @@ static void cuAgentHandle(NSDictionary *req) {
     else if([cmd isEqual:@"settle"]) cuAgentSettle(req, reply);
     else if([cmd isEqual:@"wait_window"]) cuAgentWaitWindow(req, reply);
     else if([cmd isEqual:@"capture"]) cuAgentCapture(req, reply);
-    else if([cmd isEqual:@"intent"]) {
+    else if([cmd isEqual:@"container_park"]) {
+      dispatch_async(cuCommandQ, ^{ @autoreleasepool {
+        @try { reply(cuContainerPark(req)); }
+        @catch(NSException *e) { reply(@{ @"ok": @NO, @"error": e.reason ?: e.name }); }
+      } });
+    } else if([cmd isEqual:@"container_unpark"]) {
+      dispatch_async(cuCommandQ, ^{ @autoreleasepool {
+        @try { reply(cuContainerUnpark(req)); }
+        @catch(NSException *e) { reply(@{ @"ok": @NO, @"error": e.reason ?: e.name }); }
+      } });
+    } else if([cmd isEqual:@"container_status"]) {
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+        @try { reply(cuContainerStatus()); }
+        @catch(NSException *e) { reply(@{ @"ok": @NO, @"error": e.reason ?: e.name }); }
+      } });
+    } else if([cmd isEqual:@"container_close"]) {
+      dispatch_async(cuCommandQ, ^{ @autoreleasepool {
+        @try { cuContainerTeardownAll(); reply(@{ @"ok": @YES }); }
+        @catch(NSException *e) { reply(@{ @"ok": @NO, @"error": e.reason ?: e.name }); }
+      } });
+    } else if([cmd isEqual:@"stream_attach"]) {
+      cuResidentStreamAttach(req, reply);
+    } else if([cmd isEqual:@"stream_detach"]) {
+      cuResidentStreamDetachAsync(req, reply);
+    } else if([cmd isEqual:@"intent"]) {
       @synchronized(cuAgentLock) { cuEpoch++; cuLate = nil; [cuWatches removeAllObjects]; }
       reply(@{ @"ok": @YES });
     } else reply(@{ @"ok": @NO, @"error": @"unknown_command" });
   } @catch(NSException *e) { reply(@{ @"ok": @NO, @"error": e.reason ?: e.name }); }
 }
 static int cuAgentMain(void) {
-  signal(SIGTERM, SIG_DFL);
-  signal(SIGINT, SIG_DFL);
+  signal(SIGTERM, SIG_IGN);
+  signal(SIGINT, SIG_IGN);
   cuAgentLock = [NSObject new];
   cuCommandQ=dispatch_queue_create("net.codewhale.computer-use.native",DISPATCH_QUEUE_SERIAL);
   cuCommandJobs=[NSMutableDictionary dictionary];
@@ -3132,19 +3201,32 @@ static int cuAgentMain(void) {
   cuAgentActions = [NSMutableDictionary dictionary];
   cuTargetTaps = [NSMutableDictionary dictionary];
   cuAgentResolve();
+  cuContainerInit();
   fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK);
   NSMutableData *buffer = [NSMutableData data];
   dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0, dispatch_get_main_queue());
+  __block BOOL shuttingDown = NO;
   void (^shutdown)(void)=^{
+      if(shuttingDown) return;
+      shuttingDown = YES;
       dispatch_source_cancel(source); cuCancelled=1;
       @synchronized(cuAgentLock) { for(NSProgress *job in cuCommandJobs.allValues) [job cancel]; }
-      dispatch_async(cuCommandQ, ^{ dispatch_async(dispatch_get_main_queue(), ^{
-        @synchronized(cuAgentLock) { if(cuAwakeId && cuPMRelease) cuPMRelease(cuAwakeId); cuAwakeId=0; }
-        cuRemoveTap(cuFrontTap);
-        for(NSValue *v in cuTargetTaps.allValues) cuRemoveTap((CFMachPortRef)v.pointerValue);
-        exit(0);
-      }); });
+      dispatch_async(cuCommandQ, ^{
+        cuContainerTeardownAll();
+        dispatch_async(dispatch_get_main_queue(), ^{
+          @synchronized(cuAgentLock) { if(cuAwakeId && cuPMRelease) cuPMRelease(cuAwakeId); cuAwakeId=0; }
+          cuRemoveTap(cuFrontTap);
+          for(NSValue *v in cuTargetTaps.allValues) cuRemoveTap((CFMachPortRef)v.pointerValue);
+          exit(0);
+        });
+      });
   };
+  dispatch_source_t sigTerm = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+  dispatch_source_set_event_handler(sigTerm, shutdown);
+  dispatch_resume(sigTerm);
+  dispatch_source_t sigInt = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+  dispatch_source_set_event_handler(sigInt, shutdown);
+  dispatch_resume(sigInt);
   dispatch_source_set_event_handler(source, ^{ @autoreleasepool {
     uint8_t chunk[65536];
     ssize_t n = read(STDIN_FILENO, chunk, sizeof chunk);

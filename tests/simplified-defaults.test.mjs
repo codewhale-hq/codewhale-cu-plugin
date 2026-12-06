@@ -147,17 +147,20 @@ test("standard MCP server works without host attestation: kill_app, app_script, 
   assert.equal(retriedCoordType.ok, true, JSON.stringify(retriedCoordType));
 });
 
-test("darwin backend runs background-first and falls back automatically to foreground/HID in standard mode", async (t) => {
+test("darwin backend stays background-only by default (auto-binding clicks without HID takeover) and falls back to foreground/HID only when explicitly allowed", async (t) => {
   const prevApproval = process.env.CODEWHALE_CU_APPROVAL;
   const prevBin = process.env.CODEWHALE_CU_HELPER_BIN;
+  const prevTakeover = process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
   const fakeBin = path.join(stateDir, "fake-ax");
   fs.writeFileSync(fakeBin, "");
   process.env.CODEWHALE_CU_HELPER_BIN = fakeBin;
   delete process.env.CODEWHALE_CU_APPROVAL;
+  delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
   t.after(() => {
     consent.revokeForeground("local");
     if (prevApproval === undefined) delete process.env.CODEWHALE_CU_APPROVAL; else process.env.CODEWHALE_CU_APPROVAL = prevApproval;
     if (prevBin === undefined) delete process.env.CODEWHALE_CU_HELPER_BIN; else process.env.CODEWHALE_CU_HELPER_BIN = prevBin;
+    if (prevTakeover === undefined) delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER; else process.env.CODEWHALE_CU_ALLOW_TAKEOVER = prevTakeover;
   });
 
   const seen = [];
@@ -169,6 +172,9 @@ test("darwin backend runs background-first and falls back automatically to foreg
         seen.push(req);
         if (req.tool === "input_capabilities") {
           return { code: 0, stdout: JSON.stringify({ window_record: 1, pid_input: 1, hid_pointer: 1, input_owner: 1, element_identity: 1, background_actions: 1, background_focus_guard: 1, input_lease: 1, targeted_keys: 1, window_text_input: 1 }), stderr: "" };
+        }
+        if (req.tool === "input_owner") {
+          return { code: 0, stdout: JSON.stringify({ pid: 777, name: "Calc", bundle_id: "org.libreoffice.script" }), stderr: "" };
         }
         if (req.tool === "app_info") {
           return { code: 0, stdout: JSON.stringify({ found: true, name: "Calc", pid: 777, bundle_id: "org.libreoffice.script", frontmost: false }), stderr: "" };
@@ -184,26 +190,20 @@ test("darwin backend runs background-first and falls back automatically to foreg
     },
   });
 
-  const unboundClick = await backend.left_click({ target: { type: "coordinate", x: 100, y: 200 } });
-  assert.equal(unboundClick.action_sent, true);
-  assert.equal(unboundClick.strategy, "hid-fallback");
-  assert.equal(seen.at(-1).tool, "hid_pointer");
-
-  const unboundType = await backend.type({ text: "hello" });
-  assert.equal(unboundType.action_sent, true);
-  assert.equal(seen.at(-1).tool, "type");
-  assert.equal(seen.at(-1).args.foreground_input, true);
-
-  await backend.open_application({ name: "Calc", activate: false });
+  behavior = { hit_test: () => ({ code: 0, stdout: JSON.stringify({ found: false }), stderr: "" }) };
+  const autoBoundClick = await backend.left_click({ target: { type: "coordinate", x: 100, y: 200 } });
+  assert.equal(autoBoundClick.action_sent, true);
+  assert.equal(autoBoundClick.pointer_moved, false);
+  assert.equal(autoBoundClick.auto_bound?.pid, 777);
+  assert.equal(seen.at(-1).tool, "bg_pointer");
+  assert.equal(seen.some((r) => r.tool === "hid_pointer"), false);
 
   behavior = {
     hit_test: () => ({ code: 1, stdout: "", stderr: "pointer_reading_toolkit: VCL cannot take background clicks" }),
     bg_pointer: () => ({ code: 1, stdout: "", stderr: "pointer_reading_toolkit: VCL cannot take background clicks" }),
   };
-  const vclClick = await backend.left_click({ target: { type: "coordinate", x: 50, y: 60 } });
-  assert.equal(vclClick.action_sent, true);
-  assert.equal(vclClick.strategy, "hid-fallback");
-  assert.equal(vclClick.fallback_from, "pointer_reading_toolkit");
+  await assert.rejects(() => backend.left_click({ target: { type: "coordinate", x: 50, y: 60 } }), (err) => err.code === "pointer_reading_toolkit");
+  assert.equal(seen.some((r) => r.tool === "hid_pointer"), false);
 
   behavior = {
     perform_action: () => ({ code: 1, stdout: "", stderr: "action is not advertised by this element" }),
@@ -212,7 +212,18 @@ test("darwin backend runs background-first and falls back automatically to foreg
   };
   const elClick = await backend.left_click({ target: { type: "element", app_ref: { pid: 777 }, windowIndex: 0, path: [0, 1], role: "AXButton", x: 50, y: 60 } });
   assert.equal(elClick.action_sent, true);
+  assert.equal(elClick.pointer_moved, false);
   assert.equal(elClick.fallback_from, "a11y_failed");
+
+  consent.recordForeground("local", "allow", { remember: false });
+  behavior = {
+    hit_test: () => ({ code: 1, stdout: "", stderr: "pointer_reading_toolkit: VCL cannot take background clicks" }),
+    bg_pointer: () => ({ code: 1, stdout: "", stderr: "pointer_reading_toolkit: VCL cannot take background clicks" }),
+  };
+  const vclClick = await backend.left_click({ target: { type: "coordinate", x: 50, y: 60 } });
+  assert.equal(vclClick.action_sent, true);
+  assert.equal(vclClick.strategy, "hid-fallback");
+  assert.equal(vclClick.fallback_from, "pointer_reading_toolkit");
 
   behavior = {
     bg_key: () => ({ code: 1, stdout: "", stderr: "key_window_unconfirmed: window not key" }),
@@ -393,6 +404,7 @@ test("darwin backend strips caller-injected internal args, enforces foreground_d
   );
   assert.equal(seen.slice(beforeWrongApp).some((r) => r.tool === "bg_pointer" || r.tool === "hid_pointer"), false);
 
+  consent.recordForeground("local", "allow", { remember: false });
   consent.record("local", ["bundle:com.secret.vault"], "deny", { remember: false });
   const beforeDeniedHid = seen.length;
   behavior = {
@@ -643,12 +655,13 @@ test("native Obj-C skips agent cursor panel in windowAtPoint and enforces hid_po
   assert.equal(realHelperHit.status, 0, realHelperHit.stderr);
   assert.equal(JSON.parse(realHelperHit.stdout).owner_pid, 111);
 
-  const strictHid = spawnSync(binary, [JSON.stringify({ tool: "hid_pointer", args: { app_scoped: true, foreground_input: false, focus_lease: false, steps: [{ x: 10, y: 10, type: 5 }] } })], { encoding: "utf8" });
+  const isolatedEnv = { ...process.env, HOME: dir, CODEWHALE_CU_TEST_LOCK_DIR: dir };
+  const strictHid = spawnSync(binary, [JSON.stringify({ tool: "hid_pointer", args: { app_scoped: true, foreground_input: false, focus_lease: false, steps: [{ x: 10, y: 10, type: 5 }] } })], { encoding: "utf8", env: isolatedEnv });
   assert.equal(strictHid.status, 1);
   assert.match(strictHid.stderr, /background_focus_required/);
 
   for (const steps of [[], ["not-an-obj"], [{}], [{ x: "bad", y: 10 }], [{ x: 10, y: 10, scroll: [1] }]]) {
-    const bad = spawnSync(binary, [JSON.stringify({ tool: "hid_pointer", args: { foreground_input: true, steps } })], { encoding: "utf8" });
+    const bad = spawnSync(binary, [JSON.stringify({ tool: "hid_pointer", args: { foreground_input: true, steps } })], { encoding: "utf8", env: isolatedEnv });
     assert.equal(bad.status, 1, JSON.stringify(steps));
     assert.match(bad.stderr, /hid_pointer/, JSON.stringify(steps));
   }

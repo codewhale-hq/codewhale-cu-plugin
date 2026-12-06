@@ -72,6 +72,7 @@ stop; never change targets or routes to bypass it.
 | `script_refused` | strict `app_script` policy (`CODEWHALE_CU_APPROVAL=strict`, `CODEWHALE_CU_APP_SCRIPT=apps`, or `off`) refused the script | use the host's shell for shell work, or name the app literally; never rewrite the script to bypass a strict policy |
 | `not_replayable` | a trajectory step contains saved capture pins, redacted text or a consent decision | replay stops there; observe and plan a new action, preserving the actual permission and confirmation gates; never strip or remap pins |
 | `foreground_denied` | the user denied shared-desktop (foreground) control | work background-only; do not retry `activate:true` |
+| `sharing_stopped` | the user stopped macOS window sharing (clicked Stop Sharing on the purple sharing pill or Control Center) | stop acting and report to the user; parked windows are returned automatically and no input was sent |
 | `frame_refused` | the app refused both the position and the size write | the window is fullscreen, tiled or otherwise not movable by the app |
 | `trajectory_not_found` | no trajectory file matches the id (or none exist) | `trajectory {action:"status"}` lists recent files |
 | `replay_too_large` | the trajectory exceeds the 200-turn replay cap | split it, or replay a pruned copy |

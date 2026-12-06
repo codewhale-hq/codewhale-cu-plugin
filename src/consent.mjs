@@ -276,7 +276,7 @@ export function foregroundDecision(computerId) {
   const pick = [s && { ...s, persisted: s.persisted === true }, p && { ...p, persisted: true }]
     .filter(Boolean)
     .sort((a, b) => String(b.at).localeCompare(String(a.at)))[0];
-  if (!pick || (pick.decision !== "allow" && pick.decision !== "deny")) return host ? { state: "allowed", persisted: host.persisted } : { state: "undecided" };
+  if (!pick || (pick.decision !== "allow" && pick.decision !== "deny")) return host ? { state: "allowed", persisted: host.persisted, via: "scope:host" } : { state: "undecided" };
   return { state: pick.decision === "deny" ? "denied" : "allowed", persisted: pick.persisted };
 }
 

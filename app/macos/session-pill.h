@@ -33,14 +33,14 @@
   self.panel.releasedWhenClosed=NO;
   self.button=cuButton(@"Codewhale",self,@selector(showMenu:));
   self.panel.contentView.wantsLayer=YES; self.panel.contentView.layer.cornerRadius=15;
-  self.panel.contentView.layer.backgroundColor=NSColor.systemBlueColor.CGColor;
+  self.panel.contentView.layer.backgroundColor=NSColor.systemPurpleColor.CGColor;
   self.button.frame=NSMakeRect(0,0,154,30);
   self.button.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
   self.button.bordered=NO; self.button.font=[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
   self.button.image=[NSImage imageWithSystemSymbolName:@"person.crop.rectangle" accessibilityDescription:nil]?:[NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
   self.button.imagePosition=NSImageLeft; self.button.contentTintColor=NSColor.whiteColor;
   self.button.wantsLayer=YES; self.button.layer.cornerRadius=15;
-  self.button.layer.backgroundColor=NSColor.systemBlueColor.CGColor;
+  self.button.layer.backgroundColor=NSColor.systemPurpleColor.CGColor;
   self.button.cell.lineBreakMode=NSLineBreakByTruncatingTail;
   [self.panel.contentView addSubview:self.button];
   self.stopButton=cuButton(@"",self,@selector(stop:));

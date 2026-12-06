@@ -125,6 +125,22 @@ export function releaseSessionInput(sessionId, computerId = "local", { close = f
   });
 }
 
+export function unparkSession(sessionId, computerId = "local") {
+  const key = `${computerId}:${sessionId}`;
+  return enqueue(async () => {
+    const instance = backends.get(key);
+    const session = sessions.get(key);
+    const res = instance?.unparkContainer ? await withSignal(null, () => instance.unparkContainer()) : { unparked: false, restored: [] };
+    if (session?.target) {
+      session.target = { ...session.target, parked: false, virtualDisplayId: 0 };
+      if (session.displayTarget?.pid === session.target.pid) {
+        session.displayTarget = { ...session.displayTarget, parked: false, virtualDisplayId: 0 };
+      }
+    }
+    return res;
+  });
+}
+
 export function closeSession(sessionId, computerId = "local") {
   consent.withSession(sessionId, () => consent.dropSession(computerId));
   for (const [token, entry] of appScriptTokens) if (entry.sessionId === sessionId) appScriptTokens.delete(token);
@@ -951,11 +967,23 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
           await withSignal(null, () => instance.releaseInput?.());
           if (heldPointers.get(computerId) === key) heldPointers.delete(computerId);
         }
+        if (tool === "open_application" || data?.auto_bound) {
+          await withSignal(null, () => instance.rollbackBinding?.()).catch(() => {});
+        }
         throw error;
       }
       if (tool === "left_mouse_up" && heldPointers.get(computerId) === key) heldPointers.delete(computerId);
       if (tool === "open_application" && data?.resolved) {
-        session.target = { name: String(data.resolved.name ?? "Application").slice(0, 128), pid: data.resolved.pid };
+        const windowId = data.container?.window_id || data.first_window?.window_id || 0;
+        const parked = data.container?.parked === true;
+        const virtualDisplayId = data.container?.virtual_display_id || 0;
+        session.target = {
+          name: String(data.resolved.name ?? "Application").slice(0, 128),
+          pid: data.resolved.pid,
+          ...(windowId ? { windowId } : {}),
+          ...(parked ? { parked: true } : {}),
+          ...(virtualDisplayId ? { virtualDisplayId } : {}),
+        };
         session.displayTarget = session.target;
         session.targetRef = data.resolved;
         session.mode = data.shared_pointer || data.activate ? "foreground" : "background";
@@ -965,7 +993,27 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
           if (granted.state === "allowed" && granted.via !== "scope:host") consent.alias(computerId, consent.appKeys(data.resolved), { persisted: false, name: data.resolved.name ?? null });
         }
       }
-      if (tool === "get_app_state" && data?.found && Number.isInteger(data.pid) && data.pid > 0) session.displayTarget = { name: String(data.name ?? "Application").slice(0, 128), pid: data.pid };
+      if (data?.auto_bound?.pid && !session.target) {
+        const windowId = data.container?.window_id || data.window?.id || 0;
+        session.target = {
+          name: String(data.auto_bound.name ?? "Application").slice(0, 128),
+          pid: data.auto_bound.pid,
+          ...(windowId ? { windowId } : {}),
+        };
+        session.displayTarget = session.target;
+        session.targetRef = data.auto_bound;
+        session.mode = "background";
+      }
+      if (tool === "get_app_state" && data?.found && Number.isInteger(data.pid) && data.pid > 0) {
+        const carry = session.target?.pid === data.pid ? session.target : null;
+        session.displayTarget = {
+          name: String(data.name ?? "Application").slice(0, 128),
+          pid: data.pid,
+          ...(carry?.windowId ? { windowId: carry.windowId } : {}),
+          ...(carry?.parked ? { parked: true } : {}),
+          ...(carry?.virtualDisplayId ? { virtualDisplayId: carry.virtualDisplayId } : {}),
+        };
+      }
       return { ok: true, platform: process.platform, tool, data };
     }));
   } catch (err) {
