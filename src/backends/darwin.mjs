@@ -456,7 +456,11 @@ export function create({ exec }) {
       keep_display: keepDisplay,
     }, 6_000).catch(() => null);
     const restoredList = Array.isArray(res?.restored) ? res.restored : [];
-    const stillParked = restoredList.length > 0 && restoredList.every((r) => r.restored === false) && res?.virtual_display_active === true;
+    const stillParked = res?.virtual_display_active === true && (
+      restoredList.length > 0
+        ? restoredList.every((r) => r.restored === false)
+        : !keepDisplay && state.container?.parked === true
+    );
     if (state.container && !stillParked) {
       state.container = { ...state.container, parked: false, mode: "window", virtual_display_id: 0, virtual_bounds: null };
     }

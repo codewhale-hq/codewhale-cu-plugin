@@ -2646,7 +2646,7 @@ const HANDLERS = {
     // narrows the listing further, never widens it.
     const advertised = TOOLS.filter((t) => t.hidden !== true);
     if (!GRANT) return { tools: advertised };
-    const tools = advertised.filter((t) => t.name === "stop_computer_control" || t.name === "ui_control" || (t.name === "ui_live_frame" && ["screenshot", "preview", "get_app_state", "open_application"].some((g) => GRANT.has(g))) || GRANT.has(t.name) || (MERGED_EXPANSION[t.name] ?? []).some((wire) => GRANT.has(wire)));
+    const tools = advertised.filter((t) => t.name === "stop_computer_control" || t.name === "ui_control" || (t.name === "ui_live_frame" && ["screenshot", "zoom"].some((g) => GRANT.has(g))) || GRANT.has(t.name) || (MERGED_EXPANSION[t.name] ?? []).some((wire) => GRANT.has(wire)));
     const batchIndex = tools.findIndex((tool) => tool.name === "run_actions");
     if (batchIndex !== -1) {
       const batch = structuredClone(tools[batchIndex]);
