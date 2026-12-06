@@ -1,5 +1,9 @@
 # Release notes
 
+## Unreleased
+
+- Simplified the SEP-1865 MCP App live viewport (`ui://codewhale-cu/viewport.html`) and stopped duplicate chat cards: removed `_meta.ui` from `screenshot` and `zoom` so only `open_application` (inline) and `preview` (`aux_pane`) open viewports, auto-retired older inline cards when the active app switches, fixed `[hidden]` CSS specificity (eliminating the `↗↙` double-arrow and leaked `Expand` button in the side pane) and full-height `.stage` layout (removing dead vertical space in the side pane), shortened narrow-card headers to avoid truncation, and consolidated controls down to Focus/Background, Pause/Resume, Stop, and Recent Steps (removing the redundant Live/Refresh buttons and raw resolution footer).
+
 ## 0.17.1 — 2026-12-06
 
 - Hardened macOS isolated container mode, ScreenCaptureKit window sharing, and MCP session recovery so background automation never pops windows onto your main screen or locks up after app restarts:

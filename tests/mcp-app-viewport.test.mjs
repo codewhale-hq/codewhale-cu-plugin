@@ -94,8 +94,8 @@ test("MCP server advertises SEP-1865 ui:// viewport resource, tool _meta, aux_pa
   assert.equal(byName.get("preview")?._meta?.ui?.resourceUri, "ui://codewhale-cu/viewport.html");
   assert.equal(byName.get("preview")?._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0]?.type, "aux_pane");
   assert.equal(byName.get("open_application")?._meta?.ui?.resourceUri, "ui://codewhale-cu/viewport.html");
-  assert.equal(byName.get("screenshot")?._meta?.ui?.resourceUri, "ui://codewhale-cu/viewport.html");
-  assert.equal(byName.get("zoom")?._meta?.ui?.resourceUri, "ui://codewhale-cu/viewport.html");
+  assert.equal(byName.get("screenshot")?._meta?.ui, undefined, "screenshot must not spawn duplicate inline viewports");
+  assert.equal(byName.get("zoom")?._meta?.ui, undefined, "zoom must not spawn duplicate inline viewports");
   assert.deepEqual(byName.get("ui_live_frame")?._meta?.ui?.visibility, ["app"]);
   assert.deepEqual(byName.get("ui_control")?._meta?.ui?.visibility, ["app"]);
   assert.equal(byName.get("ui_live_frame")?.annotations?.readOnlyHint, true);

@@ -854,9 +854,9 @@ test("viewport.html state machine handles Antigravity layout, serverTools, stopp
     }
 
     const els = Object.fromEntries([
-      "shell", "title", "modeBadge", "computerBadge", "returnBtn", "liveBtn",
-      "refreshBtn", "stopBtn", "stage", "frameImg", "cursor", "emptyState",
-      "emptyTitle", "emptySub", "statusLine", "dimLine",
+      "shell", "title", "modeBadge", "computerBadge", "returnBtn", "reconnectBtn",
+      "stopBtn", "stage", "frameImg", "cursor", "emptyState",
+      "emptyTitle", "emptySub", "statusLine",
     ].map((id) => [id, makeEl(id)]));
     const docEl = makeEl("html");
     const bodyEl = makeEl("body");
@@ -962,34 +962,27 @@ test("viewport.html state machine handles Antigravity layout, serverTools, stopp
   assert.equal(h.els.emptyTitle.textContent, "Target app exited");
 
   h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ok: true, stopped: true } } });
-  assert.equal(h.els.liveBtn.textContent, "Paused feed");
-  assert.equal(h.els.liveBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(h.els.shell.getAttribute("data-state"), "stopped");
+  assert.equal(h.els.reconnectBtn.hidden, false);
 
-  const callsBeforeRefresh = h.posted.filter((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame").length;
-  h.els.refreshBtn.dispatch("click");
+  const callsBeforeReconnect = h.posted.filter((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame").length;
+  h.els.reconnectBtn.dispatch("click");
   const probeReq = h.posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
-  assert.ok(h.posted.filter((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame").length > callsBeforeRefresh);
+  assert.ok(h.posted.filter((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame").length > callsBeforeReconnect);
   h.sendFromParent({ jsonrpc: "2.0", id: probeReq.id, result: { structuredContent: { ok: true, target: { name: "Notes", pid: 2 } } } });
   await delay(10);
   assert.equal(h.els.shell.getAttribute("data-state"), "active");
-  assert.equal(h.els.liveBtn.textContent, "Live");
+  assert.equal(h.els.reconnectBtn.hidden, true);
 
   h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ok: true, stopped: true } } });
-  assert.equal(h.els.liveBtn.textContent, "Paused feed");
+  assert.equal(h.els.reconnectBtn.hidden, false);
   const callsBeforeResumeAction = h.posted.filter((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame").length;
   h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: { name: "Safari" } } });
-  assert.equal(h.els.liveBtn.textContent, "Live");
-  assert.equal(h.els.liveBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(h.els.reconnectBtn.hidden, true);
   h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ok: true, target: { name: "Safari", pid: 3 }, parked: true } } });
   await delay(260);
   const callsAfterResumeAction = h.posted.filter((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame").length;
   assert.ok(callsAfterResumeAction > callsBeforeResumeAction, "viewport resumes polling ui_live_frame after stop -> tool-input -> open_application");
-
-  h.els.liveBtn.dispatch("click");
-  assert.equal(h.els.liveBtn.textContent, "Paused feed");
-  h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ok: true, stopped: true } } });
-  h.sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: { name: "Notes" } } });
-  assert.equal(h.els.liveBtn.textContent, "Paused feed");
 
   h.sendFromParent({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
   assert.equal(h.isRoDisconnected(), true);
@@ -2064,14 +2057,19 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
     return el;
   }
 
+  assert.match(html, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  assert.match(html, /body\[data-fill="true"\]\s+\.shell\s+\.stage[\s\S]*max-height:\s*none;/);
+  assert.equal(html.includes('id="liveBtn"'), false, "redundant Live button removed");
+  assert.equal(html.includes('id="refreshBtn"'), false, "redundant Refresh button removed");
+  assert.equal(html.includes('id="dimLine"'), false, "raw pixel/source debug footer removed");
   const ids = [
-    "shell", "title", "modeBadge", "computerBadge", "hideBtn", "bodyWrap",
-    "returnBtn", "returnIconUp", "returnIconDown", "returnLabel", "monitorBtn",
-    "pauseBtn", "liveBtn", "refreshBtn", "sizeBtn", "sizeLabel", "stopBtn",
+    "shell", "title", "titlePrefix", "titleApp", "modeBadge", "computerBadge", "hideBtn", "bodyWrap",
+    "returnBtn", "returnIconUp", "returnIconDown", "returnLabel",
+    "pauseBtn", "reconnectBtn", "sizeBtn", "expandIcon", "collapseIcon", "sizeLabel", "stopBtn",
     "stage", "frameImg", "cursor", "wakeTrail", "dragSvg", "dragLine",
     "dragStart", "dragHead", "scrollPulse", "actionPill", "actionPillText",
     "keycapBadge", "zoomPill", "emptyState", "emptyTitle", "emptySub",
-    "statusLine", "dimLine", "stepsBtn", "stepsPanel", "stepsList",
+    "statusLine", "stepsBtn", "stepsBtnWide", "stepsPanel", "stepsList",
   ];
   const els = Object.fromEntries(ids.map((id) => [id, makeEl(id)]));
   els.stepsPanel.hidden = true;
@@ -2137,31 +2135,37 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
     },
   });
 
-  assert.equal(els.title.textContent, "Codewhale is using Notes");
+  assert.equal(els.titlePrefix.textContent + els.titleApp.textContent, "Codewhale is using Notes");
   assert.equal(els.modeBadge.textContent, "Background");
   assert.equal(els.returnBtn.getAttribute("aria-label"), "Bring to front");
+  assert.equal(els.returnLabel.textContent, "Focus");
+  assert.equal(els.returnIconUp.hidden, false);
+  assert.equal(els.returnIconDown.hidden, true);
   assert.equal(els.frameImg._srcSets, 1);
   assert.match(els.cursor.style.transform, /^translate3d\(/);
   assert.equal(els.cursor.style.left, "", "cursor must use GPU transform, never style.left");
   assert.equal(els.cursor.classList.contains("double-click"), true);
   assert.equal(els.actionPill.classList.contains("visible"), true);
   assert.equal(els.actionPillText.textContent, "Double-clicking 'Note'");
-  assert.equal(els.stepsBtn.textContent, "Steps (1)");
+  assert.equal(els.stepsBtn.textContent, "1 step");
+  assert.equal(els.stepsBtnWide.textContent, "1 step");
   assert.equal(els.stepsList.children.length, 1);
 
   els.stepsBtn.dispatch("click");
   assert.equal(els.stepsPanel.hidden, false);
   els.sizeBtn.dispatch("click");
   assert.equal(els.shell.getAttribute("data-view"), "expanded");
+  assert.equal(els.returnLabel.textContent, "Bring to front");
   els.sizeBtn.dispatch("click");
   assert.equal(els.shell.getAttribute("data-view"), "compact");
 
   els.hideBtn.dispatch("click");
   assert.equal(els.bodyWrap.hidden, true);
-  assert.equal(els.hideBtn.textContent, "Show preview");
+  assert.equal(els.hideBtn.textContent, "Show");
   assert.ok(posted.some((m) => m.method === "ui/notifications/size-changed" && m.params?.height === 42));
   els.hideBtn.dispatch("click");
   assert.equal(els.bodyWrap.hidden, false);
+  assert.equal(els.hideBtn.textContent, "Hide");
 
   els.stage.dispatch("click");
   const focusCall = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_control");
@@ -2241,6 +2245,18 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   });
   assert.equal(els.modeBadge.textContent, "Direct");
   assert.equal(els.statusLine.textContent, "Direct mode");
+
+  await delay(60);
+  const pollBeforeSwitch = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  assert.ok(pollBeforeSwitch);
+  sendFromParent({
+    jsonrpc: "2.0",
+    id: pollBeforeSwitch.id,
+    result: { structuredContent: { ok: true, target: { name: "Safari", pid: 99 }, parked: false, container_mode: "window", data_url: imgUrl } },
+  });
+  await delay(10);
+  assert.equal(els.modeBadge.textContent, "Switched", "inline card retires itself cleanly when session switches to another app");
+  assert.equal(els.reconnectBtn.hidden, false);
 
   for (const t of timers) clearTimeout(t);
   timers.clear();

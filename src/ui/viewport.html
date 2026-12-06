@@ -27,11 +27,10 @@
   --accent-fill: rgba(148, 190, 255, 0.12);
   --accent-border: rgba(148, 190, 255, 0.35);
   --live: #7fdfc8;
-  --live-peak: #e3fcf4;
   --live-fill: rgba(127, 223, 200, 0.10);
   --live-border: rgba(127, 223, 200, 0.42);
   --ocean: #69dae4;
-  --ocean-fill: rgba(105, 218, 228, 0.12);
+  --ocean-fill: rgba(105, 218, 228, 0.13);
   --ocean-border: rgba(105, 218, 228, 0.42);
   --warn: #f0be82;
   --warn-fill: rgba(240, 190, 130, 0.10);
@@ -65,7 +64,6 @@
   --accent-fill: rgba(21, 82, 198, 0.10);
   --accent-border: rgba(21, 82, 198, 0.35);
   --live: #146857;
-  --live-peak: #0b3f33;
   --live-fill: rgba(20, 104, 87, 0.10);
   --live-border: rgba(20, 104, 87, 0.42);
   --ocean: #0c7f8e;
@@ -81,6 +79,7 @@
   --shell-water: linear-gradient(180deg, var(--water-0) 0%, var(--water-1) 32%, var(--water-2) 65%, var(--water-3) 100%);
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body {
   margin: 0;
   padding: 0;
@@ -95,6 +94,7 @@ body[data-fill="true"], body[data-mode="panel"], body[data-mode="fullscreen"] {
   height: 100vh;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 .svg-defs {
   position: absolute;
@@ -111,15 +111,18 @@ body[data-fill="true"], body[data-mode="panel"], body[data-mode="fullscreen"] {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  box-shadow: var(--glass-edge), 0 10px 28px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--glass-edge), 0 8px 24px rgba(0, 0, 0, 0.24);
   transition: border-color 180ms cubic-bezier(0, 0, 0.2, 1);
 }
 .shell[data-state="active"] { border-color: var(--border-strong); }
 .shell[data-state="paused"] { border-color: var(--warn-border); }
 .shell[data-state="stopped"] { border-color: var(--danger-border); }
 .shell[data-state="idle"] { border-color: var(--border); }
-body[data-fill="true"] .shell, body[data-mode="panel"] .shell, body[data-mode="fullscreen"] .shell {
-  flex: 1;
+body[data-fill="true"] .shell,
+body[data-mode="panel"] .shell,
+body[data-mode="fullscreen"] .shell {
+  flex: 1 1 auto;
+  height: 100%;
   min-height: 0;
   border-radius: 0;
   border-left: 0;
@@ -137,6 +140,7 @@ body[data-fill="true"] .shell, body[data-mode="panel"] .shell, body[data-mode="f
   box-shadow: var(--glass-edge);
   border-bottom: 1px solid var(--border);
   min-height: 38px;
+  flex: 0 0 auto;
 }
 .shell[data-collapsed="true"] .bar {
   border-bottom: 0;
@@ -144,7 +148,7 @@ body[data-fill="true"] .shell, body[data-mode="panel"] .shell, body[data-mode="f
 .identity {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -195,12 +199,17 @@ body[data-fill="true"] .shell, body[data-mode="panel"] .shell, body[data-mode="f
   50% { opacity: 1; }
 }
 .title {
-  font-weight: 520;
+  font-weight: 540;
   font-size: 12.5px;
   color: var(--fg);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+@media (max-width: 390px) {
+  .title-prefix {
+    display: none;
+  }
 }
 .badge.subtle {
   font-size: 10.5px;
@@ -225,16 +234,17 @@ button {
   background: var(--pill-bg);
   color: var(--fg);
   font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  height: 26px;
-  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 520;
+  height: 28px;
+  padding: 0 11px;
   border-radius: 8px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 6px;
+  white-space: nowrap;
   box-shadow: var(--glass-edge);
   transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease, transform 90ms ease;
 }
@@ -261,6 +271,7 @@ button.ghost {
   padding: 0 7px;
   height: 24px;
   font-size: 11.5px;
+  font-weight: 500;
 }
 button.ghost:hover:not(:disabled) {
   color: var(--fg);
@@ -282,14 +293,15 @@ button.stop-pill:hover:not(:disabled) {
   border-color: var(--danger);
 }
 button.icon-btn {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   padding: 0;
-  border-radius: 8px;
+  border-radius: 7px;
 }
 button.ocean {
   background: var(--ocean-fill);
   border-color: var(--ocean-border);
+  color: var(--fg);
 }
 button.ocean:hover:not(:disabled) {
   background: rgba(105, 218, 228, 0.22);
@@ -300,13 +312,9 @@ button.pause-active {
   border-color: var(--warn-border);
   color: var(--warn);
 }
-button[aria-pressed="true"]:not(.stop-pill):not(.pause-active):not(.ghost) {
-  background: var(--live-fill);
-  border-color: var(--live-border);
-}
 .btn-icon {
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
   display: inline-block;
   flex: 0 0 auto;
 }
@@ -316,21 +324,18 @@ button[aria-pressed="true"]:not(.stop-pill):not(.pause-active):not(.ghost) {
   flex: 1 1 auto;
   min-height: 0;
 }
-.body-wrap[hidden] {
-  display: none;
-}
 .card-grid {
   display: grid;
-  grid-template-columns: minmax(0, 60%) minmax(0, 40%);
+  grid-template-columns: minmax(0, 58%) minmax(0, 42%);
   gap: 8px;
   padding: 8px;
-  height: 152px;
+  height: 136px;
   align-items: stretch;
 }
 .shell[data-view="expanded"] .card-grid,
-body[data-fill="true"] .card-grid,
-body[data-mode="panel"] .card-grid,
-body[data-mode="fullscreen"] .card-grid {
+body[data-fill="true"] .shell .card-grid,
+body[data-mode="panel"] .shell .card-grid,
+body[data-mode="fullscreen"] .shell .card-grid {
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -343,6 +348,7 @@ body[data-mode="fullscreen"] .card-grid {
   position: relative;
   width: 100%;
   height: 100%;
+  min-height: 0;
   background: var(--surface-light), var(--shell-water);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -352,25 +358,25 @@ body[data-mode="fullscreen"] .card-grid {
   overflow: hidden;
   outline: none;
 }
-.shell[data-view="expanded"] .stage,
-body[data-fill="true"] .stage,
-body[data-mode="panel"] .stage,
-body[data-mode="fullscreen"] .stage {
+.shell[data-view="expanded"] .stage {
   height: auto;
   min-height: 220px;
   max-height: var(--stage-max-h, 460px);
   border: 0;
   border-radius: 0;
 }
-body[data-fill="true"] .stage,
-body[data-mode="panel"] .stage,
-body[data-mode="fullscreen"] .stage {
-  flex: 1;
+body[data-fill="true"] .shell .stage,
+body[data-mode="panel"] .shell .stage,
+body[data-mode="fullscreen"] .shell .stage {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
   max-height: none;
-  min-height: 200px;
+  border: 0;
+  border-radius: 0;
 }
 .stage[data-clickable="true"] {
-  cursor: zoom-in;
+  cursor: pointer;
 }
 .stage[data-clickable="true"]:focus-visible {
   box-shadow: inset 0 0 0 2px var(--accent);
@@ -388,17 +394,17 @@ body[data-mode="fullscreen"] .stage {
 .shell[data-view="expanded"] .viewport-img {
   max-height: var(--stage-max-h, 460px);
 }
-body[data-fill="true"] .viewport-img,
-body[data-mode="panel"] .viewport-img,
-body[data-mode="fullscreen"] .viewport-img {
+body[data-fill="true"] .shell .viewport-img,
+body[data-mode="panel"] .shell .viewport-img,
+body[data-mode="fullscreen"] .shell .viewport-img {
   max-height: 100%;
 }
-.viewport-img[hidden] { display: none; }
 .rail {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 4px 4px 2px 6px;
+  gap: 6px;
+  padding: 8px;
   border-radius: 10px;
   background: var(--rail-bg);
   border: 1px solid var(--border);
@@ -406,159 +412,163 @@ body[data-mode="fullscreen"] .viewport-img {
   min-width: 0;
 }
 .shell[data-view="expanded"] .rail,
-body[data-fill="true"] .rail,
-body[data-mode="panel"] .rail,
-body[data-mode="fullscreen"] .rail {
+body[data-fill="true"] .shell .rail,
+body[data-mode="panel"] .shell .rail,
+body[data-mode="fullscreen"] .shell .rail {
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 10px;
+  padding: 8px 12px;
   border-radius: 0;
   border-left: 0;
   border-right: 0;
   border-bottom: 0;
   background: var(--bar-bg);
+  flex: 0 0 auto;
 }
-.rail-top {
+.rail-head {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 5px;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
 }
-.shell[data-view="expanded"] .rail-top,
-body[data-fill="true"] .rail-top,
-body[data-mode="panel"] .rail-top,
-body[data-mode="fullscreen"] .rail-top {
-  order: 2;
-}
-.rail-center {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  flex: 1 1 auto;
-  min-height: 0;
-}
-.shell[data-view="expanded"] .rail-center,
-body[data-fill="true"] .rail-center,
-body[data-mode="panel"] .rail-center,
-body[data-mode="fullscreen"] .rail-center {
-  flex-direction: row;
+.shell[data-view="expanded"] .rail-head,
+body[data-fill="true"] .shell .rail-head,
+body[data-mode="panel"] .shell .rail-head,
+body[data-mode="fullscreen"] .shell .rail-head {
   justify-content: flex-start;
   gap: 8px;
-  flex: 0 1 auto;
-  order: 1;
+  flex: 1 1 auto;
 }
-.monitor-btn {
-  width: 38px;
-  height: 34px;
-  padding: 0;
-  border-radius: 10px;
-  border-color: transparent;
-  background: transparent;
-  box-shadow: none;
-  color: var(--fg-muted);
-}
-.monitor-btn:hover:not(:disabled) {
-  background: var(--pill-bg);
-  border-color: var(--border);
-  color: var(--fg);
-}
-.shell[data-state="active"] .monitor-btn {
-  color: var(--live);
-}
-.shell[data-state="paused"] .monitor-btn {
-  color: var(--warn);
-}
-.shell[data-state="stopped"] .monitor-btn {
-  color: var(--danger);
-}
-.shell[data-view="expanded"] .monitor-btn,
-body[data-fill="true"] .monitor-btn,
-body[data-mode="panel"] .monitor-btn,
-body[data-mode="fullscreen"] .monitor-btn {
-  width: 26px;
-  height: 26px;
-}
-.monitor-svg {
-  width: 24px;
-  height: 24px;
-  display: block;
-}
-.shell[data-view="expanded"] .monitor-svg,
-body[data-fill="true"] .monitor-svg,
-body[data-mode="panel"] .monitor-svg,
-body[data-mode="fullscreen"] .monitor-svg {
-  width: 16px;
-  height: 16px;
+.state-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .mode-caption {
-  font-size: 11px;
-  font-weight: 500;
+  font-size: 11.5px;
+  font-weight: 540;
   color: var(--fg-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 100%;
 }
 .shell[data-state="paused"] .mode-caption { color: var(--warn); }
 .shell[data-state="stopped"] .mode-caption { color: var(--danger); }
-.rail-bottom {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  opacity: 0.72;
-  transition: opacity 140ms ease;
-}
-.rail:hover .rail-bottom,
-.rail:focus-within .rail-bottom,
-.shell[data-view="expanded"] .rail-bottom,
-body[data-fill="true"] .rail-bottom,
-body[data-mode="panel"] .rail-bottom,
-body[data-mode="fullscreen"] .rail-bottom {
-  opacity: 1;
-}
-.shell[data-view="expanded"] .rail-bottom,
-body[data-fill="true"] .rail-bottom,
-body[data-mode="panel"] .rail-bottom,
-body[data-mode="fullscreen"] .rail-bottom {
-  order: 3;
-  gap: 6px;
-}
-.rail-bottom button {
-  height: 22px;
-  padding: 0 6px;
-  font-size: 10.5px;
-  border-radius: 6px;
-}
-.shell[data-view="expanded"] .rail-bottom button,
-body[data-fill="true"] .rail-bottom button,
-body[data-mode="panel"] .rail-bottom button,
-body[data-mode="fullscreen"] .rail-bottom button {
-  height: 26px;
-  padding: 0 9px;
-  font-size: 11.5px;
-  border-radius: 8px;
-}
-.btn-label {
+.status-inline {
   display: none;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.shell[data-view="expanded"] .btn-label,
-body[data-fill="true"] .btn-label,
-body[data-mode="panel"] .btn-label,
-body[data-mode="fullscreen"] .btn-label {
+.shell[data-view="expanded"] .status-inline,
+body[data-fill="true"] .shell .status-inline,
+body[data-mode="panel"] .shell .status-inline,
+body[data-mode="fullscreen"] .shell .status-inline {
   display: inline;
 }
-.shell[data-view="expanded"] button.icon-btn,
-body[data-fill="true"] button.icon-btn,
-body[data-mode="panel"] button.icon-btn,
-body[data-mode="fullscreen"] button.icon-btn {
-  width: auto;
-  height: 26px;
+.shell[data-view="expanded"] .mode-caption,
+body[data-fill="true"] .shell .mode-caption,
+body[data-mode="panel"] .shell .mode-caption,
+body[data-mode="fullscreen"] .shell .mode-caption {
+  display: none;
+}
+.rail-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.shell[data-view="expanded"] .rail-actions,
+body[data-fill="true"] .shell .rail-actions,
+body[data-mode="panel"] .shell .rail-actions,
+body[data-mode="fullscreen"] .shell .rail-actions {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.rail-primary {
+  width: 100%;
+  height: 28px;
   padding: 0 9px;
+  font-size: 11.5px;
+}
+.shell[data-view="expanded"] .rail-primary,
+body[data-fill="true"] .shell .rail-primary,
+body[data-mode="panel"] .shell .rail-primary,
+body[data-mode="fullscreen"] .shell .rail-primary {
+  width: auto;
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+.rail-secondary-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.rail-secondary-row button {
+  flex: 1 1 0;
+  height: 25px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+.shell[data-view="expanded"] .rail-secondary-row button,
+body[data-fill="true"] .shell .rail-secondary-row button,
+body[data-mode="panel"] .shell .rail-secondary-row button,
+body[data-mode="fullscreen"] .shell .rail-secondary-row button {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+.rail-actions .steps-btn {
+  flex: 0 0 auto;
+  height: 25px;
+  padding: 0 7px;
+  font-size: 11px;
+  border-radius: 7px;
+  color: var(--fg-muted);
+}
+.shell[data-view="expanded"] .rail-actions .steps-btn,
+body[data-fill="true"] .shell .rail-actions .steps-btn,
+body[data-mode="panel"] .shell .rail-actions .steps-btn,
+body[data-mode="fullscreen"] .shell .rail-actions .steps-btn {
+  display: none;
+}
+.rail-head .steps-btn {
+  display: none;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 999px;
+  color: var(--fg-muted);
+  flex: 0 0 auto;
+}
+.shell[data-view="expanded"] .rail-head .steps-btn,
+body[data-fill="true"] .shell .rail-head .steps-btn,
+body[data-mode="panel"] .shell .rail-head .steps-btn,
+body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
+  display: inline-flex;
+}
+.shell[data-view="expanded"] #sizeBtn {
+  width: auto;
+  height: 28px;
+  padding: 0 10px;
+}
+.size-label {
+  display: none;
+}
+.shell[data-view="expanded"] .size-label {
+  display: inline;
 }
 .drag-svg {
   position: absolute;
@@ -727,7 +737,7 @@ body[data-mode="fullscreen"] button.icon-btn {
 .zoom-pill {
   position: absolute;
   left: 50%;
-  bottom: 7px;
+  bottom: 8px;
   transform: translate3d(-50%, 6px, 0);
   padding: 4px 10px;
   border-radius: 999px;
@@ -761,9 +771,11 @@ body[data-mode="fullscreen"] button.icon-btn {
 .steps-panel {
   position: absolute;
   right: 10px;
-  bottom: 34px;
-  width: 252px;
+  bottom: 48px;
+  width: 248px;
   max-width: calc(100% - 20px);
+  max-height: calc(100% - 56px);
+  overflow-y: auto;
   border-radius: 12px;
   background: var(--glass-overlay);
   border: 1px solid var(--border-strong);
@@ -771,7 +783,6 @@ body[data-mode="fullscreen"] button.icon-btn {
   padding: 8px;
   z-index: 30;
 }
-.steps-panel[hidden] { display: none; }
 .steps-head {
   font-size: 11px;
   font-weight: 600;
@@ -822,35 +833,6 @@ body[data-mode="fullscreen"] button.icon-btn {
   color: var(--fg-muted);
   flex: 0 0 auto;
 }
-.foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 10px;
-  background: var(--bar-bg);
-  border-top: 1px solid var(--border);
-  font-size: 11px;
-  color: var(--fg-muted);
-  min-height: 28px;
-}
-.foot-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 0 auto;
-}
-.foot-meta {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.steps-btn {
-  height: 20px;
-  padding: 0 7px;
-  font-size: 10.5px;
-  border-radius: 999px;
-}
 .shell[data-reduced-motion="true"],
 .shell[data-reduced-motion="true"] button,
 .shell[data-reduced-motion="true"] .cursor,
@@ -858,8 +840,7 @@ body[data-mode="fullscreen"] button.icon-btn {
 .shell[data-reduced-motion="true"] .drag-svg,
 .shell[data-reduced-motion="true"] .action-pill,
 .shell[data-reduced-motion="true"] .keycap-badge,
-.shell[data-reduced-motion="true"] .zoom-pill,
-.shell[data-reduced-motion="true"] .rail-bottom {
+.shell[data-reduced-motion="true"] .zoom-pill {
   transition: none !important;
 }
 .shell[data-reduced-motion="true"][data-state="active"][data-working="true"] .dot,
@@ -876,7 +857,7 @@ body[data-mode="fullscreen"] button.icon-btn {
   transform: scale(1.2);
 }
 @media (prefers-reduced-motion: reduce) {
-  .shell, button, .cursor, .dot, .drag-svg, .action-pill, .keycap-badge, .zoom-pill, .rail-bottom {
+  .shell, button, .cursor, .dot, .drag-svg, .action-pill, .keycap-badge, .zoom-pill {
     transition: none !important;
   }
   .shell[data-state="active"][data-working="true"] .dot,
@@ -908,11 +889,11 @@ body[data-mode="fullscreen"] button.icon-btn {
         <svg viewBox="0 0 512 512" aria-hidden="true"><use href="#cw-whale-path" fill="currentColor"/></svg>
       </span>
       <span class="dot" aria-hidden="true"></span>
-      <span class="title" id="title">Codewhale is using your computer</span>
+      <span class="title" id="title"><span class="title-prefix" id="titlePrefix">Codewhale </span><span class="title-app" id="titleApp">Computer Use</span></span>
       <span class="badge subtle" id="computerBadge" hidden></span>
     </div>
     <div class="bar-actions">
-      <button type="button" class="ghost" id="hideBtn" aria-expanded="true">Hide preview</button>
+      <button type="button" class="ghost" id="hideBtn" aria-expanded="true">Hide</button>
       <button type="button" class="stop-pill" id="stopBtn"><svg class="btn-icon" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.6" fill="currentColor"/></svg><span>Stop</span></button>
     </div>
   </div>
@@ -942,51 +923,42 @@ body[data-mode="fullscreen"] button.icon-btn {
           <span class="action-pill-text" id="actionPillText"></span>
         </div>
         <div class="keycap-badge" id="keycapBadge" aria-hidden="true"></div>
-        <div class="zoom-pill" id="zoomPill" aria-hidden="true">Click to open on your screen</div>
+        <div class="zoom-pill" id="zoomPill" aria-hidden="true">Click to open on screen</div>
         <div class="empty" id="emptyState" role="status" aria-live="polite">
-          <strong id="emptyTitle">Waiting for an app container</strong>
-          <span id="emptySub">When Codewhale opens an app or takes a screenshot, the live isolated view appears here without taking over your screen.</span>
+          <strong id="emptyTitle">Waiting for an app</strong>
+          <span id="emptySub">Live view appears here without taking over your screen.</span>
         </div>
       </div>
       <div class="rail">
-        <div class="rail-top">
-          <button type="button" class="icon-btn ocean" id="returnBtn" aria-label="Open on screen" title="Open on screen" hidden>
-            <svg class="btn-icon" id="returnIconUp" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 11L11 5M6.5 5H11V9.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <svg class="btn-icon" id="returnIconDown" viewBox="0 0 16 16" aria-hidden="true" hidden><path d="M11 5L5 11M9.5 11H5V6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span class="btn-label" id="returnLabel">Open on screen</span>
-          </button>
+        <div class="rail-head">
+          <div class="state-wrap">
+            <span class="mode-caption" id="modeBadge">Ready</span>
+            <span class="status-inline" id="statusLine" role="status" aria-live="polite">Connecting…</span>
+            <button type="button" class="steps-btn" id="stepsBtnWide" aria-expanded="false" hidden>0 steps</button>
+          </div>
           <button type="button" class="icon-btn" id="sizeBtn" aria-pressed="false" aria-label="Expand preview" title="Expand preview">
             <svg class="btn-icon" id="expandIcon" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.5 3H13V6.5M13 3L8.8 7.2M6.5 13H3V9.5M3 13L7.2 8.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span class="btn-label" id="sizeLabel">Expand</span>
+            <svg class="btn-icon" id="collapseIcon" viewBox="0 0 16 16" aria-hidden="true" hidden><path d="M13 3L8.8 7.2M8.8 4.2V7.2H11.8M3 13L7.2 8.8M7.2 11.8V8.8H4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="size-label" id="sizeLabel">Expand</span>
           </button>
         </div>
-        <div class="rail-center">
-          <button type="button" class="monitor-btn" id="monitorBtn" aria-label="Container status" title="Click to pause or resume">
-            <svg class="monitor-svg" viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="2.5" y="3.5" width="19" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/>
-              <path d="M8.5 20.5H15.5M12 16.5V20.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-              <circle cx="12" cy="10" r="2.2" fill="currentColor" opacity="0.85"/>
-            </svg>
+        <div class="rail-actions">
+          <button type="button" class="ocean rail-primary" id="returnBtn" aria-label="Open on screen" title="Open on screen" hidden>
+            <svg class="btn-icon" id="returnIconUp" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 11L11 5M6.5 5H11V9.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg class="btn-icon" id="returnIconDown" viewBox="0 0 16 16" aria-hidden="true" hidden><path d="M11 5L5 11M9.5 11H5V6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span id="returnLabel">Open</span>
           </button>
-          <span class="mode-caption" id="modeBadge">Ready</span>
-        </div>
-        <div class="rail-bottom">
-          <button type="button" id="pauseBtn" aria-pressed="false" hidden>Pause</button>
-          <button type="button" id="liveBtn" aria-pressed="true">Live</button>
-          <button type="button" id="refreshBtn">Refresh</button>
+          <div class="rail-secondary-row">
+            <button type="button" id="pauseBtn" aria-pressed="false" hidden>Pause</button>
+            <button type="button" class="ocean" id="reconnectBtn" hidden>Reconnect</button>
+            <button type="button" class="steps-btn" id="stepsBtn" aria-expanded="false" hidden>0 steps</button>
+          </div>
         </div>
       </div>
     </div>
     <div class="steps-panel" id="stepsPanel" hidden>
       <div class="steps-head">Recent steps</div>
       <ul class="steps-list" id="stepsList"></ul>
-    </div>
-    <div class="foot">
-      <span class="foot-meta" id="statusLine" role="status" aria-live="polite">Connecting…</span>
-      <span class="foot-right">
-        <span class="foot-meta" id="dimLine"></span>
-        <button type="button" class="steps-btn" id="stepsBtn" aria-expanded="false" hidden>Steps (0)</button>
-      </span>
     </div>
   </div>
 </div>
@@ -1001,6 +973,8 @@ body[data-mode="fullscreen"] button.icon-btn {
 
   const shell = document.getElementById("shell");
   const titleEl = document.getElementById("title");
+  const titlePrefix = document.getElementById("titlePrefix");
+  const titleApp = document.getElementById("titleApp");
   const modeBadge = document.getElementById("modeBadge");
   const computerBadge = document.getElementById("computerBadge");
   const hideBtn = document.getElementById("hideBtn");
@@ -1009,11 +983,11 @@ body[data-mode="fullscreen"] button.icon-btn {
   const returnIconUp = document.getElementById("returnIconUp");
   const returnIconDown = document.getElementById("returnIconDown");
   const returnLabel = document.getElementById("returnLabel");
-  const monitorBtn = document.getElementById("monitorBtn");
   const pauseBtn = document.getElementById("pauseBtn");
-  const liveBtn = document.getElementById("liveBtn");
-  const refreshBtn = document.getElementById("refreshBtn");
+  const reconnectBtn = document.getElementById("reconnectBtn");
   const sizeBtn = document.getElementById("sizeBtn");
+  const expandIcon = document.getElementById("expandIcon");
+  const collapseIcon = document.getElementById("collapseIcon");
   const sizeLabel = document.getElementById("sizeLabel");
   const stopBtn = document.getElementById("stopBtn");
   const stage = document.getElementById("stage");
@@ -1033,8 +1007,8 @@ body[data-mode="fullscreen"] button.icon-btn {
   const emptyTitle = document.getElementById("emptyTitle");
   const emptySub = document.getElementById("emptySub");
   const statusLine = document.getElementById("statusLine");
-  const dimLine = document.getElementById("dimLine");
   const stepsBtn = document.getElementById("stepsBtn");
+  const stepsBtnWide = document.getElementById("stepsBtnWide");
   const stepsPanel = document.getElementById("stepsPanel");
   const stepsList = document.getElementById("stepsList");
 
@@ -1042,8 +1016,6 @@ body[data-mode="fullscreen"] button.icon-btn {
   const pending = new Map();
   let hostCapabilities = {};
   let canCallTools = false;
-  let liveEnabled = true;
-  let userPausedFeed = false;
   let pollTimer = null;
   let pollInFlight = false;
   let stopped = false;
@@ -1057,6 +1029,8 @@ body[data-mode="fullscreen"] button.icon-btn {
   let currentTargetName = null;
   let currentComputer = null;
   let lastTargetKey = null;
+  let pinnedInlineTargetKey = null;
+  let inlineSuperseded = false;
   let lastDataUrl = null;
   let lastFrameHash = null;
   let lastPointer = null;
@@ -1093,8 +1067,21 @@ body[data-mode="fullscreen"] button.icon-btn {
     }
   }
 
-  function formatHeaderTitle(name) {
-    return name ? ("Codewhale is using " + name) : "Codewhale is using your computer";
+  function setHeaderTitle(name) {
+    const prefix = name ? "Codewhale is using " : "Codewhale ";
+    const appText = name || "Computer Use";
+    if (titlePrefix && titleApp) {
+      titlePrefix.textContent = prefix;
+      titleApp.textContent = appText;
+    }
+    if (titleEl && !(titlePrefix && titleApp)) {
+      titleEl.textContent = prefix + appText;
+    }
+  }
+
+  function isFillLayout() {
+    const mode = document.body.getAttribute("data-mode") || "inline";
+    return document.body.getAttribute("data-fill") === "true" || mode !== "inline";
   }
 
   function post(msg) {
@@ -1131,7 +1118,8 @@ body[data-mode="fullscreen"] button.icon-btn {
     shell.setAttribute("data-collapsed", collapsed ? "true" : "false");
     if (bodyWrap) bodyWrap.hidden = collapsed;
     if (hideBtn) {
-      hideBtn.textContent = collapsed ? "Show preview" : "Hide preview";
+      hideBtn.hidden = fill || mode !== "inline";
+      hideBtn.textContent = collapsed ? "Show" : "Hide";
       hideBtn.setAttribute("aria-expanded", String(!collapsed));
     }
     if (sizeBtn) {
@@ -1140,13 +1128,16 @@ body[data-mode="fullscreen"] button.icon-btn {
       sizeBtn.setAttribute("aria-label", expandedView ? "Compact preview" : "Expand preview");
       sizeBtn.setAttribute("title", expandedView ? "Compact preview" : "Expand preview");
     }
+    if (expandIcon) expandIcon.hidden = expandedView;
+    if (collapseIcon) collapseIcon.hidden = !expandedView;
     if (sizeLabel) sizeLabel.textContent = expandedView ? "Compact" : "Expand";
     if (!fill && mode === "inline") {
-      const h = expandedView ? 480 : (hostMaxHeight !== null ? Math.max(180, Math.floor(hostMaxHeight - 80)) : 280);
+      const h = expandedView ? 440 : (hostMaxHeight !== null ? Math.max(180, Math.floor(hostMaxHeight - 80)) : 280);
       document.documentElement.style.setProperty("--stage-max-h", h + "px");
     } else {
       document.documentElement.style.removeProperty("--stage-max-h");
     }
+    updateActionButtons();
   }
 
   function applyHostContext(ctx) {
@@ -1177,7 +1168,7 @@ body[data-mode="fullscreen"] button.icon-btn {
   }
 
   function reportSize(explicitHeight) {
-    if (document.body.getAttribute("data-fill") === "true" || document.body.getAttribute("data-mode") !== "inline") return;
+    if (isFillLayout()) return;
     const h = typeof explicitHeight === "number" && explicitHeight > 0 ? explicitHeight : Math.ceil(shell.getBoundingClientRect().height + 2);
     if (h > 0 && h !== lastHeight) {
       lastHeight = h;
@@ -1211,12 +1202,12 @@ body[data-mode="fullscreen"] button.icon-btn {
   }
 
   function updateStageClickTarget() {
-    const clickable = Boolean(currentTargetName && !stopped && canCallTools);
+    const clickable = Boolean(currentTargetName && !stopped && !inlineSuperseded && canCallTools);
     stage.setAttribute("data-clickable", clickable ? "true" : "false");
     if (clickable) {
       const label = currentParked
-        ? ("Click to open " + currentTargetName + " on your screen")
-        : ("Click to bring " + currentTargetName + " to front");
+        ? ("Open " + currentTargetName + " on screen")
+        : ("Bring " + currentTargetName + " to front");
       stage.setAttribute("role", "button");
       stage.setAttribute("tabindex", "0");
       stage.setAttribute("aria-label", label);
@@ -1234,13 +1225,17 @@ body[data-mode="fullscreen"] button.icon-btn {
   }
 
   function updateActionButtons() {
-    if (stopped) {
+    const compact = shell.getAttribute("data-view") === "compact";
+    if (reconnectBtn) {
+      reconnectBtn.hidden = !(stopped || pollHalted || inlineSuperseded);
+      reconnectBtn.disabled = !canCallTools;
+    }
+    if (stopped || inlineSuperseded) {
       returnBtn.hidden = true;
       if (pauseBtn) {
         pauseBtn.hidden = true;
         pauseBtn.disabled = true;
       }
-      if (monitorBtn) monitorBtn.disabled = true;
       return;
     }
     if (currentParked) {
@@ -1250,16 +1245,17 @@ body[data-mode="fullscreen"] button.icon-btn {
       returnBtn.setAttribute("title", "Open on screen");
       if (returnIconUp) returnIconUp.hidden = false;
       if (returnIconDown) returnIconDown.hidden = true;
-      if (returnLabel) returnLabel.textContent = "Open on screen";
+      if (returnLabel) returnLabel.textContent = compact ? "Open" : "Open on screen";
     } else if (containerCapable && currentTargetName && (containerModeVal === "virtual" || windowFocused)) {
-      const label = containerModeVal === "virtual" ? "Return to container" : "Send to background";
+      const fullLabel = containerModeVal === "virtual" ? "Return to container" : "Send to background";
+      const shortLabel = containerModeVal === "virtual" ? "Container" : "Background";
       returnBtn.hidden = false;
       returnBtn.disabled = false;
-      returnBtn.setAttribute("aria-label", label);
-      returnBtn.setAttribute("title", label);
+      returnBtn.setAttribute("aria-label", fullLabel);
+      returnBtn.setAttribute("title", fullLabel);
       if (returnIconUp) returnIconUp.hidden = true;
       if (returnIconDown) returnIconDown.hidden = false;
-      if (returnLabel) returnLabel.textContent = label;
+      if (returnLabel) returnLabel.textContent = compact ? shortLabel : fullLabel;
     } else if (containerCapable && currentTargetName) {
       returnBtn.hidden = false;
       returnBtn.disabled = false;
@@ -1267,22 +1263,9 @@ body[data-mode="fullscreen"] button.icon-btn {
       returnBtn.setAttribute("title", "Bring to front");
       if (returnIconUp) returnIconUp.hidden = false;
       if (returnIconDown) returnIconDown.hidden = true;
-      if (returnLabel) returnLabel.textContent = "Bring to front";
+      if (returnLabel) returnLabel.textContent = compact ? "Focus" : "Bring to front";
     } else {
       returnBtn.hidden = true;
-    }
-    if (monitorBtn) {
-      monitorBtn.disabled = daemonPaused && !sessionPaused;
-      monitorBtn.setAttribute(
-        "title",
-        daemonPaused && !sessionPaused
-          ? "Paused from menu bar"
-          : sessionPaused
-            ? "Paused — click to resume"
-            : currentParked
-              ? "Isolated container — click to pause"
-              : "Shared window — click to pause"
-      );
     }
     if (pauseBtn) {
       const showPause = Boolean(currentTargetName || lastDataUrl || sessionPaused || daemonPaused);
@@ -1353,15 +1336,21 @@ body[data-mode="fullscreen"] button.icon-btn {
 
   function renderSteps(list) {
     recentActions = Array.isArray(list) ? list.slice(-5) : [];
-    if (!stepsBtn || !stepsList) return;
+    const btns = [stepsBtn, stepsBtnWide].filter(Boolean);
+    if (!btns.length || !stepsList) return;
     if (!recentActions.length) {
-      stepsBtn.hidden = true;
+      for (const b of btns) {
+        b.hidden = true;
+        b.setAttribute("aria-expanded", "false");
+      }
       if (stepsPanel) stepsPanel.hidden = true;
-      stepsBtn.setAttribute("aria-expanded", "false");
       return;
     }
-    stepsBtn.hidden = false;
-    stepsBtn.textContent = "Steps (" + recentActions.length + ")";
+    const label = recentActions.length + (recentActions.length === 1 ? " step" : " steps");
+    for (const b of btns) {
+      b.hidden = false;
+      b.textContent = label;
+    }
     if (typeof document.createElement !== "function") return;
     while (stepsList.firstChild) stepsList.removeChild(stepsList.firstChild);
     for (let i = recentActions.length - 1; i >= 0; i--) {
@@ -1517,8 +1506,9 @@ body[data-mode="fullscreen"] button.icon-btn {
     return null;
   }
 
-  function renderFrameData(data) {
+  function renderFrameData(data, opts) {
     if (!data || typeof data !== "object") return;
+    const fromPoll = Boolean(opts && opts.fromPoll);
     if (data.computer && typeof data.computer === "string") {
       if (currentComputer && currentComputer !== data.computer) {
         lastFrameHash = null;
@@ -1540,6 +1530,29 @@ body[data-mode="fullscreen"] button.icon-btn {
     } else if (data.container && (data.container.mode === "virtual" || data.container.mode === "window" || data.container.mode === "off")) {
       containerModeVal = data.container.mode;
     }
+
+    const targetName = (data.target && data.target.name) || data.app_name || null;
+    const targetPid = (data.target && Number.isInteger(data.target.pid)) ? data.target.pid : null;
+    const nextTargetKey = targetName || targetPid ? (currentComputer || "") + "|" + (targetPid || "") + "|" + (targetName || "") : null;
+
+    if (!isFillLayout() && fromPoll && pinnedInlineTargetKey && nextTargetKey && nextTargetKey !== pinnedInlineTargetKey) {
+      inlineSuperseded = true;
+      pollHalted = true;
+      clearPoll();
+      shell.setAttribute("data-state", "idle");
+      shell.setAttribute("data-working", "false");
+      modeBadge.textContent = "Switched";
+      statusLine.textContent = targetName ? ("Session moved to " + targetName) : "Session moved to another app";
+      updateActionButtons();
+      updateStageClickTarget();
+      reportSize();
+      return;
+    }
+    if (!isFillLayout() && !fromPoll && nextTargetKey) {
+      pinnedInlineTargetKey = nextTargetKey;
+      inlineSuperseded = false;
+    }
+
     if (typeof data.action_seq === "number" && data.action_seq !== lastActionSeq) {
       lastActionSeq = data.action_seq;
       lastActionChangedAt = Date.now();
@@ -1555,11 +1568,8 @@ body[data-mode="fullscreen"] button.icon-btn {
       updateActionPill(activeAction, recentActions);
     }
 
-    const targetName = (data.target && data.target.name) || data.app_name || null;
-    const targetPid = (data.target && Number.isInteger(data.target.pid)) ? data.target.pid : null;
-    const nextTargetKey = targetName || targetPid ? (currentComputer || "") + "|" + (targetPid || "") + "|" + (targetName || "") : null;
     currentTargetName = targetName;
-    titleEl.textContent = formatHeaderTitle(targetName);
+    setHeaderTitle(targetName);
     frameImg.alt = targetName ? ("Live view of " + targetName) : "Live Computer Use container view";
 
     const errCode = data.error_code || (data.error && data.error.code) || null;
@@ -1570,21 +1580,18 @@ body[data-mode="fullscreen"] button.icon-btn {
       daemonPaused = false;
       currentParked = false;
       lastFrameHash = null;
-      liveEnabled = false;
       shell.setAttribute("data-state", "stopped");
       shell.setAttribute("data-working", "false");
       modeBadge.textContent = errCode === "sharing_stopped" ? "Sharing stopped" : "Stopped";
       stopBtn.disabled = true;
-      liveBtn.setAttribute("aria-pressed", "false");
-      liveBtn.textContent = "Paused feed";
       updateActionButtons();
       updateStageClickTarget();
       clearPoll();
       setEmpty(
         errCode === "sharing_stopped" ? "Screen sharing stopped" : "Computer Use stopped",
-        (data.error && data.error.message) || "Window returned to your desktop. Start a new action or click Live/Refresh after resuming."
+        (data.error && data.error.message) || "Window returned to your desktop. Click Reconnect after resuming."
       );
-      statusLine.textContent = "Session ended · click Live or Refresh after resuming";
+      statusLine.textContent = "Stopped";
       reportSize();
       return;
     }
@@ -1599,8 +1606,8 @@ body[data-mode="fullscreen"] button.icon-btn {
       updateActionButtons();
       updateStageClickTarget();
       statusLine.textContent = sessionPaused
-        ? "Paused from viewport — click Resume to continue"
-        : "Paused by user — resume from the menu bar";
+        ? "Paused — click Resume to continue"
+        : "Paused in menu bar";
       reportSize();
       return;
     }
@@ -1618,6 +1625,7 @@ body[data-mode="fullscreen"] button.icon-btn {
         pollHalted = true;
         clearPoll();
       }
+      updateActionButtons();
       reportSize();
       return;
     }
@@ -1635,15 +1643,14 @@ body[data-mode="fullscreen"] button.icon-btn {
       lastDataUrl = null;
       lastFrameHash = null;
       lastPointer = null;
-      dimLine.textContent = "";
-      titleEl.textContent = formatHeaderTitle(null);
+      setHeaderTitle(null);
       frameImg.alt = "Live Computer Use container view";
       shell.setAttribute("data-state", "idle");
       shell.setAttribute("data-working", "false");
       modeBadge.textContent = "Exited";
       updateActionButtons();
       updateStageClickTarget();
-      setEmpty("Target app exited", "The bound application closed. Open another app or take a screenshot to continue.");
+      setEmpty("Target app exited", "The bound application closed.");
       statusLine.textContent = "Target app exited";
       reportSize();
       return;
@@ -1658,9 +1665,6 @@ body[data-mode="fullscreen"] button.icon-btn {
     if (wasStopped) {
       pollHalted = false;
       consecutiveErrors = 0;
-      liveEnabled = !userPausedFeed;
-      liveBtn.setAttribute("aria-pressed", String(liveEnabled));
-      liveBtn.textContent = liveEnabled ? "Live" : "Paused feed";
     }
 
     const parked = data.parked === true || (data.container && data.container.parked === true);
@@ -1683,14 +1687,25 @@ body[data-mode="fullscreen"] button.icon-btn {
       lastDataUrl = null;
       lastFrameHash = null;
       lastPointer = null;
-      dimLine.textContent = "";
       hideVisualOverlays();
     }
     if (nextTargetKey !== null) lastTargetKey = nextTargetKey;
 
+    const stateLabel = parked
+      ? "Isolated"
+      : containerModeVal === "off"
+        ? "Direct"
+        : (containerModeVal === "window" && !windowFocused && data.mode !== "foreground")
+          ? "Background"
+          : streaming
+            ? "On screen"
+            : targetName
+              ? "Background"
+              : "Ready";
+
     if (hasVisual || isUnchangedVisual) {
       shell.setAttribute("data-state", "active");
-      modeBadge.textContent = parked ? "Isolated" : containerModeVal === "off" ? "Direct" : (containerModeVal === "window" && !windowFocused && data.mode !== "foreground") ? "Background" : streaming ? "On screen" : targetName ? "Background" : "Desktop";
+      modeBadge.textContent = stateLabel;
       emptyState.hidden = true;
       frameImg.hidden = false;
       if (hasVisual) {
@@ -1706,14 +1721,14 @@ body[data-mode="fullscreen"] button.icon-btn {
       }
     } else if (targetName) {
       shell.setAttribute("data-state", "active");
-      modeBadge.textContent = parked ? "Isolated" : containerModeVal === "off" ? "Direct" : (containerModeVal === "window" && !windowFocused && data.mode !== "foreground") ? "Background" : streaming ? "On screen" : "Background";
+      modeBadge.textContent = stateLabel;
       if (!lastDataUrl) {
-        setEmpty("Connecting to " + targetName, parked ? "Parked in isolated virtual display — loading live preview…" : "Loading live window preview…");
+        setEmpty("Connecting to " + targetName, parked ? "Loading isolated view…" : "Loading live preview…");
       }
     } else if (!lastDataUrl) {
       shell.setAttribute("data-state", "idle");
       modeBadge.textContent = "Ready";
-      setEmpty("Waiting for an app container", "Open an app or take a screenshot to view it live inside this container.");
+      setEmpty("Waiting for an app", "Live view appears here without taking over your screen.");
     }
 
     updateActionButtons();
@@ -1730,28 +1745,23 @@ body[data-mode="fullscreen"] button.icon-btn {
       cursorEl.classList.remove("visible");
     }
 
-    if (data.pixels && data.pixels.w > 0 && data.pixels.h > 0) {
-      dimLine.textContent = data.pixels.w + "×" + data.pixels.h + (data.source ? " · " + data.source : "");
-    }
     if (data.note) {
       statusLine.textContent = data.note;
     } else if (activeAction && activeAction.label) {
       statusLine.textContent = activeAction.label;
     } else if (hasVisual || isUnchangedVisual) {
-      statusLine.textContent = !liveEnabled
-        ? "Snapshot paused · click Live to resume"
-        : parked
-          ? "Isolated · Your screen stays free"
-          : containerModeVal === "off"
-            ? "Direct mode"
+      statusLine.textContent = parked
+        ? "Isolated · click preview to open"
+        : containerModeVal === "off"
+          ? "Direct mode"
           : (containerModeVal === "window" && !windowFocused && data.mode !== "foreground")
-            ? "Background · Click preview to focus"
-            : "On screen · Click preview to focus";
+            ? "In background · click preview to focus"
+            : "On screen";
     }
     reportSize();
   }
 
-  function applyToolResult(result) {
+  function applyToolResult(result, opts) {
     if (!result || typeof result !== "object") return;
     let payload = extractPayload(result);
     if (Array.isArray(result.content)) {
@@ -1767,9 +1777,9 @@ body[data-mode="fullscreen"] button.icon-btn {
       if (payload.computer && typeof payload.computer === "object") payload.computer = payload.computer.id || null;
       if (result.isError && payload.ok !== false) payload.ok = false;
       if (payload.ok === false && payload.error && !payload.error_code) payload.error_code = payload.error.code;
-      renderFrameData(payload);
+      renderFrameData(payload, opts);
     }
-    if (canCallTools && !stopped && !pollHalted && liveEnabled) {
+    if (canCallTools && !stopped && !pollHalted && !inlineSuperseded) {
       schedulePoll(120);
     }
   }
@@ -1780,13 +1790,13 @@ body[data-mode="fullscreen"] button.icon-btn {
 
   function schedulePoll(ms) {
     clearPoll();
-    if (!liveEnabled || !canCallTools || stopped || pollHalted || tornDown || document.hidden) return;
+    if (!canCallTools || stopped || pollHalted || inlineSuperseded || tornDown || document.hidden) return;
     pollTimer = setTimeout(() => { void pollOnce(); }, ms);
   }
 
   async function pollOnce(opts) {
     const forceProbe = Boolean(opts && opts.forceProbe);
-    if (pollInFlight || !canCallTools || tornDown || (!forceProbe && (stopped || pollHalted))) return;
+    if (pollInFlight || !canCallTools || tornDown || (!forceProbe && (stopped || pollHalted || inlineSuperseded))) return;
     pollInFlight = true;
     try {
       const args = { max_dimension: 960 };
@@ -1798,18 +1808,19 @@ body[data-mode="fullscreen"] button.icon-btn {
       } else {
         consecutiveErrors = 0;
       }
-      applyToolResult(res);
+      applyToolResult(res, { fromPoll: !forceProbe });
     } catch (err) {
       consecutiveErrors += 1;
       const code = err && typeof err.code === "number" ? err.code : null;
       if (code === -32601 || code === -32602 || consecutiveErrors >= 6) {
         pollHalted = true;
         clearPoll();
+        updateActionButtons();
       }
-      statusLine.textContent = "Preview refresh paused (" + String(err && err.message || err).slice(0, 60) + ")";
+      statusLine.textContent = "Preview paused (" + String(err && err.message || err).slice(0, 60) + ")";
     } finally {
       pollInFlight = false;
-      if (liveEnabled && !stopped && !pollHalted && !tornDown && !document.hidden) {
+      if (!stopped && !pollHalted && !inlineSuperseded && !tornDown && !document.hidden) {
         const recentlyActive = activeAction !== null || (lastActionChangedAt > 0 && (Date.now() - lastActionChangedAt) < 2500);
         const delay = consecutiveErrors > 0
           ? Math.min(15000, 1000 * Math.pow(2, consecutiveErrors - 1))
@@ -1831,16 +1842,16 @@ body[data-mode="fullscreen"] button.icon-btn {
     }
     if (action === "stop") stopBtn.disabled = true;
     statusLine.textContent = action === "focus"
-      ? "Opening app on your screen…"
+      ? "Bringing app to front…"
       : action === "park"
-        ? "Returning app to isolated container…"
+        ? "Sending app to background…"
         : action === "unpark"
-          ? "Returning window to main display…"
+          ? "Opening window on screen…"
           : action === "pause"
-            ? "Pausing Computer Use…"
+            ? "Pausing…"
             : action === "resume"
-              ? "Resuming Computer Use…"
-              : "Stopping Computer Use…";
+              ? "Resuming…"
+              : "Stopping…";
     try {
       const args = { action };
       if (currentComputer) args.computer = currentComputer;
@@ -1853,7 +1864,7 @@ body[data-mode="fullscreen"] button.icon-btn {
           currentParked = false;
           if (action === "focus") windowFocused = true;
           modeBadge.textContent = "On screen";
-          statusLine.textContent = action === "focus" ? "App opened on your screen" : "Window returned to your desktop";
+          statusLine.textContent = "On screen";
           updateActionButtons();
           updateStageClickTarget();
           pollHalted = false;
@@ -1861,7 +1872,7 @@ body[data-mode="fullscreen"] button.icon-btn {
           schedulePoll(200);
         } else {
           returnBtn.disabled = false;
-          statusLine.textContent = errMsg ? String(errMsg).slice(0, 140) : "Window is still parked — try again";
+          statusLine.textContent = errMsg ? String(errMsg).slice(0, 140) : "Could not open window";
         }
       } else if (action === "park") {
         const parkedOk = !res?.isError && payload?.ok !== false && payload?.parked === true;
@@ -1871,7 +1882,7 @@ body[data-mode="fullscreen"] button.icon-btn {
           containerModeVal = "virtual";
           windowFocused = false;
           modeBadge.textContent = "Isolated";
-          statusLine.textContent = "Isolated · Your screen stays free";
+          statusLine.textContent = "Isolated · click preview to open";
           updateActionButtons();
           updateStageClickTarget();
           pollHalted = false;
@@ -1881,7 +1892,7 @@ body[data-mode="fullscreen"] button.icon-btn {
           currentParked = false;
           windowFocused = false;
           modeBadge.textContent = "Background";
-          statusLine.textContent = payload?.returned_focus ? "Returned to background" : "Running in background";
+          statusLine.textContent = "In background · click preview to focus";
           updateActionButtons();
           updateStageClickTarget();
           pollHalted = false;
@@ -1889,17 +1900,17 @@ body[data-mode="fullscreen"] button.icon-btn {
           schedulePoll(200);
         } else {
           returnBtn.disabled = false;
-          statusLine.textContent = errMsg ? String(errMsg).slice(0, 140) : "Could not return window to background";
+          statusLine.textContent = errMsg ? String(errMsg).slice(0, 140) : "Could not send to background";
         }
       } else if (action === "pause" || action === "resume") {
         if (!res?.isError && payload?.ok !== false) {
           sessionPaused = payload?.session_paused === true;
           paused = sessionPaused || daemonPaused;
           shell.setAttribute("data-state", paused ? "paused" : currentTargetName ? "active" : "idle");
-          modeBadge.textContent = paused ? "Paused" : currentParked ? "Isolated" : "On screen";
+          modeBadge.textContent = paused ? "Paused" : currentParked ? "Isolated" : windowFocused ? "On screen" : "Background";
           statusLine.textContent = sessionPaused
-            ? "Paused from viewport — click Resume to continue"
-            : "Resumed · checking live view…";
+            ? "Paused — click Resume to continue"
+            : "Resumed";
           updateActionButtons();
           schedulePoll(150);
         } else {
@@ -1928,7 +1939,7 @@ body[data-mode="fullscreen"] button.icon-btn {
   document.addEventListener("visibilitychange", () => {
     shell.setAttribute("data-hidden", document.hidden ? "true" : "false");
     if (document.hidden) clearPoll();
-    else if (liveEnabled && !stopped && canCallTools) schedulePoll(150);
+    else if (!stopped && !pollHalted && !inlineSuperseded && canCallTools) schedulePoll(150);
   });
 
   stage.addEventListener("click", () => {
@@ -1951,42 +1962,18 @@ body[data-mode="fullscreen"] button.icon-btn {
       reportSize(collapsed ? 42 : undefined);
     });
   }
-  liveBtn.addEventListener("click", () => {
-    if (stopped) {
-      userPausedFeed = false;
-      liveEnabled = true;
-      liveBtn.setAttribute("aria-pressed", "true");
-      liveBtn.textContent = "Live";
+  if (reconnectBtn) {
+    reconnectBtn.addEventListener("click", () => {
       unchangedCount = 0;
       consecutiveErrors = 0;
       pollHalted = false;
+      inlineSuperseded = false;
+      pinnedInlineTargetKey = null;
       lastFrameHash = null;
-      statusLine.textContent = "Checking session…";
+      statusLine.textContent = "Reconnecting…";
       void pollOnce({ forceProbe: true });
-      return;
-    }
-    liveEnabled = !liveEnabled;
-    userPausedFeed = !liveEnabled;
-    liveBtn.setAttribute("aria-pressed", String(liveEnabled));
-    liveBtn.textContent = liveEnabled ? "Live" : "Paused feed";
-    if (liveEnabled) {
-      unchangedCount = 0;
-      consecutiveErrors = 0;
-      pollHalted = false;
-      void pollOnce();
-    } else {
-      clearPoll();
-      statusLine.textContent = "Feed paused · click Live or Refresh";
-    }
-  });
-  refreshBtn.addEventListener("click", () => {
-    unchangedCount = 0;
-    consecutiveErrors = 0;
-    pollHalted = false;
-    lastFrameHash = null;
-    if (stopped) statusLine.textContent = "Checking session…";
-    void pollOnce({ forceProbe: true });
-  });
+    });
+  }
   returnBtn.addEventListener("click", () => {
     const sendFocus = currentParked || (containerModeVal === "window" && !windowFocused);
     void sendControl(sendFocus ? "focus" : "park");
@@ -1997,27 +1984,23 @@ body[data-mode="fullscreen"] button.icon-btn {
       void sendControl(sessionPaused ? "resume" : "pause");
     });
   }
-  if (monitorBtn) {
-    monitorBtn.addEventListener("click", () => {
-      if (stopped || (daemonPaused && !sessionPaused)) return;
-      void sendControl(sessionPaused ? "resume" : "pause");
-    });
-  }
   if (sizeBtn) {
     sizeBtn.addEventListener("click", () => {
       expandedView = !expandedView;
       collapsed = false;
       applyLayoutMode();
-      reportSize(expandedView ? 580 : 226);
+      reportSize(expandedView ? 540 : 180);
     });
   }
-  if (stepsBtn && stepsPanel) {
-    stepsBtn.addEventListener("click", () => {
-      const opening = stepsPanel.hidden;
-      stepsPanel.hidden = !opening;
-      stepsBtn.setAttribute("aria-expanded", String(opening));
-    });
-  }
+  const toggleSteps = () => {
+    if (!stepsPanel) return;
+    const opening = stepsPanel.hidden;
+    stepsPanel.hidden = !opening;
+    if (stepsBtn) stepsBtn.setAttribute("aria-expanded", String(opening));
+    if (stepsBtnWide) stepsBtnWide.setAttribute("aria-expanded", String(opening));
+  };
+  if (stepsBtn) stepsBtn.addEventListener("click", toggleSteps);
+  if (stepsBtnWide) stepsBtnWide.addEventListener("click", toggleSteps);
   stopBtn.addEventListener("click", () => { void sendControl("stop"); });
 
   window.addEventListener("message", (event) => {
@@ -2053,24 +2036,23 @@ body[data-mode="fullscreen"] button.icon-btn {
           || (a.app_ref && typeof a.app_ref === "object" && (a.app_ref.name || a.app_ref.bundle_id || (Number.isInteger(a.app_ref.pid) ? "pid " + a.app_ref.pid : null)))
           || null;
         if (appLabel) {
-          if (stopped) {
+          if (stopped || inlineSuperseded) {
             stopped = false;
+            inlineSuperseded = false;
             pollHalted = false;
             consecutiveErrors = 0;
-            liveEnabled = !userPausedFeed;
-            liveBtn.setAttribute("aria-pressed", String(liveEnabled));
-            liveBtn.textContent = liveEnabled ? "Live" : "Paused feed";
           }
           stopBtn.disabled = false;
           if (shell.getAttribute("data-state") === "stopped") shell.setAttribute("data-state", "active");
           currentTargetName = appLabel;
-          titleEl.textContent = formatHeaderTitle(appLabel);
+          setHeaderTitle(appLabel);
           frameImg.alt = "Live view of " + appLabel;
           statusLine.textContent = a.activate === true ? "Activating " + appLabel + "…" : "Opening " + appLabel + "…";
+          updateActionButtons();
           updateStageClickTarget();
         }
       }
-      if (canCallTools && !stopped && !pollHalted && liveEnabled) {
+      if (canCallTools && !stopped && !pollHalted && !inlineSuperseded) {
         schedulePoll(120);
       }
       reportSize();
@@ -2116,7 +2098,7 @@ body[data-mode="fullscreen"] button.icon-btn {
       canCallTools = Boolean(hostCapabilities.serverTools);
       applyHostContext(init && init.hostContext);
       rpcNotify("ui/notifications/initialized", {});
-      statusLine.textContent = "Connected · ready";
+      statusLine.textContent = "Ready";
       if (canCallTools) schedulePoll(120);
     } catch {
       if (tornDown) return;

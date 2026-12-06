@@ -250,7 +250,6 @@ export const TOOLS = [
   {
     name: "screenshot",
     description: "Capture app window, display, or region. Pass window_id from list_windows on multi-window apps or after window_not_capturable. Returns raster_id and geometry.",
-    _meta: VIEWPORT_INLINE_META,
     inputSchema: {
       type: "object",
       properties: {
@@ -268,7 +267,6 @@ export const TOOLS = [
   {
     name: "zoom",
     description: "Crop latest screenshot; returns child raster_id.",
-    _meta: VIEWPORT_INLINE_META,
     inputSchema: {
       type: "object",
       required: ["region"],
