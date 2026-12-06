@@ -2324,11 +2324,31 @@ static id execute(NSDictionary *p) {
     if(idx==NSNotFound || idx<0 || idx>=(NSInteger)windows.count) { CFRelease(app); @throw [NSException exceptionWithName:@"window" reason:@"window_id is out of range; call list_windows for valid indices" userInfo:nil]; }
     AXUIElementRef win=(__bridge AXUIElementRef)windows[idx];
     uint32_t cgWid=cuWindowIdForAX(windows[idx],a.processIdentifier);
+    double effX=fx, effY=fy, effW=fw, effH=fh;
+    BOOL parkedClamped=NO;
+    if(cgWid>0) {
+      cuContainerInit();
+      @synchronized(cuContainerLock) {
+        if(cuParkedWindows[@(cgWid)] && cuContainerDisplayID && CGDisplayIsActive(cuContainerDisplayID)) {
+          CGRect vb=CGDisplayBounds(cuContainerDisplayID);
+          if(vb.size.width>0 && vb.size.height>0) {
+            effW=MIN(fw,vb.size.width);
+            effH=MIN(fh,vb.size.height);
+            BOOL insideVirtual=fx>=vb.origin.x && fx<vb.origin.x+vb.size.width && fy>=vb.origin.y && fy<vb.origin.y+vb.size.height;
+            double rawX=insideVirtual ? fx : vb.origin.x+MAX(0.0,fx);
+            double rawY=insideVirtual ? fy : vb.origin.y+MAX(0.0,fy);
+            effX=MIN(MAX(rawX,vb.origin.x),vb.origin.x+vb.size.width-effW);
+            effY=MIN(MAX(rawY,vb.origin.y),vb.origin.y+vb.size.height-effH);
+            parkedClamped=fabs(effX-fx)>=0.5 || fabs(effY-fy)>=0.5 || fabs(effW-fw)>=0.5 || fabs(effH-fh)>=0.5;
+          }
+        }
+      }
+    }
     CGRect before=CGRectNull; cuFrame(win,&before);
     cuCheckCancelled();
     AXError pe=kAXErrorFailure, se=kAXErrorFailure;
     CGRect after=before;
-    @try { after=cuWriteWindowFrame(app,win,CGRectMake(fx,fy,fw,fh),before,&pe,&se); }
+    @try { after=cuWriteWindowFrame(app,win,CGRectMake(effX,effY,effW,effH),before,&pe,&se); }
     @finally { CFRelease(app); }
     if(cgWid>0) {
       cuContainerInit();
@@ -2340,11 +2360,13 @@ static id execute(NSDictionary *p) {
         }
       }
     }
-    BOOL verified = fabs(after.origin.x-fx)<1 && fabs(after.origin.y-fy)<1 && fabs(after.size.width-fw)<1 && fabs(after.size.height-fh)<1;
+    BOOL verified = fabs(after.origin.x-effX)<1 && fabs(after.origin.y-effY)<1 && fabs(after.size.width-effW)<1 && fabs(after.size.height-effH)<1;
     NSMutableDictionary *done=[@{@"action_sent":@YES,@"window_id":@(idx),
              @"before":@{@"x":@(before.origin.x),@"y":@(before.origin.y),@"w":@(before.size.width),@"h":@(before.size.height)},
              @"after":@{@"x":@(after.origin.x),@"y":@(after.origin.y),@"w":@(after.size.width),@"h":@(after.size.height)},
              @"verified":@(verified)} mutableCopy];
+    if(cgWid>0) done[@"cg_window_id"]=@(cgWid);
+    if(parkedClamped) done[@"parked_clamped"]=@YES;
     if(pe!=kAXErrorSuccess || se!=kAXErrorSuccess) {
       done[@"ax_errors"]=@{@"position":@(pe),@"size":@(se)};
       done[@"note"]=@"the app constrained or refused part of the frame (minimum sizes and fixed-size windows are common); the after readback is what actually happened";
@@ -3419,14 +3441,14 @@ static void cuAgentStreamFrame(NSDictionary *req, void (^reply)(NSDictionary *))
     if(image && cuImageBlank(image)) { CGImageRelease(image); image = NULL; }
     if(!image) {
       if(!CGPreflightScreenCaptureAccess()) { reply(@{ @"ok": @NO, @"error": @"screen_recording_missing" }); return; }
-      source = @"sck";
-      NSString *why = nil;
-      if(@available(macOS 14.0, *)) image = cuSCKCaptureWindow(wid, &why);
+      source = @"backing-store";
+      image = cuHWCaptureWindow(wid);
       if(image && cuImageBlank(image)) { CGImageRelease(image); image = NULL; }
     }
     if(!image) {
-      source = @"backing-store";
-      image = cuHWCaptureWindow(wid);
+      source = @"sck";
+      NSString *why = nil;
+      if(@available(macOS 14.0, *)) image = cuSCKCaptureWindow(wid, &why);
       if(image && cuImageBlank(image)) { CGImageRelease(image); image = NULL; }
     }
     if(!image) {

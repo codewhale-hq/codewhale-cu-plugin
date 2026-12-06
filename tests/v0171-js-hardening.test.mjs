@@ -243,7 +243,7 @@ test("preferred_window_id, window_index, openApplication reuse/switch/activate/r
           return { code: 0, stdout: JSON.stringify({ verified: true, after: req.args.frame }), stderr: "" };
         }
         if (req.tool === "kill_app") {
-          return { code: 0, stdout: JSON.stringify({ killed: true, pid: 501, name: "AppA" }), stderr: "" };
+          return { code: 0, stdout: JSON.stringify({ killed: req.args.name !== "UnsavedApp", pid: 501, name: req.args.name || "AppA" }), stderr: "" };
         }
         return { code: 0, stdout: JSON.stringify({ found: true, action_sent: true, value: "ok", element: { role: "AXTextField", label: "x" } }), stderr: "" };
       },
@@ -254,6 +254,15 @@ test("preferred_window_id, window_index, openApplication reuse/switch/activate/r
   await assert.rejects(() => backend.get_value({ target: { type: "element", windowIndex: 0, path: [0], role: "AXTextField" } }), /bound application/);
   await assert.rejects(() => backend.select_text({ target: { type: "element", windowIndex: 0, path: [0], role: "AXTextField" }, text_range: [0, 1] }), /bound application/);
   await assert.rejects(() => backend.perform_action({ target: { type: "element", windowIndex: 0, path: [0], role: "AXButton" }, action: "AXPress" }), /bound application/);
+  await assert.rejects(() => backend.screenshot({ window_id: 0 }), (err) => err.code === "bad_args");
+  await assert.rejects(() => backend.screenshot({ window_id: 0, display: 1 }), (err) => err.code === "bad_args");
+
+  await backend.focus({ target: { type: "element", windowIndex: 0, path: [0], role: "AXTextField", app_ref: { pid: 502 } } });
+  assert.equal(nativeCalls.findLast((c) => c.tool === "focus_element").args.target.app_ref?.pid, 502);
+  await backend.select_text({ target: { type: "element", windowIndex: 0, path: [0], role: "AXTextField", app_ref: { pid: 502 } }, text_range: [0, 1] });
+  assert.equal(nativeCalls.findLast((c) => c.tool === "select_text").args.target.app_ref?.pid, 502);
+  await backend.perform_action({ target: { type: "element", windowIndex: 0, path: [0], role: "AXButton", app_ref: { pid: 502 } }, action: "AXPress" });
+  assert.equal(nativeCalls.findLast((c) => c.tool === "perform_action").args.target.app_ref?.pid, 502);
 
   const firstOpen = await backend.open_application({ name: "AppA", activate: false });
   assert.equal(firstOpen.container?.window_id, 13881);
@@ -271,7 +280,11 @@ test("preferred_window_id, window_index, openApplication reuse/switch/activate/r
   await backend.get_app_state({ include_ocr: true });
   assert.equal(nativeCalls.findLast((c) => c.tool === "window_info").args.preferred_window_id, 13881);
 
-  const clamped = await backend.set_window_frame({ window_id: 0, frame: { x: 100, y: 100, w: 800, h: 600 } });
+  const siblingMove = await backend.set_window_frame({ window_id: 2, frame: { x: 100, y: 100, w: 800, h: 600 } });
+  assert.equal(siblingMove.parked_clamped, undefined);
+  assert.deepEqual(nativeCalls.findLast((c) => c.tool === "set_window_frame").args.frame, { x: 100, y: 100, w: 800, h: 600 });
+
+  const clamped = await backend.set_window_frame({ window_id: 13881, frame: { x: 100, y: 100, w: 800, h: 600 } });
   assert.equal(clamped.parked_clamped, true);
   const frameSent = nativeCalls.findLast((c) => c.tool === "set_window_frame").args.frame;
   assert.ok(frameSent.x >= 2560 && frameSent.x + frameSent.w <= 2560 + 1440);
@@ -309,6 +322,11 @@ test("preferred_window_id, window_index, openApplication reuse/switch/activate/r
   assert.equal(statusAfterAgentRestart.virtual_display_active, false);
 
   await backend.open_application({ name: "AppA", activate: false });
+  const unsaved = await backend.kill_app({ name: "UnsavedApp" });
+  assert.equal(unsaved.killed, false);
+  const frameStillBound = await backend.liveFrame();
+  assert.equal(frameStillBound.target?.pid, 501);
+
   await backend.kill_app({ pid: 501 });
   const sessionsAfterKill = await backend.list_sessions();
   assert.equal(sessionsAfterKill.sessions[0].target, null);
@@ -684,10 +702,10 @@ export function create() {
         ...(args.app_ref ? { app_ref: args.app_ref, observed_window: { id: 12, pid: args.app_ref.pid ?? 888 } } : {}),
       };
     },
-    async kill_app(args) { return { killed: true, pid: args.pid ?? 700, name: args.name ?? "Notes" }; },
+    async kill_app(args) { return { killed: args.name !== "UnsavedNotes", pid: args.pid ?? 700, name: args.name ?? "Notes" }; },
     async unparkContainer() { return { unparked: true, restored: [] }; },
     async releaseInput() {},
-    async closeSession() {},
+    async closeSession() { globalThis.__closedSessions = (globalThis.__closedSessions ?? 0) + 1; },
   };
 }
 `);
@@ -741,6 +759,10 @@ export function create() {
   assert.equal(badWid.result.isError, true);
   assert.equal(JSON.parse(badWid.result.content[0].text).error.code, "bad_args");
 
+  const widWithDisplay = await rpc("tools/call", { name: "screenshot", arguments: { window_id: 0, display: 1 } });
+  assert.equal(widWithDisplay.result.isError, true);
+  assert.equal(JSON.parse(widWithDisplay.result.content[0].text).error.code, "bad_args");
+
   const opened = await rpc("tools/call", { name: "open_application", arguments: { name: "Notes" } });
   assert.equal(opened.result.structuredContent?.parked, true);
 
@@ -758,6 +780,11 @@ export function create() {
   assert.equal(frameAfterFail.result.structuredContent?.target, null);
 
   await rpc("tools/call", { name: "open_application", arguments: { name: "Notes" } });
+  const unsavedKill = await rpc("tools/call", { name: "kill_app", arguments: { name: "UnsavedNotes", pid: 700 } });
+  assert.equal(JSON.parse(unsavedKill.result.content[0].text).killed, false);
+  const frameAfterUnsaved = await rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(frameAfterUnsaved.result.structuredContent?.target?.name, "Notes");
+
   await rpc("tools/call", { name: "kill_app", arguments: { pid: 700 } });
   const frameAfterKill = await rpc("tools/call", { name: "ui_live_frame", arguments: {} });
   assert.equal(frameAfterKill.result.structuredContent?.target, null);
@@ -993,6 +1020,8 @@ test("cold preview connects to live daemon and daemon restart clears stale MCP b
   fs.writeFileSync(shotFile, PNG_1X1);
 
   let daemonGen = 1;
+  let sessionGen = 0;
+  let stopWorkSeen = false;
   let activeTokens = new Set();
   const conns = new Set();
   let liveFrameCount = 0;
@@ -1017,12 +1046,14 @@ test("cold preview connects to live daemon and daemon restart clears stale MCP b
           conn.write(JSON.stringify({ ok: false, error: { code: "session_owner_required", message: "stale lease" } }) + "\n");
         } else if (req.tool === "ui_live_frame") {
           liveFrameCount += 1;
-          conn.write(JSON.stringify({ ok: true, data_url: daemonGen === 1 ? `data:image/png;base64,${PNG_1X1.toString("base64")}` : null, target: daemonGen === 1 ? { name: "ColdApp", pid: 99 } : null, parked: daemonGen === 1, source: "stream" }) + "\n");
+          const hasLive = daemonGen === 1 && sessionGen === 0;
+          conn.write(JSON.stringify({ ok: true, session_gen: sessionGen, data_url: hasLive ? `data:image/png;base64,${PNG_1X1.toString("base64")}` : null, target: hasLive ? { name: "ColdApp", pid: 99 } : null, parked: hasLive, source: "stream" }) + "\n");
         } else if (req.tool === "open_application") {
           conn.write(JSON.stringify({ ok: true, platform: process.platform, tool: "open_application", data: { launched: false, activate: false, resolved: { name: "ColdApp", pid: 99, bundle_id: "com.test.cold", frontmost: false }, container: { mode: "virtual", window_id: 77, parked: true, streaming: true } } }) + "\n");
         } else if (req.tool === "screenshot") {
           conn.write(JSON.stringify({ ok: true, platform: process.platform, tool: "screenshot", data: { file: shotFile, path: shotFile, bytes: PNG_1X1.length, points: { x: 0, y: 0, w: 100, h: 100 }, pixels: { w: 1, h: 1 }, scale: 1 } }) + "\n");
         } else if (req.tool === "close_session" || req.tool === "release_session_input") {
+          if (req.tool === "release_session_input" && req.stop_work === true) stopWorkSeen = true;
           conn.write(JSON.stringify({ ok: true, closed: req.tool === "close_session", inputReleased: true }) + "\n");
         } else {
           conn.write(JSON.stringify({ ok: true, platform: process.platform, tool: req.tool, data: { ok: true } }) + "\n");
@@ -1098,6 +1129,19 @@ test("cold preview connects to live daemon and daemon restart clears stale MCP b
   const blockedAfterRestart = await rpc("tools/call", { name: "type", arguments: { text: "stale" } });
   assert.equal(blockedAfterRestart.result.isError, true);
   assert.equal(JSON.parse(blockedAfterRestart.result.content[0].text).error.code, "computer_observation_required");
+
+  const rebindAfterRestart = await rpc("tools/call", { name: "open_application", arguments: { name: "ColdApp" } });
+  assert.equal(rebindAfterRestart.result.isError, undefined);
+  assert.equal(JSON.parse(rebindAfterRestart.result.content[0].text).ok, true);
+
+  await rpc("tools/call", { name: "screenshot", arguments: {} });
+  sessionGen = 2;
+  const afterResumeReset = await rpc("tools/call", { name: "ui_live_frame", arguments: {} });
+  assert.equal(afterResumeReset.result.structuredContent?.target, null);
+  assert.equal(afterResumeReset.result.structuredContent?.data_url, null);
+
+  await rpc("tools/call", { name: "ui_control", arguments: { action: "stop" } });
+  assert.equal(stopWorkSeen, true);
 });
 
 test("recordingStart defaults app_ref to bound app with preferred_window_id and releaseInput stops previewLoop", async (t) => {

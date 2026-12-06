@@ -261,33 +261,51 @@ API_AVAILABLE(macos(14.0))
   NSRect clamped = NSMakeRect(x, y, w, h);
   if(!NSEqualRects(clamped, frame)) [self.panel setFrame:clamped display:NO];
 }
+- (void)computeStreamSizeForSrcRect:(CGRect)srcRect visible:(BOOL)visible outWidth:(size_t *)outW outHeight:(size_t *)outH {
+  double sw = srcRect.size.width >= 1 ? srcRect.size.width : 1280.0;
+  double sh = srcRect.size.height >= 1 ? srcRect.size.height : 800.0;
+  if(!visible) {
+    double down = 160.0 / MAX(sw, sh);
+    *outW = (size_t)MAX(64, llround(sw * down));
+    *outH = (size_t)MAX(64, llround(sh * down));
+    return;
+  }
+  CGFloat backing = (self.panel && self.panel.backingScaleFactor > 0) ? self.panel.backingScaleFactor : 2.0;
+  CGSize viewSize = (self.videoView && self.videoView.bounds.size.width >= 1 && self.videoView.bounds.size.height >= 1)
+    ? self.videoView.bounds.size
+    : CGSizeMake(460.0, 276.0);
+  double fit = MIN((double)viewSize.width / sw, (double)viewSize.height / sh) * (double)backing;
+  size_t tw = (size_t)MAX(2, llround(sw * fit));
+  size_t th = (size_t)MAX(2, llround(sh * fit));
+  if(tw > 1280 || th > 1280) {
+    double down = 1280.0 / (double)MAX(tw, th);
+    tw = (size_t)MAX(2, llround((double)tw * down));
+    th = (size_t)MAX(2, llround((double)th * down));
+  }
+  *outW = tw;
+  *outH = th;
+}
 - (void)syncStreamConfiguration {
   if(!self.stream || !self.streamConfig) return;
   BOOL visible = self.panel != nil && self.panel.isVisible;
-  CMTime wanted = visible ? CMTimeMake(1, 24) : CMTimeMake(1, 2);
+  CMTime wanted = visible ? CMTimeMake(1, 12) : CMTimeMake(2, 1);
+  NSInteger wantedDepth = visible ? 2 : 1;
+  size_t targetW = self.streamConfig.width, targetH = self.streamConfig.height;
+  [self computeStreamSizeForSrcRect:self.streamFrame visible:visible outWidth:&targetW outHeight:&targetH];
   CMTime current = self.streamConfig.minimumFrameInterval;
-  if(current.value == wanted.value && current.timescale == wanted.timescale) return;
+  if(current.value == wanted.value && current.timescale == wanted.timescale &&
+     self.streamConfig.width == targetW && self.streamConfig.height == targetH &&
+     self.streamConfig.queueDepth == wantedDepth) return;
   self.streamConfig.minimumFrameInterval = wanted;
+  self.streamConfig.width = targetW;
+  self.streamConfig.height = targetH;
+  self.streamConfig.queueDepth = wantedDepth;
   [self.stream updateConfiguration:self.streamConfig completionHandler:^(NSError *error) { (void)error; }];
 }
 - (void)windowDidEndLiveResize:(NSNotification *)notification {
   if(!self.stream || !self.streamConfig || !self.panel || !self.panel.isVisible) return;
-  CGRect srcRect = self.streamFrame;
-  if(srcRect.size.width < 1 || srcRect.size.height < 1) return;
-  CGFloat backing = self.panel.backingScaleFactor > 0 ? self.panel.backingScaleFactor : 2.0;
-  CGSize viewSize = self.videoView.bounds.size;
-  CGFloat fitScale = MAX(1.0, MIN(viewSize.width / srcRect.size.width, viewSize.height / srcRect.size.height));
-  size_t targetW = (size_t)MAX(2, llround(srcRect.size.width * fitScale * backing));
-  size_t targetH = (size_t)MAX(2, llround(srcRect.size.height * fitScale * backing));
-  if(targetW > 1600 || targetH > 1600) {
-    double down = 1600.0 / (double)MAX(targetW, targetH);
-    targetW = (size_t)MAX(2, llround((double)targetW * down));
-    targetH = (size_t)MAX(2, llround((double)targetH * down));
-  }
-  if(self.streamConfig.width == targetW && self.streamConfig.height == targetH) return;
-  self.streamConfig.width = targetW;
-  self.streamConfig.height = targetH;
-  [self.stream updateConfiguration:self.streamConfig completionHandler:^(NSError *error) { (void)error; }];
+  if(self.streamFrame.size.width < 1 || self.streamFrame.size.height < 1) return;
+  [self syncStreamConfiguration];
 }
 - (CUContainerActionButton *)headerButtonWithSymbol:(NSString *)symbol tip:(NSString *)tip tint:(NSColor *)tint action:(SEL)action {
   CUContainerActionButton *btn = [[[CUContainerActionButton alloc] initWithFrame:NSMakeRect(0, 0, 26, 24)] autorelease];
@@ -558,14 +576,28 @@ API_AVAILABLE(macos(14.0))
         : [[[SCContentFilter alloc] initWithDisplay:dispMatch excludingWindows:@[]] autorelease];
       SCStreamConfiguration *cfg = [[SCStreamConfiguration new] autorelease];
       CGRect srcRect = match ? (filter.contentRect.size.width > 1 ? filter.contentRect : match.frame) : CGDisplayBounds(dispMatch.displayID);
-      CGFloat scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 2.0;
-      size_t pw = (size_t)MAX(2, llround(srcRect.size.width * scale));
-      size_t ph = (size_t)MAX(2, llround(srcRect.size.height * scale));
-      if(pw > 1600) { ph = (size_t)MAX(2, llround((double)ph * 1600.0 / (double)pw)); pw = 1600; }
+      size_t pw = 160, ph = 100;
+      if(startVisible) {
+        CGFloat scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 1.0;
+        pw = (size_t)MAX(2, llround(srcRect.size.width * scale));
+        ph = (size_t)MAX(2, llround(srcRect.size.height * scale));
+        if(pw > 960 || ph > 960) {
+          double down = 960.0 / (double)MAX(pw, ph);
+          pw = (size_t)MAX(2, llround((double)pw * down));
+          ph = (size_t)MAX(2, llround((double)ph * down));
+        }
+      } else {
+        double sw = srcRect.size.width >= 1 ? srcRect.size.width : 1280.0;
+        double sh = srcRect.size.height >= 1 ? srcRect.size.height : 800.0;
+        double down = 160.0 / MAX(sw, sh);
+        pw = (size_t)MAX(64, llround(sw * down));
+        ph = (size_t)MAX(64, llround(sh * down));
+      }
       cfg.width = pw;
       cfg.height = ph;
       cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-      cfg.minimumFrameInterval = startVisible ? CMTimeMake(1, 24) : CMTimeMake(1, 2);
+      cfg.minimumFrameInterval = startVisible ? CMTimeMake(1, 12) : CMTimeMake(2, 1);
+      cfg.queueDepth = startVisible ? 2 : 1;
       cfg.showsCursor = NO;
       cfg.capturesAudio = NO;
       if(match) cfg.ignoreShadowsSingleWindow = YES;

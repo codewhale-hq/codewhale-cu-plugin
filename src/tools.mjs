@@ -255,7 +255,7 @@ export const TOOLS = [
       type: "object",
       properties: {
         app_ref: { type: "object", properties: { name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" } }, additionalProperties: false },
-        window_id: { type: "integer", minimum: 0, description: "Window index from list_windows (macOS)." },
+        window_id: { type: "integer", minimum: 0, description: "Window index from list_windows (macOS; needs app_ref or bound app)." },
         display: { type: ["integer", "string"] },
         region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x,y,w,h] screen pts." },
         max_dimension: { type: "integer", minimum: 256, maximum: 8192, description: "Max longest edge px (default captures scale to 1568)." },

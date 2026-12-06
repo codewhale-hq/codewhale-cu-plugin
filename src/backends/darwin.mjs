@@ -1188,9 +1188,15 @@ export function create({ exec }) {
     if (max_dimension !== undefined && (!Number.isInteger(max_dimension) || max_dimension < 256 || max_dimension > 8192)) {
       throw new ExecError("max_dimension must be an integer between 256 and 8192");
     }
+    if (window_id != null && (display !== undefined || region !== undefined)) {
+      throw Object.assign(new ExecError("choose window_id or display/region, not both"), { code: "bad_args" });
+    }
     // Once an app is selected, ordinary observations follow it behind the
     // user's work. An explicit display/region remains a deliberate desktop capture.
     if (app_ref === undefined && display === undefined && region === undefined) app_ref = state.inputApp ?? undefined;
+    if (window_id != null && app_ref === undefined) {
+      throw Object.assign(new ExecError("screenshot with window_id requires app_ref or an open_application binding"), { code: "bad_args" });
+    }
     const dir = recordingsDir();
     fs.mkdirSync(dir, { recursive: true });
     // JPEG, not PNG. A screen is photographic content — gradients, wallpaper,
@@ -1701,7 +1707,8 @@ export function create({ exec }) {
       let effectiveFrame = frame;
       let clampedToContainer = false;
       const vb = state.container?.parked === true ? state.container.virtual_bounds : null;
-      if (vb && matchesContainerPid(targetAppRef) && Number.isFinite(vb.x) && Number.isFinite(vb.y) && vb.w > 0 && vb.h > 0) {
+      const exactParkedWindow = Boolean(vb && matchesContainerPid(targetAppRef) && state.container.window_id > 0 && window_id === state.container.window_id);
+      if (exactParkedWindow && Number.isFinite(vb.x) && Number.isFinite(vb.y) && vb.w > 0 && vb.h > 0) {
         const w = Math.min(frame.w, vb.w);
         const h = Math.min(frame.h, vb.h);
         const insideVirtual = frame.x >= vb.x && frame.x < vb.x + vb.w && frame.y >= vb.y && frame.y < vb.y + vb.h;
@@ -1713,10 +1720,11 @@ export function create({ exec }) {
         clampedToContainer = x !== frame.x || y !== frame.y || w !== frame.w || h !== frame.h;
       }
       const r = await native("set_window_frame", { app_ref: targetAppRef, window_id, frame: effectiveFrame });
-      if (vb && matchesContainerPid(targetAppRef) && state.container) {
+      const wasParkedClamped = clampedToContainer || r?.parked_clamped === true;
+      if (state.container && (exactParkedWindow || (r?.cg_window_id > 0 && r.cg_window_id === state.container.window_id) || r?.parked_clamped === true)) {
         state.container.parked_frame = r?.after ?? effectiveFrame;
       }
-      return { ...r, ...(clampedToContainer ? { parked_clamped: true } : {}), verified: r?.verified === true, note: r?.note ?? "the after frame is the app's own readback; cross-check with list_windows before relying on it" };
+      return { ...r, ...(wasParkedClamped ? { parked_clamped: true } : {}), verified: r?.verified === true, note: r?.note ?? "the after frame is the app's own readback; cross-check with list_windows before relying on it" };
     },
     list_windows: listWindows,
     input_owner: async (query = {}) => {
@@ -2024,7 +2032,6 @@ export function create({ exec }) {
       const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
       const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
       if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
-      assertBoundElement(bound);
       return native("focus_element", { target: bound });
     },
     get_value: ({ target } = {}) => {
@@ -2039,7 +2046,6 @@ export function create({ exec }) {
       const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
       const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
       if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
-      assertBoundElement(bound);
       return native("select_text", { target: bound, text_range });
     },
     perform_action: async ({ target, action } = {}) => {
@@ -2047,7 +2053,6 @@ export function create({ exec }) {
       const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
       const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
       if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
-      assertBoundElement(bound);
       return native("perform_action", { target: bound, action });
     },
     invoke_menu: async ({ path: menuPath } = {}) => invokeMenu(menuPath),
@@ -2082,6 +2087,7 @@ export function create({ exec }) {
       const { name, bundle_id, pid, force } = args;
       if (!name && !bundle_id && pid == null) throw Object.assign(new ExecError("kill_app needs name, bundle_id or pid"), { code: "bad_args" });
       const res = await native("kill_app", { name, bundle_id, pid, force: force === true });
+      if (res?.killed !== true) return res;
       syncContainerGeneration();
       const killedPid = Number.isInteger(res?.pid) ? res.pid : (Number.isInteger(pid) ? pid : null);
       const killedBundle = typeof (res?.bundle_id ?? bundle_id) === "string" ? String(res?.bundle_id ?? bundle_id).trim().toLowerCase() : null;

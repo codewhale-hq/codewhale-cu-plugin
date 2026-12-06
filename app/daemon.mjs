@@ -368,6 +368,7 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
         if (reason) log(`session ${request.sessionId} stopped (${reason})`);
         lease.stopped = true;
         lease.stopReason = reason;
+        lease.resetGen = (lease.resetGen ?? 0) + 1;
         lease.controller.abort();
         consentController.cancel(request.sessionId);
         closeSession(request.sessionId).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
@@ -382,6 +383,7 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
           for (const [sid, lease] of leases) {
             lease.stopped = true;
             lease.stopReason = null;
+            lease.resetGen = (lease.resetGen ?? 0) + 1;
             lease.controller.abort();
             consentController.cancel(sid);
           }
@@ -393,6 +395,7 @@ if (process.env.CODEWHALE_CU_CONTROL_FD === "3") {
               if (lease.stopped) {
                 lease.stopped = false;
                 lease.stopReason = null;
+                lease.resetGen = (lease.resetGen ?? 0) + 1;
                 lease.controller = new AbortController();
                 reopenSession(sid);
               }
@@ -544,8 +547,11 @@ async function serve(conn) {
         } else if (req.tool === "ui_live_frame") {
           const lease = leases.get(req.sessionId);
           reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension, signal: AbortSignal.any([controller.signal, lease.controller.signal]), onStateChange: notifyControlState }));
-          if (lease.stopped && lease.stopReason === "user_stopped_sharing" && reply?.ok && reply.stopped) {
-            reply = { ...reply, error_code: "sharing_stopped" };
+          if (reply?.ok) {
+            reply = { ...reply, session_gen: lease.resetGen ?? 0 };
+            if (lease.stopped && lease.stopReason === "user_stopped_sharing" && reply.stopped) {
+              reply = { ...reply, error_code: "sharing_stopped" };
+            }
           }
         } else if (["close_session", "release_session_input"].includes(req.tool)) {
           try {
@@ -556,7 +562,14 @@ async function serve(conn) {
               try { await closeSession(req.sessionId); }
               finally { notifyControlState(); }
             }
-            else await releaseSessionInput(req.sessionId);
+            else {
+              const stopWork = req.stop_work === true;
+              await releaseSessionInput(req.sessionId, "local", { stopWork });
+              if (stopWork) {
+                leases.get(req.sessionId).resetGen = (leases.get(req.sessionId).resetGen ?? 0) + 1;
+                notifyControlState();
+              }
+            }
             reply = { ok: true, closed: req.tool === "close_session", inputReleased: true };
           } catch (err) {
             reply = { ok: false, error: { code: "input_release_failed", message: String(err?.message ?? err) } };

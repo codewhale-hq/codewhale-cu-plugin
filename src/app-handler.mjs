@@ -129,12 +129,12 @@ function conflictingAppWriter(computerId, selfKey, ref) {
 }
 
 /** Cancel this host's work, then release only input held by its backend. */
-export function releaseSessionInput(sessionId, computerId = "local", { close = false } = {}) {
+export function releaseSessionInput(sessionId, computerId = "local", { close = false, stopWork = false } = {}) {
   const key = `${computerId}:${sessionId}`;
   let session = sessions.get(key);
   if (!session) {
-    if (!close) return Promise.resolve();
-    session = { requests: new Set(), closed: true, touched: Date.now() };
+    if (!close && !stopWork) return Promise.resolve();
+    session = { requests: new Set(), closed: close, touched: Date.now() };
     sessions.set(key, session);
   }
   if (close) session.closed = true;
@@ -144,7 +144,13 @@ export function releaseSessionInput(sessionId, computerId = "local", { close = f
       await withSignal(null, () => backends.get(key)?.releaseInput?.());
       if (heldPointers.get(computerId) === key) heldPointers.delete(computerId);
       dropAppWriters(key);
-      if (close) await withSignal(null, () => backends.get(key)?.closeSession?.());
+      if (close || stopWork) {
+        session.target = null;
+        session.targetRef = null;
+        session.displayTarget = null;
+        session.mode = null;
+        await withSignal(null, () => backends.get(key)?.closeSession?.());
+      }
       if (close) backends.delete(key);
     } finally { session.touched = Date.now(); }
   });
@@ -1091,7 +1097,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         throw error;
       }
       if (tool === "left_mouse_up" && heldPointers.get(computerId) === key) heldPointers.delete(computerId);
-      if (tool === "kill_app" && data) {
+      if (tool === "kill_app" && data?.killed === true) {
         const killedPid = Number.isInteger(data.pid) ? data.pid : (Number.isInteger(callArgs.pid) ? callArgs.pid : null);
         const killedBundle = typeof (data.bundle_id ?? callArgs.bundle_id) === "string" ? String(data.bundle_id ?? callArgs.bundle_id).trim().toLowerCase() : null;
         const killedName = typeof (data.name ?? callArgs.name) === "string" ? String(data.name ?? callArgs.name).trim().replace(/\.app$/i, "").toLowerCase() : null;

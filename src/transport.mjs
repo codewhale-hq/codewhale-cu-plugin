@@ -22,9 +22,9 @@ export const PLUGIN_ROOT = path.resolve(__dirname, "..");
 export const SESSION_ID = crypto.randomUUID();
 let usedApp = false;
 let appSessionClosed = false;
-export function closeAppSession({ releaseOnly = false } = {}) {
+export function closeAppSession({ releaseOnly = false, stopWork = false } = {}) {
   if (!usedApp || appSessionClosed) return Promise.resolve();
-  return appSessionRequest({ tool: releaseOnly ? "release_session_input" : "close_session", sessionId: SESSION_ID }, { timeoutMs: 2_500, signal: null }).then((reply) => {
+  return appSessionRequest({ tool: releaseOnly ? "release_session_input" : "close_session", sessionId: SESSION_ID, ...(releaseOnly && stopWork ? { stop_work: true } : {}) }, { timeoutMs: 2_500, signal: null }).then((reply) => {
     if (!reply?.ok) throw Object.assign(new ExecError(reply?.error?.message ?? "Computer input cleanup failed"), { code: reply?.error?.code ?? "input_release_failed" });
     if (!releaseOnly) appSessionClosed = true;
   });

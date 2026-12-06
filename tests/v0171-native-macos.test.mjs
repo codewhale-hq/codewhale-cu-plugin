@@ -376,8 +376,8 @@ test("rebuilt codewhale-cu universal binary linkage, signature, and native sourc
   assert.match(previewSrc, /SCStreamErrorUserStopped/);
   assert.match(previewSrc, /revokedSessionIds/);
   assert.match(previewSrc, /onStateChange/);
-  assert.match(previewSrc, /CMTimeMake\(1,\s*2\)/);
-  assert.match(previewSrc, /CMTimeMake\(1,\s*24\)/);
+  assert.match(previewSrc, /CMTimeMake\(2,\s*1\)/);
+  assert.match(previewSrc, /CMTimeMake\(1,\s*12\)/);
   assert.match(previewSrc, /updateConfiguration:/);
 
   const launcherSrc = fs.readFileSync(path.join(ROOT, "app", "macos", "launcher.c"), "utf8");

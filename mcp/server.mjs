@@ -52,6 +52,7 @@ const lastRasters = new Map();
 const lastRasterFrameCache = new Map();
 const boundApps = new Map();
 const boundContainers = new Map();
+const localDaemonSessionGen = new Map();
 const unsettledBinds = new Map();
 const backendCache = new Map();
 onLocalSessionReconnect(({ sessionId }) => {
@@ -63,10 +64,11 @@ onLocalSessionReconnect(({ sessionId }) => {
   for (const id of targets) {
     boundApps.delete(id);
     boundContainers.delete(id);
+    localDaemonSessionGen.delete(id);
     unsettledBinds.delete(id);
     invalidateObservations(id);
     const binding = backendCache.get(id);
-    if (binding) binding.needsObservation = true;
+    if (binding) binding.needsRebindOrObservation = true;
   }
 });
 const ROUTE_INSPECTION_TOOLS = new Set([
@@ -1831,6 +1833,9 @@ async function callTool(params, bindWhen = null) {
     if (binding.needsObservation && !ROUTE_INSPECTION_TOOLS.has(name)) {
       throw new ServerError("computer_observation_required", "Computer route changed — call screenshot or get_app_state on the registered target before acting");
     }
+    if (binding.needsRebindOrObservation && !ROUTE_INSPECTION_TOOLS.has(name) && name !== "open_application") {
+      throw new ServerError("computer_observation_required", "Local helper restarted — call open_application, screenshot, or get_app_state before acting");
+    }
     if (name === "app_script" && typeof args.script === "string") appScriptTargets(args);
     if (name === "open_application") {
       const refusal = launchRefusal(args, computer.platform ?? computer.platformHint ?? (computer.transport === "local" ? process.platform : computer.transport === "hdc" ? "harmonyos" : "linux"), { remote: computer.transport !== "local" });
@@ -2102,7 +2107,7 @@ async function callTool(params, bindWhen = null) {
         latestStateByComputer.delete(computer.id);
       }
     }
-    if (name === "kill_app") {
+    if (name === "kill_app" && data?.killed === true) {
       const bound = boundApps.get(computer.id);
       if (bound) {
         const killedPid = Number.isInteger(data?.pid) ? data.pid : (Number.isInteger(args.pid) ? args.pid : null);
@@ -2257,8 +2262,13 @@ async function callTool(params, bindWhen = null) {
     if ((name === "screenshot" && (data?.file || data?.path) && data?.pixels?.w > 0 && data?.pixels?.h > 0) ||
         (name === "browser_screenshot" && !!data?.file) ||
         (name === "browser_snapshot" && data?.url !== undefined) ||
-        (name === "get_app_state" && data?.found !== false && Array.isArray(data?.elements))) {
+        (name === "get_app_state" && data?.found !== false && Array.isArray(data?.elements)) ||
+        (name === "open_application" && Array.isArray(data?.observation?.elements))) {
       binding.needsObservation = false;
+      binding.needsRebindOrObservation = false;
+    } else if (name === "open_application" && binding.needsRebindOrObservation) {
+      binding.needsRebindOrObservation = false;
+      binding.needsObservation = true;
     }
     let viewportStructured = null;
     if (VIEWPORT_TOOLS.has(name)) {
@@ -2354,8 +2364,13 @@ function validateToolArgs(computer, name, out) {
     if (out.role != null && typeof out.role !== "string") throw new ServerError("bad_args", "role must be a string");
     if (out.ocr_region != null && (!Array.isArray(out.ocr_region) || out.ocr_region.length !== 4)) throw new ServerError("bad_args", "ocr_region must be [x, y, w, h] in screen points");
   }
-  if (name === "screenshot" && out.window_id != null && (!Number.isSafeInteger(out.window_id) || out.window_id < 0)) {
-    throw new ServerError("bad_args", "window_id must be a non-negative window index from list_windows");
+  if (name === "screenshot" && out.window_id != null) {
+    if (!Number.isSafeInteger(out.window_id) || out.window_id < 0) {
+      throw new ServerError("bad_args", "window_id must be a non-negative window index from list_windows");
+    }
+    if (out.display != null || out.region != null) {
+      throw new ServerError("bad_args", "choose window_id or display/region, not both");
+    }
   }
   if (name === "list_apps") {
     if (out.query != null && typeof out.query !== "string") throw new ServerError("bad_args", "query must be a string");
@@ -2632,11 +2647,15 @@ async function handleUiLiveFrame(args = {}) {
       return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc, isError: true };
     }
   }
-  if (frame?.target_exited === true) {
+  const prevGen = localDaemonSessionGen.get(computer.id);
+  const genChanged = typeof frame?.session_gen === "number" && prevGen !== undefined && prevGen !== frame.session_gen;
+  if (typeof frame?.session_gen === "number") localDaemonSessionGen.set(computer.id, frame.session_gen);
+  if (frame?.target_exited === true || frame?.stopped === true || genChanged) {
     boundApps.delete(computer.id);
     boundContainers.delete(computer.id);
     lastRasters.delete(computer.id);
     lastRasterFrameCache.delete(computer.id);
+    if (genChanged && binding) binding.needsRebindOrObservation = true;
   } else if (frame?.container) {
     boundContainers.set(computer.id, { ...frame.container });
   } else if (typeof frame?.parked === "boolean" && boundContainers.has(computer.id)) {
@@ -2726,23 +2745,34 @@ async function handleUiControl(args = {}) {
     }
     try {
       await withSignal(null, async () => {
-        const cid = args.computer ?? activeComputerId;
-        let computer = null;
-        try { computer = registry.get(cid); } catch {}
-        if (computer) {
+        let appUnparked = false;
+        const targets = new Set(backendCache.keys());
+        if (args.computer) targets.add(args.computer);
+        targets.add(activeComputerId);
+        for (const id of targets) {
+          let computer = null;
+          try { computer = registry.get(id); } catch {}
+          if (!computer) continue;
           const route = routeFingerprint(computer);
           const rawBinding = backendCache.get(computer.id) ?? null;
           const binding = rawBinding && !rawBinding.retired && rawBinding.route === route ? rawBinding : null;
-          const ex = binding ? await executorFor(computer, binding).catch(() => null) : null;
+          if (!binding) continue;
+          const ex = await executorFor(computer, binding).catch(() => null);
           if (ex?.kind === "app" && typeof ex.remote === "function") {
-            await ex.remote({ tool: "unpark_container" }, { timeoutMs: 3_000 }).catch(() => {});
-          } else if (typeof binding?.backend?.unparkContainer === "function") {
+            if (!appUnparked) {
+              appUnparked = true;
+              await ex.remote({ tool: "unpark_container" }, { timeoutMs: 3_000 }).catch(() => {});
+            }
+          } else if (typeof binding.backend?.unparkContainer === "function") {
             await binding.backend.unparkContainer({ force: false }).catch(() => {});
           }
-          boundContainers.delete(computer.id);
         }
+        boundContainers.clear();
+        boundApps.clear();
+        lastRasters.clear();
+        lastRasterFrameCache.clear();
       });
-      await releaseControl({ releaseOnly: true });
+      await releaseControl({ releaseOnly: true, stopWork: true });
       const sc = { ok: true, stopped: true, inputReleased: true };
       return { content: [{ type: "text", text: JSON.stringify(receipt(null, sc)) }], structuredContent: sc };
     } catch (err) {
@@ -2930,17 +2960,17 @@ process.stdin.on("end", () => {
   stdinBytes = 0;
   discardingStdinLine = false;
 });
-async function releaseControl({ releaseOnly = false } = {}) {
+async function releaseControl({ releaseOnly = false, stopWork = false } = {}) {
   let timer;
   try {
     await Promise.race([
       (async () => {
         await dispatch;
         await withSignal(null, () => Promise.all([
-          closeAppSession({ releaseOnly }),
+          closeAppSession({ releaseOnly, stopWork }),
           ...[...backendCache.values()].map(async ({ backend }) => {
             await backend?.releaseInput?.();
-            if (!releaseOnly) await backend?.closeSession?.();
+            if (!releaseOnly || stopWork) await backend?.closeSession?.();
           }),
         ]));
       })(),

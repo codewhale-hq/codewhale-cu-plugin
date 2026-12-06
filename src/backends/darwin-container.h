@@ -432,10 +432,11 @@ static BOOL cuContainerEnsureDisplay(CGDirectDisplayID *outDid, CGRect *outBound
     @autoreleasepool {
       uint32_t serial = (((uint32_t)getpid() & 0xFFFFu) << 16) | ((++cuContainerSerialSeq) & 0xFFFFu);
       if(serial == 0) serial = 1u;
+      BOOL hiDpi = [[NSProcessInfo.processInfo.environment objectForKey:@"CODEWHALE_CU_VIRTUAL_HIDPI"] isEqualToString:@"1"];
       CUVirtualDisplayDescriptorProxy *desc = (CUVirtualDisplayDescriptorProxy *)[descCls new];
       desc.name = @"Codewhale Container";
-      desc.maxPixelsWide = 2880;
-      desc.maxPixelsHigh = 1800;
+      desc.maxPixelsWide = hiDpi ? 2880 : 1440;
+      desc.maxPixelsHigh = hiDpi ? 1800 : 900;
       desc.sizeInMillimeters = CGSizeMake(344, 215);
       desc.vendorID = CU_CONTAINER_VENDOR_ID;
       desc.productID = CU_CONTAINER_PRODUCT_ID;
@@ -455,9 +456,9 @@ static BOOL cuContainerEnsureDisplay(CGDirectDisplayID *outDid, CGRect *outBound
       };
       CUVirtualDisplayProxy *disp = [(CUVirtualDisplayProxy *)[dispCls alloc] initWithDescriptor:desc];
       if(!disp) continue;
-      CUVirtualDisplayModeProxy *mode = [(CUVirtualDisplayModeProxy *)[modeCls alloc] initWithWidth:1440 height:900 refreshRate:60.0];
+      CUVirtualDisplayModeProxy *mode = [(CUVirtualDisplayModeProxy *)[modeCls alloc] initWithWidth:1440 height:900 refreshRate:(hiDpi ? 60.0 : 30.0)];
       CUVirtualDisplaySettingsProxy *settings = (CUVirtualDisplaySettingsProxy *)[setCls new];
-      settings.hiDPI = 1;
+      settings.hiDPI = hiDpi ? 1 : 0;
       settings.modes = @[mode];
       if(![disp applySettings:settings]) {
         if(why) *why = @"failed to apply CGVirtualDisplay settings";
@@ -1214,13 +1215,21 @@ static void cuResidentStreamAttach(NSDictionary *req, void (^reply)(NSDictionary
       }
       SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
       SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-      CGFloat scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 2.0;
+      CGFloat scale = filter.pointPixelScale > 0 ? filter.pointPixelScale : 1.0;
       CGRect rect = filter.contentRect;
       if(rect.size.width < 1 || rect.size.height < 1) rect = target.frame;
-      cfg.width = (size_t)MAX(2, llround(rect.size.width * scale));
-      cfg.height = (size_t)MAX(2, llround(rect.size.height * scale));
+      size_t pw = (size_t)MAX(2, llround(rect.size.width * scale));
+      size_t ph = (size_t)MAX(2, llround(rect.size.height * scale));
+      if(pw > 1280 || ph > 1280) {
+        double down = 1280.0 / (double)MAX(pw, ph);
+        pw = (size_t)MAX(2, llround((double)pw * down));
+        ph = (size_t)MAX(2, llround((double)ph * down));
+      }
+      cfg.width = pw;
+      cfg.height = ph;
       cfg.pixelFormat = 'BGRA';
-      cfg.minimumFrameInterval = CMTimeMake(1, 15);
+      cfg.minimumFrameInterval = CMTimeMake(1, 6);
+      cfg.queueDepth = 2;
       cfg.showsCursor = NO;
       cfg.capturesAudio = NO;
       cfg.ignoreShadowsSingleWindow = YES;

@@ -662,7 +662,7 @@ body[data-fill="true"] .viewport-img, body[data-mode="panel"] .viewport-img, bod
       if (liveEnabled && !stopped && !pollHalted && !tornDown && !document.hidden) {
         const delay = consecutiveErrors > 0
           ? Math.min(15000, 1000 * Math.pow(2, consecutiveErrors - 1))
-          : paused ? 1500 : unchangedCount >= 4 ? 1100 : 480;
+          : paused ? 3000 : unchangedCount >= 4 ? 2200 : 1000;
         schedulePoll(delay);
       }
     }
