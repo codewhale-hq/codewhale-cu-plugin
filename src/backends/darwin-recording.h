@@ -64,13 +64,16 @@ static id cuRecord(NSDictionary *args) {
   SCDisplay *display=nil;
   for(SCDisplay *d in content.displays) if(d.displayID==[args[@"displayID"] unsignedIntValue]) display=d;
   if(!display) @throw [NSException exceptionWithName:@"recording" reason:@"recording display is unavailable" userInfo:nil];
-  CGRect bounds=CGDisplayBounds(display.displayID), crop=CGRectMake(0,0,bounds.size.width,bounds.size.height);
+  CGRect bounds=CGDisplayBounds(display.displayID), displayRect=CGRectMake(0,0,bounds.size.width,bounds.size.height), crop=displayRect;
   NSArray *region=args[@"region"];
   if(region) {
-    if(region.count!=4) @throw [NSException exceptionWithName:@"recording" reason:@"region must be [x,y,w,h]" userInfo:nil];
-    crop=CGRectMake([region[0] doubleValue]-bounds.origin.x,[region[1] doubleValue]-bounds.origin.y,[region[2] doubleValue],[region[3] doubleValue]);
-    if(!isfinite(crop.origin.x)||!isfinite(crop.origin.y)||!isfinite(crop.size.width)||!isfinite(crop.size.height)||crop.size.width<=0||crop.size.height<=0||!CGRectContainsRect(CGRectMake(0,0,bounds.size.width,bounds.size.height),crop))
-      @throw [NSException exceptionWithName:@"recording" reason:@"recording region must fit the selected display" userInfo:nil];
+    if(![region isKindOfClass:NSArray.class] || region.count!=4) @throw [NSException exceptionWithName:@"recording" reason:@"region must be [x,y,w,h]" userInfo:nil];
+    CGRect requested=CGRectMake([region[0] doubleValue]-bounds.origin.x,[region[1] doubleValue]-bounds.origin.y,[region[2] doubleValue],[region[3] doubleValue]);
+    if(!isfinite(requested.origin.x)||!isfinite(requested.origin.y)||!isfinite(requested.size.width)||!isfinite(requested.size.height)||requested.size.width<=0||requested.size.height<=0)
+      @throw [NSException exceptionWithName:@"recording" reason:@"recording region must have finite positive dimensions" userInfo:nil];
+    crop=CGRectIntersection(displayRect,requested);
+    if(CGRectIsNull(crop)||CGRectIsEmpty(crop)||crop.size.width<2||crop.size.height<2)
+      @throw [NSException exceptionWithName:@"recording" reason:@"recording region must intersect the selected display" userInfo:nil];
   }
   SCStreamConfiguration *config=[SCStreamConfiguration new];
   config.sourceRect=crop;

@@ -1,6 +1,7 @@
 // Native setup and safety controls. Commands travel only over the inherited
 // parent/child socketpair; they are deliberately absent from the MCP surface.
 #include <sys/socket.h>
+#include <math.h>
 
 static int cuControlFD=-1;
 static NSMutableData *cuControlBuffer;
@@ -8,6 +9,7 @@ static NSMutableData *cuControlOutput;
 static dispatch_source_t cuControlReader;
 static dispatch_source_t cuControlWriter;
 static BOOL cuControlWriterSuspended=YES;
+static int cuControlOpenSources=0;
 static void cuFlushControl(void) {
   while(cuControlFD>=0 && cuControlOutput.length) {
     ssize_t sent=write(cuControlFD,cuControlOutput.bytes,cuControlOutput.length);
@@ -50,7 +52,57 @@ static NSButton *cuButton(NSString *title, id target, SEL action) {
   button.bezelStyle=NSBezelStyleRounded; button.controlSize=NSControlSizeRegular; return button;
 }
 static NSView *cuSeparator(void) {
-  NSBox *line=[NSBox new]; line.boxType=NSBoxSeparator; line.translatesAutoresizingMaskIntoConstraints=NO; return line;
+  NSBox *line=[[NSBox new] autorelease]; line.boxType=NSBoxSeparator; line.translatesAutoresizingMaskIntoConstraints=NO; return line;
+}
+static BOOL cuNumberBool(id value) {
+  return [value isKindOfClass:NSNumber.class] && [value boolValue];
+}
+static int cuNumberInt(id value) {
+  return [value isKindOfClass:NSNumber.class] ? [value intValue] : 0;
+}
+static uint32_t cuNumberUInt32(id value) {
+  return [value isKindOfClass:NSNumber.class] ? [value unsignedIntValue] : 0u;
+}
+static double cuNumberDouble(id value, double fallback) {
+  if(![value isKindOfClass:NSNumber.class]) return fallback;
+  double v=[value doubleValue];
+  return isfinite(v) ? v : fallback;
+}
+static CGDirectDisplayID cuScreenDisplayID(NSScreen *screen) {
+  if(!screen) return 0;
+  return cuNumberUInt32(screen.deviceDescription[@"NSScreenNumber"]);
+}
+static BOOL cuIsVirtualDisplayID(CGDirectDisplayID did, CGDirectDisplayID knownVirtualId) {
+  if(!did) return NO;
+  if(knownVirtualId && did==knownVirtualId) return YES;
+  uint32_t vendor=CGDisplayVendorNumber(did);
+  uint32_t model=CGDisplayModelNumber(did);
+  return (vendor==0xC0DEu && model==0x0001u) || (vendor==0x5748u && model==0x4355u);
+}
+static NSScreen *cuPhysicalScreen(NSScreen *preferred, CGDirectDisplayID knownVirtualId) {
+  if(preferred && !cuIsVirtualDisplayID(cuScreenDisplayID(preferred), knownVirtualId)) return preferred;
+  NSScreen *mainScreen=NSScreen.mainScreen;
+  if(mainScreen && !cuIsVirtualDisplayID(cuScreenDisplayID(mainScreen), knownVirtualId)) return mainScreen;
+  for(NSScreen *s in NSScreen.screens) {
+    if(!cuIsVirtualDisplayID(cuScreenDisplayID(s), knownVirtualId)) return s;
+  }
+  return preferred ?: mainScreen ?: NSScreen.screens.firstObject;
+}
+static BOOL cuIsScreenLocked(void) {
+  CFDictionaryRef dict=CGSessionCopyCurrentDictionary();
+  if(!dict) return NO;
+  BOOL locked=cuNumberBool(((NSDictionary *)dict)[@"CGSSessionScreenIsLocked"]);
+  CFRelease(dict);
+  return locked;
+}
+static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
+  if(![w isKindOfClass:NSDictionary.class]) return NO;
+  if(cuNumberInt(w[(id)kCGWindowLayer])!=0) return NO;
+  CGRect b=CGRectZero;
+  if(!CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)w[(id)kCGWindowBounds],&b)) return NO;
+  if(b.size.width<10 || b.size.height<10 || b.size.width>120 || b.size.height>40) return NO;
+  id name=w[(id)kCGWindowName];
+  return [name isKindOfClass:NSString.class] && [name isEqual:@"Window"];
 }
 
 #include "host-trust.h"
@@ -120,6 +172,8 @@ static NSView *cuSeparator(void) {
 - (void)tick:(NSTimer *)timer;
 - (void)drain;
 - (void)renderHosts;
+- (void)syncContainerUI;
+- (void)layoutWindow;
 @end
 @implementation CUControlPanel
 - (NSView *)permissionRow:(NSString *)name detail:(NSString *)detail status:(NSTextField **)status button:(NSButton **)button action:(SEL)action {
@@ -139,7 +193,7 @@ static NSView *cuSeparator(void) {
   if(!mark) mark=[NSImage imageWithSystemSymbolName:@"cursorarrow" accessibilityDescription:@"Computer Use"];
   mark.size=NSMakeSize(18,18); mark.template=YES; self.item.button.image=mark;
   self.item.button.accessibilityLabel=@"Codewhale Computer Use";
-  NSMenu *menu=[NSMenu new];
+  NSMenu *menu=[[NSMenu new] autorelease];
   menu.autoenablesItems=NO;
   NSMenuItem *show=[menu addItemWithTitle:@"Computer Use…" action:@selector(show:) keyEquivalent:@""]; show.target=self;
   self.containerItem=[menu addItemWithTitle:@"Show container preview" action:@selector(toggleContainerPreview:) keyEquivalent:@""];
@@ -155,22 +209,29 @@ static NSView *cuSeparator(void) {
   [self buildWindow];
   if(cuControlFD>=0) {
     int fd=cuControlFD;
+    cuControlOpenSources=2;
     cuControlReader=dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,(uintptr_t)fd,0,dispatch_get_main_queue());
     dispatch_source_set_event_handler(cuControlReader,^{ [self drain]; });
-    dispatch_source_set_cancel_handler(cuControlReader,^{ close(fd); });
+    dispatch_source_set_cancel_handler(cuControlReader,^{ if(--cuControlOpenSources==0) close(fd); });
     dispatch_resume(cuControlReader);
     cuControlWriter=dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE,(uintptr_t)fd,0,dispatch_get_main_queue());
     dispatch_source_set_event_handler(cuControlWriter,^{ cuFlushControl(); });
+    dispatch_source_set_cancel_handler(cuControlWriter,^{ if(--cuControlOpenSources==0) close(fd); });
   }
   self.consent=[[CUConsentPanel new] autorelease];
   self.sessionPill=[[CUSessionPillController new] autorelease];
-  if(@available(macOS 14.0, *)) self.containerPreview=[[CUContainerPreviewController new] autorelease];
+  if(@available(macOS 14.0, *)) {
+    CUContainerPreviewController *cp=[[CUContainerPreviewController new] autorelease];
+    __block CUControlPanel *weakSelf=self;
+    cp.onStateChange=^{ [weakSelf syncContainerUI]; };
+    self.containerPreview=cp;
+  }
   cuSendJSON(cuTrustSnapshot());
   cuSendJSON(@{@"command":@"capabilities",@"consent":@1,@"hostTrust":@1});
   cuSend(@"status");
 }
 - (void)buildWindow {
-  self.window=[[CUControlWindow alloc] initWithContentRect:NSMakeRect(0,0,480,260) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+  self.window=[[[CUControlWindow alloc] initWithContentRect:NSMakeRect(0,0,480,260) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO] autorelease];
   self.window.title=@"Computer Use"; self.window.releasedWhenClosed=NO; self.window.delegate=self;
   self.window.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace;
   NSImage *appIcon=[[[NSImage alloc] initWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"AppIcon" ofType:@"icns"]] autorelease];
@@ -233,6 +294,7 @@ static NSView *cuSeparator(void) {
   [self.window center];
 }
 - (void)show:(id)sender {
+  [self layoutWindow];
   [self.window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
   if(!self.timer) self.timer=[NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
   [self tick:nil];
@@ -268,7 +330,7 @@ static NSView *cuSeparator(void) {
 - (void)check:(id)sender { self.checkResult.stringValue=@"Checking the practice window…"; cuSend(@"check"); }
 - (void)help:(id)sender { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/codewhale-hq/codewhale-cu-plugin/blob/main/docs/TROUBLESHOOTING.md"]]; }
 - (void)updates:(id)sender {
-  if([self.state[@"update"] isKindOfClass:NSDictionary.class] && [self.state[@"update"][@"available"] boolValue]) cuSend(@"install_update");
+  if([self.state[@"update"] isKindOfClass:NSDictionary.class] && cuNumberBool(self.state[@"update"][@"available"])) cuSend(@"install_update");
   else cuSend(@"updates");
 }
 - (void)renderHosts {
@@ -297,7 +359,7 @@ static NSView *cuSeparator(void) {
     NSStackView *text=cuStack(@[cuLabel(record[@"label"],13,NSFontWeightMedium),description],NSUserInterfaceLayoutOrientationVertical,3);
     [text.widthAnchor constraintEqualToConstant:360].active=YES;
     for(NSView *label in text.arrangedSubviews) [label.widthAnchor constraintEqualToAnchor:text.widthAnchor].active=YES;
-    NSSwitch *button=[NSSwitch new]; button.target=self; button.action=@selector(toggleHost:);
+    NSSwitch *button=[[NSSwitch new] autorelease]; button.target=self; button.action=@selector(toggleHost:);
     button.identifier=key; button.state=revoked?NSControlStateValueOff:NSControlStateValueOn;
     button.enabled=!snapshot[@"error"] && (self.trustAuthContext==nil || !revoked) && cuControlFD>=0;
     button.accessibilityLabel=[NSString stringWithFormat:@"Allow %@ to use this Mac",record[@"label"]];
@@ -353,6 +415,32 @@ static NSView *cuSeparator(void) {
     });
   }];
 }
+- (void)syncContainerUI {
+  BOOL containerStreaming=NO;
+  if(@available(macOS 14.0, *)) {
+    CUContainerPreviewController *cp=(CUContainerPreviewController *)self.containerPreview;
+    containerStreaming=cp!=nil && [cp isHandlingSession];
+    self.containerItem.enabled=cp!=nil && cp.isActiveSession;
+    self.containerItem.title=(cp!=nil && cp.isPanelVisible)?@"Hide container preview":@"Show container preview";
+  }
+  if(containerStreaming) [self.sessionPill invalidate];
+  else if(self.state) [self.sessionPill updateWithState:self.state controlTarget:self];
+}
+- (void)layoutWindow {
+  [self.bodyDocument layoutSubtreeIfNeeded];
+  CGFloat height=MAX(240,self.body.fittingSize.height+48);
+  NSScreen *screen=cuPhysicalScreen(self.window.screen,0);
+  NSRect visible=screen?screen.visibleFrame:NSZeroRect;
+  CGFloat chrome=NSHeight([self.window frameRectForContentRect:NSMakeRect(0,0,480,height)])-height;
+  CGFloat windowHeight=screen?MIN(height,MAX(1,NSHeight(visible)-chrome)):height;
+  if(fabs(windowHeight-self.window.contentView.bounds.size.height)>1) [self.window setContentSize:NSMakeSize(480,windowHeight)];
+  [self.bodyDocument setFrameSize:NSMakeSize(480,MAX(height,self.bodyScroll.contentSize.height))];
+  if(screen) {
+    NSRect frame=self.window.frame;
+    NSPoint origin=NSMakePoint(MAX(NSMinX(visible),MIN(NSMinX(frame),NSMaxX(visible)-NSWidth(frame))),MAX(NSMinY(visible),MIN(NSMinY(frame),NSMaxY(visible)-NSHeight(frame))));
+    if(!NSEqualPoints(origin,frame.origin)) [self.window setFrameOrigin:origin];
+  }
+}
 - (void)render:(NSDictionary *)state {
   self.state=state;
   [self.consent handle:state[@"consent"]];
@@ -366,13 +454,16 @@ static NSView *cuSeparator(void) {
   if(containerStreaming) [self.sessionPill invalidate];
   else [self.sessionPill updateWithState:state controlTarget:self];
   [self renderHosts];
-  NSString *mode=state[@"mode"]?:@"stopped"; BOOL ready=[mode isEqual:@"ready"], pending=[state[@"cleanupPending"] boolValue];
-  NSArray *sessions=state[@"sessions"]?:@[];
-  BOOL foreground=NO, running=NO; NSMutableArray *lines=[NSMutableArray new];
+  NSString *mode=[state[@"mode"] isKindOfClass:NSString.class]?state[@"mode"]:@"stopped"; BOOL ready=[mode isEqual:@"ready"], pending=cuNumberBool(state[@"cleanupPending"]);
+  NSArray *sessions=[state[@"sessions"] isKindOfClass:NSArray.class]?state[@"sessions"]:@[];
+  BOOL foreground=NO, running=NO; NSMutableArray *lines=[NSMutableArray array];
   for(NSDictionary *session in sessions) {
+    if(![session isKindOfClass:NSDictionary.class]) continue;
+    NSDictionary *target=[session[@"target"] isKindOfClass:NSDictionary.class]?session[@"target"]:nil;
     BOOL shared=[session[@"mode"] isEqual:@"foreground"]; foreground|=shared; running|=[session[@"action"] isKindOfClass:NSString.class];
-    BOOL parked=[session[@"target"][@"parked"] boolValue];
-    if(lines.count<4) [lines addObject:[NSString stringWithFormat:@"%@ · %@",session[@"target"][@"name"]?:@"Application",shared?@"Foreground":parked?@"Container":@"Background"]];
+    BOOL parked=cuNumberBool(target[@"parked"]);
+    NSString *targetName=[target[@"name"] isKindOfClass:NSString.class]?target[@"name"]:@"Application";
+    if(lines.count<4) [lines addObject:[NSString stringWithFormat:@"%@ · %@",targetName,shared?@"Foreground":parked?@"Container":@"Background"]];
   }
   if(sessions.count>4) [lines addObject:[NSString stringWithFormat:@"And %lu more sessions",(unsigned long)sessions.count-4]];
   BOOL setupRequired=!AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess(), waiting=[state[@"consent"] isKindOfClass:NSDictionary.class];
@@ -385,10 +476,13 @@ static NSView *cuSeparator(void) {
   self.pauseButton.enabled=!pending; self.pauseItem.enabled=!pending && (!ready || sessions.count>0 || waiting);
   self.stopButton.enabled=![mode isEqual:@"stopped"] && !pending && (sessions.count>0 || waiting); self.stopItem.enabled=self.stopButton.enabled;
   self.item.button.toolTip=[NSString stringWithFormat:@"Computer Use — %@",self.activity.stringValue];
-  BOOL checking=[state[@"checking"] boolValue];
+  BOOL checking=cuNumberBool(state[@"checking"]);
   self.checkButton.title=checking?@"Checking…":@"Run background check";
   self.checkButton.enabled=AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() && ready && !checking && !pending && !waiting && sessions.count==0;
-  if([state[@"backgroundCheck"] isKindOfClass:NSDictionary.class]) self.checkResult.stringValue=state[@"backgroundCheck"][@"message"]?:@"Check finished.";
+  if([state[@"backgroundCheck"] isKindOfClass:NSDictionary.class]) {
+    id msg=state[@"backgroundCheck"][@"message"];
+    self.checkResult.stringValue=[msg isKindOfClass:NSString.class]?msg:@"Check finished.";
+  }
   self.errorLabel.stringValue=[state[@"error"] isKindOfClass:NSString.class]?state[@"error"]:@"";
   self.errorLabel.hidden=self.errorLabel.stringValue.length==0;
   if(pending && self.errorLabel.stringValue.length) {
@@ -397,24 +491,14 @@ static NSView *cuSeparator(void) {
   }
   self.updateStatus.stringValue=@"";
   if([state[@"update"] isKindOfClass:NSDictionary.class]) {
-    self.updateStatus.stringValue=state[@"update"][@"message"]?:@"";
-    self.updateButton.enabled=![state[@"update"][@"busy"] boolValue];
-    self.updateButton.title=[state[@"update"][@"available"] boolValue]?[NSString stringWithFormat:@"Install %@…",state[@"update"][@"version"]]:@"Check for updates…";
+    id msg=state[@"update"][@"message"];
+    id ver=state[@"update"][@"version"];
+    self.updateStatus.stringValue=[msg isKindOfClass:NSString.class]?msg:@"";
+    self.updateButton.enabled=!cuNumberBool(state[@"update"][@"busy"]);
+    self.updateButton.title=cuNumberBool(state[@"update"][@"available"])?[NSString stringWithFormat:@"Install %@…",[ver isKindOfClass:NSString.class]?ver:@""]:@"Check for updates…";
   }
   self.updateStatus.hidden=self.updateStatus.stringValue.length==0;
-  [self.bodyDocument layoutSubtreeIfNeeded];
-  CGFloat height=MAX(240,self.body.fittingSize.height+48);
-  NSScreen *screen=self.window.screen?:NSScreen.mainScreen?:NSScreen.screens.firstObject;
-  NSRect visible=screen?screen.visibleFrame:NSZeroRect;
-  CGFloat chrome=NSHeight([self.window frameRectForContentRect:NSMakeRect(0,0,480,height)])-height;
-  CGFloat windowHeight=screen?MIN(height,MAX(1,NSHeight(visible)-chrome)):height;
-  if(fabs(windowHeight-self.window.contentView.bounds.size.height)>1) [self.window setContentSize:NSMakeSize(480,windowHeight)];
-  [self.bodyDocument setFrameSize:NSMakeSize(480,MAX(height,self.bodyScroll.contentSize.height))];
-  if(screen) {
-    NSRect frame=self.window.frame;
-    NSPoint origin=NSMakePoint(MAX(NSMinX(visible),MIN(NSMinX(frame),NSMaxX(visible)-NSWidth(frame))),MAX(NSMinY(visible),MIN(NSMinY(frame),NSMaxY(visible)-NSHeight(frame))));
-    if(!NSEqualPoints(origin,frame.origin)) [self.window setFrameOrigin:origin];
-  }
+  if(self.window.isVisible) [self layoutWindow];
 }
 - (void)tick:(NSTimer *)timer {
   BOOL ax=AXIsProcessTrusted(), sc=CGPreflightScreenCaptureAccess();
@@ -428,7 +512,31 @@ static NSView *cuSeparator(void) {
   if(cuControlFD<0) return;
   char bytes[4096]; ssize_t count;
   while((count=read(cuControlFD,bytes,sizeof bytes))>0) [cuControlBuffer appendBytes:bytes length:(NSUInteger)count];
-  if(count==0) { cuControlFD=-1; if(cuControlWriter) { if(cuControlWriterSuspended) { cuControlWriterSuspended=NO; dispatch_resume(cuControlWriter); } dispatch_source_cancel(cuControlWriter); cuControlWriter=NULL; } dispatch_source_cancel(cuControlReader); [self.trustAuthContext invalidate]; self.trustAuthContext=nil; [self.consent withdraw]; [self.sessionPill invalidate]; if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.containerPreview invalidate]; self.containerItem.enabled=NO; self.activity.stringValue=@"Helper disconnected"; self.targets.stringValue=@"Quit and reopen Computer Use to reconnect."; self.pauseButton.enabled=NO; self.stopButton.enabled=NO; self.checkButton.enabled=NO; self.pauseItem.enabled=NO; self.stopItem.enabled=NO; self.updateButton.enabled=NO; [self renderHosts]; return; }
+  if(count==0 || (count<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR)) {
+    cuControlFD=-1;
+    if(cuControlWriter) {
+      if(cuControlWriterSuspended) { cuControlWriterSuspended=NO; dispatch_resume(cuControlWriter); }
+      dispatch_source_cancel(cuControlWriter);
+      dispatch_release(cuControlWriter);
+      cuControlWriter=NULL;
+    }
+    if(cuControlReader) {
+      dispatch_source_cancel(cuControlReader);
+      dispatch_release(cuControlReader);
+      cuControlReader=NULL;
+    }
+    [self.trustAuthContext invalidate]; self.trustAuthContext=nil;
+    [self.consent withdraw];
+    [self.sessionPill invalidate];
+    if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.containerPreview invalidate];
+    self.containerItem.enabled=NO;
+    self.activity.stringValue=@"Helper disconnected";
+    self.targets.stringValue=@"Quit and reopen Computer Use to reconnect.";
+    self.pauseButton.enabled=NO; self.stopButton.enabled=NO; self.checkButton.enabled=NO;
+    self.pauseItem.enabled=NO; self.stopItem.enabled=NO; self.updateButton.enabled=NO;
+    [self renderHosts];
+    return;
+  }
   if(cuControlBuffer.length>262144) { [cuControlBuffer setLength:0]; shutdown(cuControlFD,SHUT_RDWR); return; }
   while(YES) {
     const char *start=cuControlBuffer.bytes; const char *end=memchr(start,'\n',cuControlBuffer.length); if(!end) break;

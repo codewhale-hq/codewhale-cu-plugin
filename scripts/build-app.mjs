@@ -99,14 +99,20 @@ const LAUNCHER_PREBUILT = path.join(ROOT, "assets", "macos", "codewhale-cu");
 // regrant after updates; a configured Developer ID preserves the app identity.
 export function macLauncher({ rebuild = false, output = LAUNCHER_PREBUILT } = {}) {
   const canCompile = process.platform === "darwin" && spawnSync("xcrun", ["--find", "clang"], { stdio: "ignore" }).status === 0;
+  if (rebuild && !canCompile) throw new Error(`cannot rebuild macOS launcher at ${LAUNCHER_PREBUILT}: clang is unavailable`);
+  const target = rebuild ? LAUNCHER_PREBUILT : output;
   if (canCompile) {
-    fs.mkdirSync(path.dirname(output), { recursive: true });
-    const r = spawnSync("clang", ["-x", "objective-c", "-framework", "Cocoa", "-Os", "-Wall", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=13.0", "-framework", "ApplicationServices", "-framework", "ScreenCaptureKit", "-framework", "AVFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "IOSurface", "-framework", "CoreGraphics", "-framework", "LocalAuthentication", "-framework", "Security", "-framework", "QuartzCore", "-o", output, LAUNCHER_SRC], { encoding: "utf8" });
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const r = spawnSync("clang", ["-x", "objective-c", "-framework", "Cocoa", "-Os", "-Wall", "-Wunguarded-availability-new", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=13.0", "-framework", "ApplicationServices", "-framework", "ScreenCaptureKit", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "IOSurface", "-framework", "CoreGraphics", "-framework", "LocalAuthentication", "-framework", "Security", "-framework", "QuartzCore", "-o", target, LAUNCHER_SRC], { encoding: "utf8" });
     if (r.status !== 0) throw new Error(`clang failed:\n${r.stderr}`);
-    const signed = spawnSync("codesign", ["--force", "--options", "runtime", "--sign", "-", "--identifier", APP_ID, output], { encoding: "utf8" });
+    const signed = spawnSync("codesign", ["--force", "--options", "runtime", "--sign", "-", "--identifier", APP_ID, target], { encoding: "utf8" });
     if (signed.status !== 0) throw new Error(`launcher codesign failed: ${signed.stderr}`);
+    if (target !== output) {
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.copyFileSync(target, output);
+    }
+    return output;
   }
-  if (canCompile) return output;
   if (!fs.existsSync(LAUNCHER_PREBUILT)) throw new Error(`no macOS launcher binary at ${LAUNCHER_PREBUILT} and clang is unavailable to build it`);
   return LAUNCHER_PREBUILT;
 }
@@ -172,7 +178,7 @@ export function buildMac(out, { rebuildLauncher = false, nodeRuntime } = {}) {
       if (check.status !== 0 || !/^v(?:2[2-9]|[3-9]\d)\./.test(check.stdout.trim())) throw new Error("The bundled Node runtime did not start or is unsupported.");
     }
     const helper = path.join(contents, "MacOS", "accessibility");
-    const compiled = spawnSync("clang", ["-fobjc-arc", "-Os", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=13.0", "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ScreenCaptureKit", "-framework", "AVFoundation", "-framework", "CoreMedia", "-framework", "Vision", path.join(ROOT, "src", "backends", "darwin-accessibility.m"), "-o", helper], { encoding: "utf8" });
+    const compiled = spawnSync("clang", ["-fobjc-arc", "-Os", "-Wunguarded-availability-new", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=13.0", "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "ScreenCaptureKit", "-framework", "AVFoundation", "-framework", "CoreMedia", "-framework", "Vision", "-framework", "ImageIO", path.join(ROOT, "src", "backends", "darwin-accessibility.m"), "-o", helper], { encoding: "utf8" });
     if (compiled.status !== 0) throw new Error(`accessibility helper build failed: ${compiled.stderr}`);
     signMacCode(helper, identity);
     const practiceApp = path.join(contents, "Resources", "Practice.app");

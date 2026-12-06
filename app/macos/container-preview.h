@@ -169,7 +169,7 @@
 @end
 
 API_AVAILABLE(macos(14.0))
-@interface CUContainerPreviewController : NSObject <SCStreamOutput, SCStreamDelegate>
+@interface CUContainerPreviewController : NSObject <SCStreamOutput, SCStreamDelegate, NSWindowDelegate>
 @property(retain) CUContainerWindow *panel;
 @property(retain) NSView *headerBar;
 @property(retain) NSView *statusDot;
@@ -180,11 +180,13 @@ API_AVAILABLE(macos(14.0))
 @property(retain) CUContainerActionButton *hideButton;
 @property(retain) CUContainerVideoView *videoView;
 @property(retain) SCStream *stream;
+@property(retain) SCStreamConfiguration *streamConfig;
 @property(assign) dispatch_queue_t sampleQueue;
 @property(retain) NSDictionary *state;
 @property(retain) NSDictionary *session;
 @property(copy) NSString *dismissedSessionId;
-@property(copy) NSString *revokedSessionId;
+@property(retain) NSMutableSet *revokedSessionIds;
+@property(copy) void (^onStateChange)(void);
 @property(assign) uint32_t streamingWindowId;
 @property(assign) CGDirectDisplayID streamingDisplayId;
 @property(assign) pid_t streamingPid;
@@ -195,14 +197,18 @@ API_AVAILABLE(macos(14.0))
 @property(assign) BOOL streaming;
 @property(assign) BOOL attaching;
 @property(assign) BOOL userHidden;
+@property(assign) BOOL panelVisibleFlag;
+@property(assign) BOOL frameDispatchPending;
 @property(assign) uint64_t attachGeneration;
 @property(assign) NSUInteger retryCount;
+@property(assign) NSTimeInterval lastRearmCheck;
 @property(retain) NSTimer *retryTimer;
 - (BOOL)updateWithState:(NSDictionary *)state;
 - (void)updateAgentCursor:(NSDictionary *)data;
 - (void)showContainer;
 - (void)hideContainer;
 - (BOOL)isActiveSession;
+- (BOOL)isHandlingSession;
 - (BOOL)isPanelVisible;
 - (void)invalidate;
 @end
@@ -212,11 +218,72 @@ API_AVAILABLE(macos(14.0))
   self = [super init];
   if(self) {
     _sampleQueue = dispatch_queue_create("net.codewhale.computer-use.container-preview", DISPATCH_QUEUE_SERIAL);
+    _userHidden = YES;
+    _revokedSessionIds = [[NSMutableSet alloc] init];
   }
   return self;
 }
 - (BOOL)isActiveSession { return self.session != nil; }
 - (BOOL)isPanelVisible { return self.panel != nil && self.panel.isVisible; }
+- (BOOL)isHandlingSession {
+  if(!self.session || !CGPreflightScreenCaptureAccess()) return NO;
+  NSDictionary *target = [self.session[@"target"] isKindOfClass:NSDictionary.class] ? self.session[@"target"] : nil;
+  pid_t pid = cuNumberInt(target[@"pid"]);
+  if(pid <= 0) return NO;
+  NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+  if(!running || running.terminated) return NO;
+  return self.streaming || self.attaching || self.retryTimer != nil;
+}
+- (CGDirectDisplayID)currentVirtualDisplayId {
+  NSDictionary *target = [self.session[@"target"] isKindOfClass:NSDictionary.class] ? self.session[@"target"] : nil;
+  return cuNumberUInt32(target[@"virtualDisplayId"]);
+}
+- (void)notifyStateChange {
+  if(self.onStateChange) self.onStateChange();
+}
+- (void)setPanelVisibleAtomic:(BOOL)visible {
+  @synchronized(self) {
+    self.panelVisibleFlag = visible;
+  }
+}
+- (void)ensurePanelOnPhysicalScreen {
+  if(!self.panel) return;
+  CGDirectDisplayID vdid = [self currentVirtualDisplayId];
+  NSScreen *cur = self.panel.screen;
+  NSScreen *target = (cur && !cuIsVirtualDisplayID(cuScreenDisplayID(cur), vdid)) ? cur : cuPhysicalScreen(nil, vdid);
+  if(!target) return;
+  NSRect visible = target.visibleFrame;
+  NSRect frame = self.panel.frame;
+  CGFloat w = MIN(NSWidth(frame), MAX(300, NSWidth(visible) - 32));
+  CGFloat h = MIN(NSHeight(frame), MAX(210, NSHeight(visible) - 32));
+  CGFloat x = MAX(NSMinX(visible) + 8, MIN(NSMinX(frame), NSMaxX(visible) - w - 8));
+  CGFloat y = MAX(NSMinY(visible) + 8, MIN(NSMinY(frame), NSMaxY(visible) - h - 8));
+  NSRect clamped = NSMakeRect(x, y, w, h);
+  if(!NSEqualRects(clamped, frame)) [self.panel setFrame:clamped display:NO];
+}
+- (void)syncStreamConfiguration {
+  if(!self.stream || !self.streamConfig) return;
+  BOOL visible = self.panel != nil && self.panel.isVisible;
+  CMTime wanted = visible ? CMTimeMake(1, 24) : CMTimeMake(1, 2);
+  CMTime current = self.streamConfig.minimumFrameInterval;
+  if(current.value == wanted.value && current.timescale == wanted.timescale) return;
+  self.streamConfig.minimumFrameInterval = wanted;
+  [self.stream updateConfiguration:self.streamConfig completionHandler:^(NSError *error) { (void)error; }];
+}
+- (void)windowDidEndLiveResize:(NSNotification *)notification {
+  if(!self.stream || !self.streamConfig || !self.panel || !self.panel.isVisible) return;
+  CGRect srcRect = self.streamFrame;
+  if(srcRect.size.width < 1 || srcRect.size.height < 1) return;
+  CGFloat backing = self.panel.backingScaleFactor > 0 ? self.panel.backingScaleFactor : 2.0;
+  CGSize viewSize = self.videoView.bounds.size;
+  size_t targetW = (size_t)MAX(2, llround(MAX(srcRect.size.width, viewSize.width) * backing));
+  size_t targetH = (size_t)MAX(2, llround(MAX(srcRect.size.height, viewSize.height) * backing));
+  if(targetW > 1600) { targetH = (size_t)MAX(2, llround((double)targetH * 1600.0 / (double)targetW)); targetW = 1600; }
+  if(self.streamConfig.width == targetW && self.streamConfig.height == targetH) return;
+  self.streamConfig.width = targetW;
+  self.streamConfig.height = targetH;
+  [self.stream updateConfiguration:self.streamConfig completionHandler:^(NSError *error) { (void)error; }];
+}
 - (CUContainerActionButton *)headerButtonWithSymbol:(NSString *)symbol tip:(NSString *)tip tint:(NSColor *)tint action:(SEL)action {
   CUContainerActionButton *btn = [[[CUContainerActionButton alloc] initWithFrame:NSMakeRect(0, 0, 26, 24)] autorelease];
   btn.bordered = NO;
@@ -232,7 +299,7 @@ API_AVAILABLE(macos(14.0))
   return btn;
 }
 - (void)buildPanel {
-  NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+  NSScreen *screen = cuPhysicalScreen(nil, [self currentVirtualDisplayId]);
   NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
   CGFloat w = MIN(460, MAX(320, NSWidth(visible) - 32));
   CGFloat h = MIN(312, MAX(220, NSHeight(visible) - 32));
@@ -242,6 +309,7 @@ API_AVAILABLE(macos(14.0))
                                                        backing:NSBackingStoreBuffered
                                                          defer:NO] autorelease];
   self.panel.title = @"Codewhale Container";
+  self.panel.delegate = self;
   self.panel.opaque = NO;
   self.panel.backgroundColor = NSColor.clearColor;
   self.panel.hasShadow = YES;
@@ -324,6 +392,7 @@ API_AVAILABLE(macos(14.0))
   self.attachingWindowId = 0;
   self.attachingDisplayId = 0;
   self.streamFrame = CGRectZero;
+  self.streamConfig = nil;
   SCStream *old = [self.stream retain];
   self.stream = nil;
   if(old) {
@@ -335,14 +404,22 @@ API_AVAILABLE(macos(14.0))
   [self.videoView clearVideo];
 }
 - (void)scheduleRetryForSession {
-  if(self.retryCount >= 6 || !self.session) return;
+  if(self.retryCount >= 6 || !self.session) {
+    self.videoView.placeholder.stringValue = @"Waiting for app window…";
+    [self notifyStateChange];
+    return;
+  }
+  static const NSTimeInterval kRetryDelays[6] = { 0.5, 0.75, 1.0, 1.5, 2.0, 2.5 };
+  NSTimeInterval delay = kRetryDelays[MIN(self.retryCount, (NSUInteger)5)];
   self.retryCount++;
   [self.retryTimer invalidate];
-  self.retryTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(retryTick:) userInfo:nil repeats:NO];
+  self.retryTimer = [NSTimer scheduledTimerWithTimeInterval:delay target:self selector:@selector(retryTick:) userInfo:nil repeats:NO];
+  [self notifyStateChange];
 }
 - (void)retryTick:(NSTimer *)timer {
   self.retryTimer = nil;
   if(self.session) [self attachStreamForSession:self.session];
+  else [self notifyStateChange];
 }
 - (BOOL)isSharingIndicatorSCWindow:(SCWindow *)w {
   if(!w || w.windowLayer != 0) return YES;
@@ -358,12 +435,41 @@ API_AVAILABLE(macos(14.0))
   if(self.streamingWindowId == 0 && self.streamingDisplayId > 0 && wantDisp > 0 && self.streamingDisplayId == wantDisp) return YES;
   return NO;
 }
+- (BOOL)windowExistsForId:(uint32_t)wid {
+  if(!wid) return NO;
+  NSArray *list = (NSArray *)CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid);
+  BOOL found = NO;
+  for(NSDictionary *info in list) {
+    if(cuNumberUInt32(info[(id)kCGWindowNumber]) == wid) {
+      found = YES;
+      break;
+    }
+  }
+  if(list) CFRelease((CFArrayRef)list);
+  return found;
+}
+- (BOOL)pidHasLiveWindow:(pid_t)pid {
+  if(pid <= 0) return NO;
+  NSArray *list = (NSArray *)CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+  BOOL found = NO;
+  for(NSDictionary *info in list) {
+    if(cuNumberInt(info[(id)kCGWindowOwnerPID]) != pid || cuNumberInt(info[(id)kCGWindowLayer]) != 0) continue;
+    if(cuIsSharingIndicatorCGWindow(info)) continue;
+    CGRect b = CGRectZero;
+    if(CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)info[(id)kCGWindowBounds], &b) && b.size.width >= 40 && b.size.height >= 40) {
+      found = YES;
+      break;
+    }
+  }
+  if(list) CFRelease((CFArrayRef)list);
+  return found;
+}
 - (CGRect)liveWindowBoundsForId:(uint32_t)wid {
   if(!wid) return CGRectZero;
   NSArray *list = (NSArray *)CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid);
   CGRect out = CGRectZero;
   for(NSDictionary *info in list) {
-    if([info[(id)kCGWindowNumber] unsignedIntValue] == wid) {
+    if(cuNumberUInt32(info[(id)kCGWindowNumber]) == wid) {
       CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)info[(id)kCGWindowBounds], &out);
       break;
     }
@@ -373,10 +479,10 @@ API_AVAILABLE(macos(14.0))
 }
 - (void)attachStreamForSession:(NSDictionary *)session {
   if(!CGPreflightScreenCaptureAccess()) return;
-  NSDictionary *target = session[@"target"];
-  pid_t pid = [target[@"pid"] intValue];
-  uint32_t wantWid = [target[@"windowId"] unsignedIntValue];
-  CGDirectDisplayID wantDisp = [target[@"virtualDisplayId"] unsignedIntValue];
+  NSDictionary *target = [session[@"target"] isKindOfClass:NSDictionary.class] ? session[@"target"] : nil;
+  pid_t pid = cuNumberInt(target[@"pid"]);
+  uint32_t wantWid = cuNumberUInt32(target[@"windowId"]);
+  CGDirectDisplayID wantDisp = cuNumberUInt32(target[@"virtualDisplayId"]);
   if(pid <= 0) return;
   if([self targetMatchesActiveOrPendingPid:pid windowId:wantWid displayId:wantDisp]) return;
   [self stopStream];
@@ -384,6 +490,8 @@ API_AVAILABLE(macos(14.0))
   self.attachingPid = pid;
   self.attachingWindowId = wantWid;
   self.attachingDisplayId = wantDisp;
+  self.videoView.placeholder.stringValue = @"Starting live container view…";
+  BOOL startVisible = !self.userHidden && self.panel != nil && self.panel.isVisible;
   uint64_t gen = ++self.attachGeneration;
   [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content, NSError *error) {
     @autoreleasepool {
@@ -403,9 +511,27 @@ API_AVAILABLE(macos(14.0))
         }
       }
       if(!match) {
+        CGRect dispBounds = (wantDisp > 0 && CGDisplayIsActive(wantDisp)) ? CGDisplayBounds(wantDisp) : CGRectZero;
+        SCWindow *bestOnDisp = nil;
+        double bestOnDispArea = -1;
+        SCWindow *bestAny = nil;
+        double bestAnyArea = -1;
         for(SCWindow *w in content.windows) {
-          if(w.owningApplication.processID == pid && ![self isSharingIndicatorSCWindow:w]) { match = w; break; }
+          if(w.owningApplication.processID != pid || [self isSharingIndicatorSCWindow:w]) continue;
+          double area = (double)w.frame.size.width * (double)w.frame.size.height;
+          if(!CGRectIsEmpty(dispBounds)) {
+            CGPoint center = CGPointMake(CGRectGetMidX(w.frame), CGRectGetMidY(w.frame));
+            if(CGRectContainsPoint(dispBounds, center) && area > bestOnDispArea) {
+              bestOnDisp = w;
+              bestOnDispArea = area;
+            }
+          }
+          if(area > bestAnyArea) {
+            bestAny = w;
+            bestAnyArea = area;
+          }
         }
+        match = bestOnDisp ?: bestAny;
       }
       SCDisplay *dispMatch = nil;
       if(!match && wantDisp > 0) {
@@ -434,7 +560,7 @@ API_AVAILABLE(macos(14.0))
       cfg.width = pw;
       cfg.height = ph;
       cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-      cfg.minimumFrameInterval = CMTimeMake(1, 24);
+      cfg.minimumFrameInterval = startVisible ? CMTimeMake(1, 24) : CMTimeMake(1, 2);
       cfg.showsCursor = NO;
       cfg.capturesAudio = NO;
       if(match) cfg.ignoreShadowsSingleWindow = YES;
@@ -458,6 +584,7 @@ API_AVAILABLE(macos(14.0))
           return;
         }
         self.stream = stream;
+        self.streamConfig = cfg;
         self.streamingPid = pid;
         self.streamingWindowId = boundWid;
         self.streamingDisplayId = boundDisp;
@@ -474,6 +601,7 @@ API_AVAILABLE(macos(14.0))
             self.attaching = NO;
             if(startErr) {
               self.stream = nil;
+              self.streamConfig = nil;
               self.streaming = NO;
               self.streamingWindowId = 0;
               self.streamingDisplayId = 0;
@@ -483,7 +611,13 @@ API_AVAILABLE(macos(14.0))
             }
             self.streaming = YES;
             self.retryCount = 0;
-            if(!self.userHidden) [self.panel orderFrontRegardless];
+            if(!self.userHidden && !self.panel.isVisible) {
+              [self ensurePanelOnPhysicalScreen];
+              [self.panel orderFrontRegardless];
+              [self setPanelVisibleAtomic:YES];
+            }
+            [self syncStreamConfiguration];
+            [self notifyStateChange];
           });
         }];
       });
@@ -493,20 +627,30 @@ API_AVAILABLE(macos(14.0))
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
   @autoreleasepool {
     if(type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sampleBuffer)) return;
+    BOOL shouldDispatch = NO;
+    @synchronized(self) {
+      if(self.stream == stream && self.panelVisibleFlag && !self.frameDispatchPending) {
+        self.frameDispatchPending = YES;
+        shouldDispatch = YES;
+      }
+    }
+    if(!shouldDispatch) return;
     NSArray *attachments = (NSArray *)CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, NO);
-    if(!attachments.count) return;
-    NSNumber *statusNum = attachments[0][SCStreamFrameInfoStatus];
-    if(![statusNum isKindOfClass:NSNumber.class] || [statusNum integerValue] != SCFrameStatusComplete) return;
-    CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if(!imgBuf) return;
-    IOSurfaceRef surface = CVPixelBufferGetIOSurface(imgBuf);
-    if(!surface) return;
+    NSNumber *statusNum = attachments.count ? attachments[0][SCStreamFrameInfoStatus] : nil;
+    CVImageBufferRef imgBuf = ([statusNum isKindOfClass:NSNumber.class] && [statusNum integerValue] == SCFrameStatusComplete)
+      ? CMSampleBufferGetImageBuffer(sampleBuffer) : NULL;
+    IOSurfaceRef surface = imgBuf ? CVPixelBufferGetIOSurface(imgBuf) : NULL;
+    if(!surface) {
+      @synchronized(self) { self.frameDispatchPending = NO; }
+      return;
+    }
     CGSize size = CGSizeMake(CVPixelBufferGetWidth(imgBuf), CVPixelBufferGetHeight(imgBuf));
     CVPixelBufferRetain(imgBuf);
     dispatch_async(dispatch_get_main_queue(), ^{
-      if(self.stream == stream) {
+      if(self.stream == stream && self.panel.isVisible) {
         [self.videoView presentSurface:surface size:size];
       }
+      @synchronized(self) { self.frameDispatchPending = NO; }
       CVPixelBufferRelease(imgBuf);
     });
   }
@@ -515,42 +659,83 @@ API_AVAILABLE(macos(14.0))
   dispatch_async(dispatch_get_main_queue(), ^{
     if(self.stream != stream) return;
     NSString *sid = [self.session[@"sessionId"] isKindOfClass:NSString.class] ? [[self.session[@"sessionId"] copy] autorelease] : nil;
+    pid_t stoppedPid = self.streamingPid;
+    uint32_t stoppedWid = self.streamingWindowId;
+    CGDirectDisplayID stoppedDisp = self.streamingDisplayId;
+    NSRunningApplication *running = stoppedPid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:stoppedPid] : nil;
+    BOOL pidAlive = running != nil && !running.terminated;
+    BOOL sourceAlive = NO;
+    if(stoppedWid > 0) sourceAlive = [self windowExistsForId:stoppedWid];
+    else if(stoppedDisp > 0) sourceAlive = CGDisplayIsActive(stoppedDisp);
+    BOOL isUserStopped = error != nil
+      && [error.domain isEqualToString:SCStreamErrorDomain]
+      && error.code == SCStreamErrorUserStopped
+      && pidAlive
+      && sourceAlive
+      && !cuIsScreenLocked();
+    [self.retryTimer invalidate];
+    self.retryTimer = nil;
+    self.attachGeneration++;
     self.stream = nil;
+    self.streamConfig = nil;
     self.streaming = NO;
     self.attaching = NO;
     self.streamingWindowId = 0;
     self.streamingDisplayId = 0;
     self.streamingPid = 0;
+    self.attachingPid = 0;
+    self.attachingWindowId = 0;
+    self.attachingDisplayId = 0;
     self.streamFrame = CGRectZero;
+    self.retryCount = 0;
     [self.videoView clearVideo];
-    if(sid.length) {
-      self.revokedSessionId = sid;
+    if(isUserStopped && sid.length) {
+      [self.revokedSessionIds addObject:sid];
       [self.panel orderOut:nil];
+      [self setPanelVisibleAtomic:NO];
       cuSendJSON(@{ @"command": @"stop_session", @"sessionId": sid, @"reason": @"user_stopped_sharing" });
+    } else {
+      if(self.panel.isVisible) {
+        [self.panel orderOut:nil];
+        [self setPanelVisibleAtomic:NO];
+      }
+      self.videoView.placeholder.stringValue = pidAlive ? @"Reconnecting container view…" : @"App window closed";
+      if(self.session && pidAlive) {
+        [self scheduleRetryForSession];
+      }
     }
+    [self notifyStateChange];
   });
 }
 - (BOOL)updateWithState:(NSDictionary *)state {
   self.state = state;
+  NSArray *sessions = [state[@"sessions"] isKindOfClass:NSArray.class] ? state[@"sessions"] : nil;
+  NSMutableSet *activeIds = [NSMutableSet set];
+  for(NSDictionary *candidate in sessions) {
+    if([candidate isKindOfClass:NSDictionary.class] && [candidate[@"sessionId"] isKindOfClass:NSString.class] && [candidate[@"sessionId"] length]) {
+      [activeIds addObject:candidate[@"sessionId"]];
+    }
+  }
+  [self.revokedSessionIds intersectSet:activeIds];
   NSDictionary *selected = nil;
   NSInteger priority = -1;
   pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
   if([state[@"mode"] isEqual:@"ready"] || [state[@"mode"] isEqual:@"paused"]) {
-    for(NSDictionary *candidate in state[@"sessions"]) {
+    for(NSDictionary *candidate in sessions) {
       if(![candidate isKindOfClass:NSDictionary.class] || ![candidate[@"sessionId"] isKindOfClass:NSString.class] || ![candidate[@"sessionId"] length] || ![candidate[@"target"] isKindOfClass:NSDictionary.class]) continue;
-      if([candidate[@"sessionId"] isEqual:self.revokedSessionId]) continue;
+      if([self.revokedSessionIds containsObject:candidate[@"sessionId"]]) continue;
       if([candidate[@"target"][@"containerEnabled"] isKindOfClass:NSNumber.class] && ![candidate[@"target"][@"containerEnabled"] boolValue]) continue;
-      if(![candidate[@"target"][@"pid"] isKindOfClass:NSNumber.class] || [candidate[@"target"][@"pid"] intValue] <= 0) continue;
+      pid_t cpid = cuNumberInt(candidate[@"target"][@"pid"]);
+      if(cpid <= 0) continue;
       BOOL active = [candidate[@"action"] isKindOfClass:NSString.class];
       BOOL current = [candidate[@"sessionId"] isEqual:self.session[@"sessionId"]];
-      BOOL parked = [candidate[@"target"][@"parked"] boolValue];
-      BOOL inFront = [candidate[@"target"][@"pid"] intValue] == front;
+      BOOL parked = cuNumberBool(candidate[@"target"][@"parked"]);
+      BOOL inFront = cpid == front;
       NSInteger score = (active ? 8 : 0) + (parked ? 4 : 0) + (current ? 2 : 0) + (inFront ? 1 : 0);
       if(score > priority) { selected = candidate; priority = score; }
     }
   }
   if(!selected) {
-    if(self.revokedSessionId && ![state[@"sessions"] count]) self.revokedSessionId = nil;
     [self invalidate];
     return NO;
   }
@@ -558,14 +743,13 @@ API_AVAILABLE(macos(14.0))
   self.session = selected;
   if(sessionChanged) {
     self.retryCount = 0;
-    if(![self.dismissedSessionId isEqual:selected[@"sessionId"]]) self.userHidden = NO;
   }
   if(!self.panel) [self buildPanel];
   NSDictionary *target = selected[@"target"];
   NSString *name = [target[@"name"] isKindOfClass:NSString.class] ? target[@"name"] : @"Application";
   BOOL paused = [state[@"mode"] isEqual:@"paused"];
-  BOOL parked = [target[@"parked"] boolValue];
-  BOOL pending = [state[@"cleanupPending"] boolValue];
+  BOOL parked = cuNumberBool(target[@"parked"]);
+  BOOL pending = cuNumberBool(state[@"cleanupPending"]);
   self.titleLabel.stringValue = paused
     ? [name stringByAppendingString:@" · Paused"]
     : parked
@@ -579,51 +763,78 @@ API_AVAILABLE(macos(14.0))
   self.stopButton.enabled = !pending;
   self.pauseButton.image = [NSImage imageWithSystemSymbolName:(paused ? @"play.fill" : @"pause.fill") accessibilityDescription:(paused ? @"Resume computer use" : @"Pause computer use")];
   self.pauseButton.toolTip = paused ? @"Resume computer use" : @"Pause computer use";
-  pid_t pid = [target[@"pid"] intValue];
-  uint32_t wantWid = [target[@"windowId"] unsignedIntValue];
-  CGDirectDisplayID wantDisp = [target[@"virtualDisplayId"] unsignedIntValue];
+  pid_t pid = cuNumberInt(target[@"pid"]);
+  uint32_t wantWid = cuNumberUInt32(target[@"windowId"]);
+  CGDirectDisplayID wantDisp = cuNumberUInt32(target[@"virtualDisplayId"]);
   BOOL samePendingTarget = !sessionChanged && self.attachingPid == pid && self.attachingWindowId == wantWid && self.attachingDisplayId == wantDisp;
   if(!samePendingTarget) self.retryCount = 0;
-  BOOL retryPendingSameTarget = samePendingTarget && (self.retryTimer != nil || self.retryCount >= 6);
+  BOOL exhaustedSameTarget = samePendingTarget && !self.streaming && !self.attaching && self.retryTimer == nil && self.retryCount >= 6;
+  if(exhaustedSameTarget) {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if(now - self.lastRearmCheck >= 1.0) {
+      self.lastRearmCheck = now;
+      if([self pidHasLiveWindow:pid]) {
+        self.retryCount = 0;
+        exhaustedSameTarget = NO;
+      }
+    }
+  }
+  BOOL retryPendingSameTarget = samePendingTarget && (self.retryTimer != nil || exhaustedSameTarget);
   if(![self targetMatchesActiveOrPendingPid:pid windowId:wantWid displayId:wantDisp] && !retryPendingSameTarget) {
     [self attachStreamForSession:selected];
   }
-  if(!self.userHidden && CGPreflightScreenCaptureAccess()) {
+  if(!self.userHidden && !self.panel.isVisible && CGPreflightScreenCaptureAccess()) {
+    [self ensurePanelOnPhysicalScreen];
     [self.panel orderFrontRegardless];
+    [self setPanelVisibleAtomic:YES];
+    [self syncStreamConfiguration];
   }
-  return self.streaming || self.attaching;
+  return [self isHandlingSession];
 }
 - (void)updateAgentCursor:(NSDictionary *)data {
-  if(!self.panel || !self.streaming) return;
-  if([data[@"hide"] boolValue]) { [self.videoView hideCursor]; return; }
+  if(![data isKindOfClass:NSDictionary.class]) return;
+  if(!self.panel || !self.panel.isVisible || !self.streaming) return;
+  if(cuNumberBool(data[@"hide"])) { [self.videoView hideCursor]; return; }
   if(![data[@"x"] isKindOfClass:NSNumber.class] || ![data[@"y"] isKindOfClass:NSNumber.class]) return;
-  if([data[@"pid"] isKindOfClass:NSNumber.class] && [data[@"pid"] intValue] > 0 && [data[@"pid"] intValue] != self.streamingPid) return;
+  pid_t dataPid = cuNumberInt(data[@"pid"]);
+  if(dataPid > 0 && dataPid != self.streamingPid) return;
   CGRect f = self.streamingWindowId > 0 ? [self liveWindowBoundsForId:self.streamingWindowId] : CGRectZero;
   if(CGRectIsEmpty(f)) f = self.streamingDisplayId > 0 ? CGDisplayBounds(self.streamingDisplayId) : self.streamFrame;
   if(f.size.width < 1 || f.size.height < 1) return;
   self.streamFrame = f;
   double x = [data[@"x"] doubleValue], y = [data[@"y"] doubleValue];
+  if(!isfinite(x) || !isfinite(y)) return;
   if(x < f.origin.x || x > CGRectGetMaxX(f) || y < f.origin.y || y > CGRectGetMaxY(f)) return;
   CGFloat nx = (x - f.origin.x) / f.size.width;
   CGFloat ny = (y - f.origin.y) / f.size.height;
-  [self.videoView showCursorAtNormX:nx normY:ny click:[data[@"click"] boolValue]];
+  [self.videoView showCursorAtNormX:nx normY:ny click:cuNumberBool(data[@"click"])];
 }
 - (void)showContainer {
   self.userHidden = NO;
   self.dismissedSessionId = nil;
-  if(self.session && self.panel) [self.panel orderFrontRegardless];
+  if(self.session) {
+    if(!self.panel) [self buildPanel];
+    [self ensurePanelOnPhysicalScreen];
+    [self.panel orderFrontRegardless];
+    [self setPanelVisibleAtomic:YES];
+    [self syncStreamConfiguration];
+    [self notifyStateChange];
+  }
 }
 - (void)hideContainer {
   self.userHidden = YES;
   if([self.session[@"sessionId"] isKindOfClass:NSString.class]) self.dismissedSessionId = self.session[@"sessionId"];
   [self.panel orderOut:nil];
+  [self setPanelVisibleAtomic:NO];
+  [self syncStreamConfiguration];
+  [self notifyStateChange];
 }
 - (void)hidePressed:(id)sender { [self hideContainer]; }
 - (void)pausePressed:(id)sender { cuSend([self.state[@"mode"] isEqual:@"paused"] ? @"resume" : @"pause"); }
 - (void)stopPressed:(id)sender {
   NSString *sid = [self.session[@"sessionId"] isKindOfClass:NSString.class] ? self.session[@"sessionId"] : nil;
   if(sid.length) {
-    self.revokedSessionId = sid;
+    [self.revokedSessionIds addObject:sid];
     cuSendJSON(@{ @"command": @"stop_session", @"sessionId": sid, @"reason": @"user_clicked_stop" });
   } else cuSend(@"stop");
 }
@@ -634,14 +845,16 @@ API_AVAILABLE(macos(14.0))
 - (void)invalidate {
   [self stopStream];
   [self.panel orderOut:nil];
+  [self setPanelVisibleAtomic:NO];
   self.session = nil;
-  self.userHidden = NO;
 }
 - (void)dealloc {
+  _panel.delegate = nil;
   [self invalidate];
   if(_sampleQueue) dispatch_release(_sampleQueue);
   [_retryTimer release];
   [_stream release];
+  [_streamConfig release];
   [_session release];
   [_panel release];
   [_headerBar release];
@@ -654,7 +867,8 @@ API_AVAILABLE(macos(14.0))
   [_videoView release];
   [_state release];
   [_dismissedSessionId release];
-  [_revokedSessionId release];
+  [_revokedSessionIds release];
+  [_onStateChange release];
   [super dealloc];
 }
 @end

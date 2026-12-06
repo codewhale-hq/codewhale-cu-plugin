@@ -73,11 +73,12 @@ static BOOL cuIsSharingIndicatorWindow(NSDictionary *w) {
 
 static id cuContainerDisplay = nil;
 static CGDirectDisplayID cuContainerDisplayID = 0;
-static CGDirectDisplayID cuRetiredContainerDisplayID = 0;
+static NSMutableDictionary<NSNumber *, NSNumber *> *cuRetiredContainerDisplayIDs = nil;
 static CGRect cuContainerBounds = { {0, 0}, {0, 0} };
 static NSMutableDictionary<NSNumber *, NSMutableDictionary *> *cuParkedWindows = nil;
 static NSObject *cuContainerLock = nil;
 static dispatch_queue_t cuStreamCtrlQ = nil;
+static dispatch_queue_t cuContainerOpsQ = nil;
 static uint64_t cuStreamGen = 0;
 static uint32_t cuContainerSerialSeq = 0;
 
@@ -86,16 +87,33 @@ static void cuContainerInit(void) {
   dispatch_once(&once, ^{
     cuContainerLock = [NSObject new];
     cuParkedWindows = [NSMutableDictionary dictionary];
+    cuRetiredContainerDisplayIDs = [NSMutableDictionary dictionary];
     cuStreamCtrlQ = dispatch_queue_create("net.codewhale.computer-use.stream-ctrl", DISPATCH_QUEUE_SERIAL);
+    cuContainerOpsQ = dispatch_queue_create("net.codewhale.computer-use.container-ops", DISPATCH_QUEUE_SERIAL);
   });
+}
+
+static void cuPruneRetiredDisplaysLocked(void) {
+  if(!cuRetiredContainerDisplayIDs.count) return;
+  double now = NSProcessInfo.processInfo.systemUptime;
+  NSMutableArray *expired = [NSMutableArray array];
+  for(NSNumber *key in cuRetiredContainerDisplayIDs) {
+    CGDirectDisplayID did = key.unsignedIntValue;
+    double retiredAt = [cuRetiredContainerDisplayIDs[key] doubleValue];
+    if((!CGDisplayIsActive(did) && now - retiredAt > 1.0) || now - retiredAt > 15.0) {
+      [expired addObject:key];
+    }
+  }
+  for(NSNumber *key in expired) [cuRetiredContainerDisplayIDs removeObjectForKey:key];
 }
 
 static BOOL cuIsContainerDisplayID(CGDirectDisplayID did) {
   if(!did) return NO;
   cuContainerInit();
   @synchronized(cuContainerLock) {
+    cuPruneRetiredDisplaysLocked();
     if(cuContainerDisplayID && did == cuContainerDisplayID) return YES;
-    if(cuRetiredContainerDisplayID && did == cuRetiredContainerDisplayID) return YES;
+    if(cuRetiredContainerDisplayIDs[@(did)] != nil) return YES;
   }
   return CGDisplayVendorNumber(did) == CU_CONTAINER_VENDOR_ID && CGDisplayModelNumber(did) == CU_CONTAINER_PRODUCT_ID;
 }
@@ -104,15 +122,51 @@ static BOOL cuIsRetiredContainerDisplayID(CGDirectDisplayID did) {
   if(!did) return NO;
   cuContainerInit();
   @synchronized(cuContainerLock) {
-    return cuRetiredContainerDisplayID != 0 && did == cuRetiredContainerDisplayID && cuContainerDisplayID == 0;
+    cuPruneRetiredDisplaysLocked();
+    if(cuContainerDisplayID && did == cuContainerDisplayID) return NO;
+    if(cuRetiredContainerDisplayIDs[@(did)] != nil) return YES;
   }
+  return NO;
+}
+
+static double cuLastDisplaySyncAt = 0;
+
+static void cuSyncDisplayTable(void) {
+  cuContainerInit();
+  double now = NSProcessInfo.processInfo.systemUptime;
+  @synchronized(cuContainerLock) {
+    if(now - cuLastDisplaySyncAt < 0.25) return;
+    cuLastDisplaySyncAt = now;
+  }
+  CGDisplayConfigRef syncCfg = NULL;
+  if(CGBeginDisplayConfiguration(&syncCfg) == kCGErrorSuccess && syncCfg) {
+    CGCompleteDisplayConfiguration(syncCfg, kCGConfigureForSession);
+  }
+}
+
+static CGRect cuLiveDisplayBounds(CGDirectDisplayID did) {
+  if(!did) return CGRectZero;
+  CGRect b = CGDisplayBounds(did);
+  if(CGRectIsEmpty(b) && CGDisplayIsActive(did)) {
+    cuSyncDisplayTable();
+    b = CGDisplayBounds(did);
+  }
+  return b;
 }
 
 static BOOL cuContainerContainsPoint(CGPoint p) {
   cuContainerInit();
+  CGDirectDisplayID did = 0;
   @synchronized(cuContainerLock) {
-    return cuContainerDisplayID != 0 && CGRectContainsPoint(cuContainerBounds, p);
+    if(cuContainerDisplay && cuContainerDisplayID) did = cuContainerDisplayID;
   }
+  if(!did || !CGDisplayIsActive(did)) return NO;
+  CGRect live = cuLiveDisplayBounds(did);
+  if(CGRectIsEmpty(live)) return NO;
+  @synchronized(cuContainerLock) {
+    if(cuContainerDisplayID == did) cuContainerBounds = live;
+  }
+  return CGRectContainsPoint(live, p);
 }
 
 static NSDictionary *cuRectDict(CGRect r) {
@@ -125,10 +179,143 @@ static CGRect cuDictRect(NSDictionary *d) {
 }
 
 static void cuContainerDestroyDisplayLocked(void) {
-  if(cuContainerDisplayID) cuRetiredContainerDisplayID = cuContainerDisplayID;
+  if(cuContainerDisplayID) {
+    cuRetiredContainerDisplayIDs[@(cuContainerDisplayID)] = @(NSProcessInfo.processInfo.systemUptime);
+  }
   cuContainerDisplay = nil;
   cuContainerDisplayID = 0;
   cuContainerBounds = CGRectZero;
+}
+
+static NSDictionary *cuWindowDictByID(uint32_t wid) {
+  if(!wid) return nil;
+  NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
+  for(NSDictionary *info in list) {
+    if([info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == wid) return info;
+  }
+  return nil;
+}
+
+static BOOL cuWindowExistsByID(uint32_t wid) {
+  return cuWindowDictByID(wid) != nil;
+}
+
+static BOOL cuIsAXWindowSharingIndicator(AXUIElementRef win, CGRect f, uint32_t wid) {
+  if(wid > 0) {
+    NSDictionary *cgInfo = cuWindowDictByID(wid);
+    if(cgInfo && cuIsSharingIndicatorWindow(cgInfo)) return YES;
+  }
+  if(f.size.width >= 10 && f.size.height >= 10 && f.size.width <= 120 && f.size.height <= 40) {
+    id title = attr(win, @"AXTitle");
+    if([title isKindOfClass:NSString.class] && [title isEqual:@"Window"]) return YES;
+  }
+  return NO;
+}
+
+static void cuContainerPruneDeadLocked(BOOL allowDestroy) {
+  if(cuParkedWindows.count > 0) {
+    NSMutableArray *dead = [NSMutableArray array];
+    for(NSNumber *key in cuParkedWindows) {
+      NSDictionary *entry = cuParkedWindows[key];
+      pid_t pid = [entry[@"pid"] intValue];
+      uint32_t wid = [entry[@"window_id"] unsignedIntValue];
+      NSRunningApplication *app = pid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:pid] : nil;
+      if(!app || app.terminated || !cuWindowExistsByID(wid)) {
+        [dead addObject:key];
+      }
+    }
+    for(NSNumber *key in dead) [cuParkedWindows removeObjectForKey:key];
+  }
+  if(allowDestroy && cuParkedWindows.count == 0 && cuContainerDisplay) {
+    cuContainerDestroyDisplayLocked();
+  }
+}
+
+static void cuContainerPruneDead(void) {
+  cuContainerInit();
+  @synchronized(cuContainerLock) {
+    cuContainerPruneDeadLocked(YES);
+  }
+}
+
+static BOOL cuIsWindowParkedForPid(uint32_t wid, pid_t pid) {
+  if(!wid) return NO;
+  cuContainerInit();
+  @synchronized(cuContainerLock) {
+    NSDictionary *entry = cuParkedWindows[@(wid)];
+    if(!entry) return NO;
+    if(pid > 0 && [entry[@"pid"] intValue] != pid) return NO;
+    return cuContainerDisplay != nil && cuContainerDisplayID != 0 && CGDisplayIsActive(cuContainerDisplayID);
+  }
+}
+
+static uint32_t cuFirstParkedWindowForPid(pid_t pid) {
+  if(pid <= 0) return 0;
+  cuContainerInit();
+  @synchronized(cuContainerLock) {
+    if(!cuContainerDisplay || !cuContainerDisplayID || !CGDisplayIsActive(cuContainerDisplayID)) return 0;
+    for(NSDictionary *entry in cuParkedWindows.allValues) {
+      if([entry[@"pid"] intValue] == pid) {
+        uint32_t wid = [entry[@"window_id"] unsignedIntValue];
+        if(wid > 0 && cuWindowExistsByID(wid)) return wid;
+      }
+    }
+  }
+  return 0;
+}
+
+static BOOL cuRectIntersectsPhysicalDisplay(CGRect r, CGDirectDisplayID vdispId) {
+  if(CGRectIsEmpty(r)) return NO;
+  uint32_t count = 0;
+  CGGetActiveDisplayList(0, NULL, &count);
+  CGDirectDisplayID active[count > 0 ? count : 1];
+  if(count > 0) CGGetActiveDisplayList(count, active, &count);
+  for(uint32_t i = 0; i < count; i++) {
+    if(active[i] == vdispId || cuIsContainerDisplayID(active[i])) continue;
+    CGRect pb = CGDisplayBounds(active[i]);
+    if(CGRectIntersectsRect(r, pb)) return YES;
+  }
+  return NO;
+}
+
+static BOOL cuWindowFrameIsParkedInBounds(CGRect frame, CGRect vb, CGDirectDisplayID vdispId) {
+  if(CGRectIsEmpty(frame) || CGRectIsEmpty(vb)) return NO;
+  CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+  if(!CGRectContainsPoint(vb, center)) return NO;
+  if(cuRectIntersectsPhysicalDisplay(frame, vdispId)) return NO;
+  return YES;
+}
+
+static CGRect cuClampFrameToPhysicalDisplays(CGRect orig, CGDirectDisplayID vdispId) {
+  uint32_t count = 0;
+  CGGetActiveDisplayList(0, NULL, &count);
+  CGDirectDisplayID active[count > 0 ? count : 1];
+  if(count > 0) CGGetActiveDisplayList(count, active, &count);
+  CGRect fallback = CGRectZero;
+  BOOL haveFallback = NO;
+  CGPoint center = CGPointMake(CGRectGetMidX(orig), CGRectGetMidY(orig));
+  for(uint32_t i = 0; i < count; i++) {
+    if(active[i] == vdispId || cuIsContainerDisplayID(active[i])) continue;
+    CGRect pb = CGDisplayBounds(active[i]);
+    if(CGRectIsEmpty(pb)) continue;
+    if(!haveFallback || active[i] == CGMainDisplayID()) {
+      fallback = pb;
+      haveFallback = YES;
+    }
+    if(CGRectContainsPoint(pb, center)) {
+      CGFloat w = MIN(orig.size.width, pb.size.width);
+      CGFloat h = MIN(orig.size.height, pb.size.height);
+      CGFloat x = MAX(pb.origin.x, MIN(orig.origin.x, CGRectGetMaxX(pb) - w));
+      CGFloat y = MAX(pb.origin.y, MIN(orig.origin.y, CGRectGetMaxY(pb) - h));
+      return CGRectMake(floor(x), floor(y), floor(w), floor(h));
+    }
+  }
+  if(!haveFallback) return orig;
+  CGFloat w = MIN(orig.size.width, MAX(200.0, fallback.size.width - 40.0));
+  CGFloat h = MIN(orig.size.height, MAX(160.0, fallback.size.height - 80.0));
+  CGFloat x = fallback.origin.x + MAX(20.0, (fallback.size.width - w) / 2.0);
+  CGFloat y = fallback.origin.y + MAX(40.0, (fallback.size.height - h) / 2.0);
+  return CGRectMake(floor(x), floor(y), floor(w), floor(h));
 }
 
 static CGRect cuContainerApplyFrameSafe(AXUIElementRef appEl, AXUIElementRef winEl, CGRect target, CGRect before, BOOL ignoreCancel, AXError *outPe, AXError *outSe) {
@@ -164,9 +351,26 @@ static CGRect cuContainerApplyFrameSafe(AXUIElementRef appEl, AXUIElementRef win
     } else {
       se = kAXErrorSuccess;
     }
-    usleep(60000);
+    for(int step = 0; step < 10; step++) {
+      if(!ignoreCancel) cuCheckCancelled();
+      usleep(40000);
+      if(cuFrame(winEl, &after)) {
+        if(fabs(after.origin.x - target.origin.x) < 2.0 && fabs(after.origin.y - target.origin.y) < 2.0 &&
+           fabs(after.size.width - target.size.width) < 2.0 && fabs(after.size.height - target.size.height) < 2.0) {
+          break;
+        }
+      }
+      if(step == 3 && pe == kAXErrorSuccess) {
+        AXValueRef pv3 = AXValueCreate(kAXValueCGPointType, &pt);
+        if(pv3) {
+          AXUIElementSetAttributeValue(winEl, kAXPositionAttribute, pv3);
+          CFRelease(pv3);
+        }
+      }
+    }
     cuFrame(winEl, &after);
   } @catch(NSException *e) {
+    if(!ignoreCancel && [e.name isEqual:@"cancelled"]) @throw;
     after = before;
   } @finally {
     if(wasEnhanced) AXUIElementSetAttributeValue(appEl, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
@@ -176,12 +380,26 @@ static CGRect cuContainerApplyFrameSafe(AXUIElementRef appEl, AXUIElementRef win
   return after;
 }
 
-static BOOL cuContainerEnsureDisplayLocked(NSString **why) {
-  if(cuContainerDisplay && cuContainerDisplayID && CGDisplayIsActive(cuContainerDisplayID)) {
-    cuContainerBounds = CGDisplayBounds(cuContainerDisplayID);
-    return YES;
+static BOOL cuContainerEnsureDisplay(CGDirectDisplayID *outDid, CGRect *outBounds, NSString **why) {
+  cuContainerInit();
+  CGDirectDisplayID existingDid = 0;
+  @synchronized(cuContainerLock) {
+    if(cuContainerDisplay && cuContainerDisplayID) existingDid = cuContainerDisplayID;
   }
-  cuContainerDestroyDisplayLocked();
+  if(existingDid && CGDisplayIsActive(existingDid)) {
+    CGRect live = cuLiveDisplayBounds(existingDid);
+    if(!CGRectIsEmpty(live)) {
+      @synchronized(cuContainerLock) {
+        if(cuContainerDisplayID == existingDid) cuContainerBounds = live;
+      }
+      if(outDid) *outDid = existingDid;
+      if(outBounds) *outBounds = live;
+      return YES;
+    }
+  }
+  @synchronized(cuContainerLock) {
+    cuContainerDestroyDisplayLocked();
+  }
   Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
   Class setCls = NSClassFromString(@"CGVirtualDisplaySettings");
   Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
@@ -195,20 +413,16 @@ static BOOL cuContainerEnsureDisplayLocked(NSString **why) {
   CGGetActiveDisplayList(0, NULL, &count);
   CGDirectDisplayID active[count > 0 ? count : 1];
   if(count > 0) CGGetActiveDisplayList(count, active, &count);
-  double maxX = 0, maxY = 0;
-  BOOL havePhysical = NO;
+  CGRect phys[count > 0 ? count : 1];
+  uint32_t physCount = 0;
   for(uint32_t i = 0; i < count; i++) {
-    if(active[i] == cuRetiredContainerDisplayID ||
-       (CGDisplayVendorNumber(active[i]) == CU_CONTAINER_VENDOR_ID && CGDisplayModelNumber(active[i]) == CU_CONTAINER_PRODUCT_ID)) continue;
+    if(cuIsContainerDisplayID(active[i])) continue;
     CGRect b = CGDisplayBounds(active[i]);
-    if(!havePhysical || CGRectGetMaxX(b) > maxX) maxX = CGRectGetMaxX(b);
-    if(!havePhysical || CGRectGetMaxY(b) > maxY) maxY = CGRectGetMaxY(b);
-    havePhysical = YES;
+    if(!CGRectIsEmpty(b)) phys[physCount++] = b;
   }
-  if(!havePhysical) {
-    CGRect mb = CGDisplayBounds(CGMainDisplayID());
-    maxX = CGRectGetMaxX(mb);
-    maxY = CGRectGetMaxY(mb);
+  if(physCount == 0) {
+    phys[0] = CGDisplayBounds(CGMainDisplayID());
+    physCount = 1;
   }
 
   id created = nil;
@@ -233,7 +447,10 @@ static BOOL cuContainerEnsureDisplayLocked(NSString **why) {
       desc.queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
       desc.terminationHandler = ^(id d, id err) {
         @synchronized(cuContainerLock) {
-          if(cuContainerDisplay == d) cuContainerDestroyDisplayLocked();
+          if(cuContainerDisplay == d) {
+            cuContainerDestroyDisplayLocked();
+            cuContainerPruneDeadLocked(NO);
+          }
         }
       };
       CUVirtualDisplayProxy *disp = [(CUVirtualDisplayProxy *)[dispCls alloc] initWithDescriptor:desc];
@@ -258,23 +475,82 @@ static BOOL cuContainerEnsureDisplayLocked(NSString **why) {
     if(why) *why = @"CGVirtualDisplay returned displayID 0";
     return NO;
   }
-  for(int i = 0; i < 20 && !CGDisplayIsActive(did); i++) usleep(50000);
-  if(!CGDisplayIsActive(did)) {
+  CGRect initialBounds = CGRectZero;
+  for(int i = 0; i < 30; i++) {
+    if(CGDisplayIsActive(did)) {
+      initialBounds = cuLiveDisplayBounds(did);
+      if(!CGRectIsEmpty(initialBounds) && initialBounds.size.width >= 100 && initialBounds.size.height >= 100) break;
+    }
+    usleep(50000);
+  }
+  if(!CGDisplayIsActive(did) || CGRectIsEmpty(initialBounds)) {
     created = nil;
     if(why) *why = @"CGVirtualDisplay did not become active";
     return NO;
   }
 
-  CGDisplayConfigRef cfg = NULL;
-  if(CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-    CGConfigureDisplayOrigin(cfg, did, (int32_t)llround(maxX), (int32_t)llround(maxY));
-    CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-    usleep(120000);
+  CGFloat vw = initialBounds.size.width > 1 ? initialBounds.size.width : 1440.0;
+  CGFloat vh = initialBounds.size.height > 1 ? initialBounds.size.height : 900.0;
+  CGFloat placeX = CGRectGetMaxX(phys[0]);
+  CGFloat placeY = CGRectGetMaxY(phys[0]);
+  BOOL placed = NO;
+  for(uint32_t i = 0; i < physCount && !placed; i++) {
+    CGRect anchor = phys[i];
+    CGPoint candidates[4] = {
+      CGPointMake(CGRectGetMaxX(anchor), CGRectGetMaxY(anchor)),
+      CGPointMake(CGRectGetMaxX(anchor), anchor.origin.y - vh),
+      CGPointMake(anchor.origin.x - vw, CGRectGetMaxY(anchor)),
+      CGPointMake(anchor.origin.x - vw, anchor.origin.y - vh),
+    };
+    for(int c = 0; c < 4; c++) {
+      CGRect cand = CGRectMake(candidates[c].x, candidates[c].y, vw, vh);
+      BOOL overlaps = NO;
+      for(uint32_t j = 0; j < physCount; j++) {
+        if(CGRectIntersectsRect(cand, phys[j])) { overlaps = YES; break; }
+      }
+      if(!overlaps) {
+        placeX = candidates[c].x;
+        placeY = candidates[c].y;
+        placed = YES;
+        break;
+      }
+    }
   }
-  cuContainerDisplay = created;
-  cuContainerDisplayID = did;
-  cuRetiredContainerDisplayID = 0;
-  cuContainerBounds = CGDisplayBounds(did);
+
+  for(int attempt = 0; attempt < 3; attempt++) {
+    CGDisplayConfigRef cfg = NULL;
+    if(CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess || !cfg) break;
+    CGError cfgErr = CGConfigureDisplayOrigin(cfg, did, (int32_t)llround(placeX), (int32_t)llround(placeY));
+    if(cfgErr == kCGErrorSuccess) {
+      cfgErr = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+      if(cfgErr == kCGErrorSuccess) {
+        usleep(120000);
+        break;
+      }
+    } else {
+      CGCancelDisplayConfiguration(cfg);
+      cuSyncDisplayTable();
+    }
+    usleep(80000);
+  }
+  CGRect liveBounds = cuLiveDisplayBounds(did);
+  for(int i = 0; i < 10 && CGRectIsEmpty(liveBounds); i++) {
+    usleep(50000);
+    liveBounds = cuLiveDisplayBounds(did);
+  }
+  if(CGRectIsEmpty(liveBounds)) {
+    created = nil;
+    if(why) *why = @"CGVirtualDisplay bounds unavailable";
+    return NO;
+  }
+  @synchronized(cuContainerLock) {
+    cuContainerDisplay = created;
+    cuContainerDisplayID = did;
+    [cuRetiredContainerDisplayIDs removeObjectForKey:@(did)];
+    cuContainerBounds = liveBounds;
+  }
+  if(outDid) *outDid = did;
+  if(outBounds) *outBounds = liveBounds;
   return YES;
 }
 
@@ -283,39 +559,164 @@ static BOOL cuWindowIsFullscreen(AXUIElementRef win) {
   return [fs isKindOfClass:NSNumber.class] && [fs boolValue];
 }
 
-static id cuFindAXWindow(AXUIElementRef appEl, pid_t pid, uint32_t wantWid, CGRect fallbackFrame, BOOL includeMinimized, uint32_t *outWid) {
-  NSArray *wins = attr(appEl, @"AXWindows") ?: @[];
-  id firstUsable = nil;
-  uint32_t firstWid = 0;
-  for(id w in wins) {
+static uint32_t cuWindowIdForAX(id w, pid_t pid) {
+#ifdef CU_TEST
+  if([w isKindOfClass:NSDictionary.class]) {
+    id cid = ((NSDictionary *)w)[@"cg_window_id"];
+    return [cid isKindOfClass:NSNumber.class] ? [cid unsignedIntValue] : 0;
+  }
+#endif
+  uint32_t wid = 0;
+  pid_t owner = 0;
+  if(cuElementWindow(w, pid, &wid, &owner, NULL) && (owner == 0 || owner == pid)) return wid;
+  return 0;
+}
+
+static NSInteger cuResolveWindowIndex(NSArray *axWindows, pid_t pid, id windowIdArg) {
+  if(![windowIdArg isKindOfClass:NSNumber.class]) return NSNotFound;
+  double raw = [windowIdArg doubleValue];
+  if(!isfinite(raw) || raw < 0 || raw != floor(raw)) return NSNotFound;
+  if(raw < (double)axWindows.count) return (NSInteger)raw;
+  if(raw <= (double)UINT32_MAX) {
+    uint32_t targetWid = (uint32_t)raw;
+    for(NSUInteger i = 0; i < axWindows.count; i++) {
+      if(cuWindowIdForAX(axWindows[i], pid) == targetWid) return (NSInteger)i;
+    }
+  }
+  return NSNotFound;
+}
+
+static id cuSelectPrimaryAXWindow(AXUIElementRef appEl, NSArray *wins, pid_t pid, uint32_t preferredWid, NSInteger *outIndex, uint32_t *outWid, CGRect *outFrame) {
+  if(!wins.count) return nil;
+  id mainWin = appEl ? attr(appEl, @"AXMainWindow") : nil;
+  id focusedWin = appEl ? attr(appEl, @"AXFocusedWindow") : nil;
+
+  id tier2Win = nil; NSInteger tier2Idx = NSNotFound; uint32_t tier2Wid = 0; CGRect tier2Frame = CGRectZero; double tier2Area = -1;
+  id tier3Win = nil; NSInteger tier3Idx = NSNotFound; uint32_t tier3Wid = 0; CGRect tier3Frame = CGRectZero; NSInteger tier3Rank = -1; double tier3Area = -1;
+  id tier4Win = nil; NSInteger tier4Idx = NSNotFound; uint32_t tier4Wid = 0; CGRect tier4Frame = CGRectZero; double tier4Area = -1;
+  id noWidStdWin = nil; NSInteger noWidStdIdx = NSNotFound; CGRect noWidStdFrame = CGRectZero; double noWidStdArea = -1;
+  id noWidAnyWin = nil; NSInteger noWidAnyIdx = NSNotFound; CGRect noWidAnyFrame = CGRectZero; double noWidAnyArea = -1;
+
+  for(NSUInteger i = 0; i < wins.count; i++) {
+    id w = wins[i];
     AXUIElementRef ref = (__bridge AXUIElementRef)w;
-    CGRect f = CGRectZero;
-    BOOL hasFrame = cuFrame(ref, &f);
     id minVal = attr(ref, @"AXMinimized");
     BOOL isMin = [minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
-    if(isMin && !includeMinimized) continue;
-    if(!isMin && (!hasFrame || f.size.width < 40 || f.size.height < 40)) continue;
-    uint32_t wid = 0;
-    pid_t owner = 0;
-    cuElementWindow(w, pid, &wid, &owner, NULL);
-    if(wantWid && wid == wantWid) {
-      if(outWid) *outWid = wid;
-      return w;
-    }
     if(isMin) continue;
-    if(!wantWid && !CGRectIsEmpty(fallbackFrame) &&
-       fabs(f.origin.x - fallbackFrame.origin.x) < 4 && fabs(f.origin.y - fallbackFrame.origin.y) < 4 &&
-       fabs(f.size.width - fallbackFrame.size.width) < 4 && fabs(f.size.height - fallbackFrame.size.height) < 4) {
+    CGRect f = CGRectZero;
+    if(!cuFrame(ref, &f) || f.size.width < 40 || f.size.height < 40) continue;
+    uint32_t wid = cuWindowIdForAX(w, pid);
+    if(cuIsAXWindowSharingIndicator(ref, f, wid)) continue;
+    double area = (double)f.size.width * (double)f.size.height;
+    if(preferredWid > 0 && wid == preferredWid) {
+      if(outIndex) *outIndex = (NSInteger)i;
       if(outWid) *outWid = wid;
+      if(outFrame) *outFrame = f;
       return w;
     }
-    if(!firstUsable) { firstUsable = w; firstWid = wid; }
+    if(wid > 0 && cuIsWindowParkedForPid(wid, pid)) {
+      if(!tier2Win || area > tier2Area) {
+        tier2Win = w; tier2Idx = (NSInteger)i; tier2Wid = wid; tier2Frame = f; tier2Area = area;
+      }
+    }
+    BOOL isStd = [attr(ref, @"AXSubrole") isEqual:@"AXStandardWindow"];
+    if(wid > 0) {
+      if(isStd) {
+        id mainAttr = attr(ref, @"AXMain");
+        id focAttr = attr(ref, @"AXFocused");
+        BOOL isMain = ([mainAttr isKindOfClass:NSNumber.class] && [mainAttr boolValue])
+          || (mainWin && CFEqual((__bridge CFTypeRef)mainWin, (__bridge CFTypeRef)w));
+        BOOL isFocused = ([focAttr isKindOfClass:NSNumber.class] && [focAttr boolValue])
+          || (focusedWin && CFEqual((__bridge CFTypeRef)focusedWin, (__bridge CFTypeRef)w));
+        NSInteger rank = (isMain ? 2 : 0) + (isFocused ? 1 : 0);
+        if(!tier3Win || rank > tier3Rank || (rank == tier3Rank && area > tier3Area)) {
+          tier3Win = w; tier3Idx = (NSInteger)i; tier3Wid = wid; tier3Frame = f; tier3Rank = rank; tier3Area = area;
+        }
+      }
+      if(!tier4Win || area > tier4Area) {
+        tier4Win = w; tier4Idx = (NSInteger)i; tier4Wid = wid; tier4Frame = f; tier4Area = area;
+      }
+    } else {
+      if(isStd && (!noWidStdWin || area > noWidStdArea)) {
+        noWidStdWin = w; noWidStdIdx = (NSInteger)i; noWidStdFrame = f; noWidStdArea = area;
+      }
+      if(!noWidAnyWin || area > noWidAnyArea) {
+        noWidAnyWin = w; noWidAnyIdx = (NSInteger)i; noWidAnyFrame = f; noWidAnyArea = area;
+      }
+    }
   }
-  if(!wantWid && firstUsable) {
-    if(outWid) *outWid = firstWid;
-    return firstUsable;
+  if(tier2Win) {
+    if(outIndex) *outIndex = tier2Idx; if(outWid) *outWid = tier2Wid; if(outFrame) *outFrame = tier2Frame; return tier2Win;
+  }
+  if(tier3Win) {
+    if(outIndex) *outIndex = tier3Idx; if(outWid) *outWid = tier3Wid; if(outFrame) *outFrame = tier3Frame; return tier3Win;
+  }
+  if(tier4Win) {
+    if(outIndex) *outIndex = tier4Idx; if(outWid) *outWid = tier4Wid; if(outFrame) *outFrame = tier4Frame; return tier4Win;
+  }
+  if(noWidStdWin) {
+    if(outIndex) *outIndex = noWidStdIdx; if(outWid) *outWid = 0; if(outFrame) *outFrame = noWidStdFrame; return noWidStdWin;
+  }
+  if(noWidAnyWin) {
+    if(outIndex) *outIndex = noWidAnyIdx; if(outWid) *outWid = 0; if(outFrame) *outFrame = noWidAnyFrame; return noWidAnyWin;
   }
   return nil;
+}
+
+static id cuFindAXWindow(AXUIElementRef appEl, pid_t pid, uint32_t wantWid, CGRect fallbackFrame, BOOL includeMinimized, uint32_t *outWid) {
+  NSArray *wins = attr(appEl, @"AXWindows") ?: @[];
+  if(wantWid > 0) {
+    for(id w in wins) {
+      AXUIElementRef ref = (__bridge AXUIElementRef)w;
+      CGRect f = CGRectZero;
+      BOOL hasFrame = cuFrame(ref, &f);
+      id minVal = attr(ref, @"AXMinimized");
+      BOOL isMin = [minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
+      if(isMin && !includeMinimized) continue;
+      uint32_t wid = cuWindowIdForAX(w, pid);
+      if(!isMin && (!hasFrame || f.size.width < 40 || f.size.height < 40 || cuIsAXWindowSharingIndicator(ref, f, wid))) continue;
+      if(wid == wantWid) {
+        if(outWid) *outWid = wid;
+        return w;
+      }
+    }
+    if(!CGRectIsEmpty(fallbackFrame)) {
+      for(id w in wins) {
+        AXUIElementRef ref = (__bridge AXUIElementRef)w;
+        CGRect f = CGRectZero;
+        if(!cuFrame(ref, &f)) continue;
+        id minVal = attr(ref, @"AXMinimized");
+        BOOL isMin = [minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
+        if(isMin && !includeMinimized) continue;
+        uint32_t wid = cuWindowIdForAX(w, pid);
+        if(!isMin && cuIsAXWindowSharingIndicator(ref, f, wid)) continue;
+        if(fabs(f.origin.x - fallbackFrame.origin.x) < 4 && fabs(f.origin.y - fallbackFrame.origin.y) < 4 &&
+           fabs(f.size.width - fallbackFrame.size.width) < 4 && fabs(f.size.height - fallbackFrame.size.height) < 4) {
+          if(outWid) *outWid = wid;
+          return w;
+        }
+      }
+    }
+    return nil;
+  }
+  if(!CGRectIsEmpty(fallbackFrame)) {
+    for(id w in wins) {
+      AXUIElementRef ref = (__bridge AXUIElementRef)w;
+      CGRect f = CGRectZero;
+      if(!cuFrame(ref, &f)) continue;
+      id minVal = attr(ref, @"AXMinimized");
+      BOOL isMin = [minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
+      if(isMin && !includeMinimized) continue;
+      uint32_t wid = cuWindowIdForAX(w, pid);
+      if(!isMin && cuIsAXWindowSharingIndicator(ref, f, wid)) continue;
+      if(fabs(f.origin.x - fallbackFrame.origin.x) < 4 && fabs(f.origin.y - fallbackFrame.origin.y) < 4 &&
+         fabs(f.size.width - fallbackFrame.size.width) < 4 && fabs(f.size.height - fallbackFrame.size.height) < 4) {
+        if(outWid) *outWid = wid;
+        return w;
+      }
+    }
+  }
+  return cuSelectPrimaryAXWindow(appEl, wins, pid, 0, NULL, outWid, NULL);
 }
 
 static NSDictionary *cuContainerPark(NSDictionary *req) {
@@ -331,13 +732,17 @@ static NSDictionary *cuContainerPark(NSDictionary *req) {
 
   AXUIElementRef appEl = AXUIElementCreateApplication(pid);
   AXUIElementSetMessagingTimeout(appEl, 1.5);
+  uint32_t wid = 0;
   @try {
     axPrepare(appEl);
-    uint32_t wid = 0;
+    @synchronized(cuContainerLock) { cuContainerPruneDeadLocked(NO); }
     id winObj = cuFindAXWindow(appEl, pid, wantWid, CGRectZero, NO, &wid);
     if(!winObj && wantWid && useVirtual) winObj = cuFindAXWindow(appEl, pid, 0, CGRectZero, NO, &wid);
     if(!winObj) {
-      return @{ @"ok": @YES, @"parked": @NO, @"window_id": @(wantWid), @"mode": @"window", @"reason": @"no_window" };
+      @synchronized(cuContainerLock) {
+        if(cuParkedWindows.count == 0) cuContainerDestroyDisplayLocked();
+      }
+      return @{ @"ok": @YES, @"parked": @NO, @"window_id": @0, @"mode": @"window", @"reason": @"no_window" };
     }
     AXUIElementRef winEl = (__bridge AXUIElementRef)winObj;
     CGRect before = CGRectZero;
@@ -354,63 +759,81 @@ static NSDictionary *cuContainerPark(NSDictionary *req) {
       return @{ @"ok": @YES, @"parked": @NO, @"window_id": @0, @"mode": @"window", @"frame": cuRectDict(before), @"reason": @"window_id_unavailable" };
     }
 
+    NSDictionary *alreadyParkedResp = nil;
+    NSUInteger parkedCount = 0;
     @synchronized(cuContainerLock) {
-      if(cuParkedWindows[@(wid)] && cuContainerDisplay && CGDisplayIsActive(cuContainerDisplayID) &&
-         CGRectIntersectsRect(before, cuContainerBounds)) {
-        NSMutableDictionary *existing = cuParkedWindows[@(wid)];
-        if(ownerId) {
-          NSMutableSet *owners = existing[@"owners"];
-          if(!owners) { owners = [NSMutableSet set]; existing[@"owners"] = owners; }
-          [owners addObject:ownerId];
+      cuContainerPruneDeadLocked(NO);
+      NSMutableDictionary *existing = cuParkedWindows[@(wid)];
+      if(existing && cuContainerDisplay && cuContainerDisplayID && CGDisplayIsActive(cuContainerDisplayID)) {
+        CGRect liveVb = cuLiveDisplayBounds(cuContainerDisplayID);
+        if(!CGRectIsEmpty(liveVb)) cuContainerBounds = liveVb;
+        if(cuWindowFrameIsParkedInBounds(before, cuContainerBounds, cuContainerDisplayID)) {
+          if(ownerId) {
+            NSMutableSet *owners = existing[@"owners"];
+            if(!owners) { owners = [NSMutableSet set]; existing[@"owners"] = owners; }
+            [owners addObject:ownerId];
+          }
+          existing[@"parked"] = cuRectDict(before);
+          alreadyParkedResp = @{ @"ok": @YES, @"parked": @YES, @"mode": @"virtual", @"window_id": @(wid),
+                                 @"virtual_display_id": @(cuContainerDisplayID), @"virtual_bounds": cuRectDict(cuContainerBounds),
+                                 @"orig_frame": existing[@"orig"], @"parked_frame": cuRectDict(before), @"already_parked": @YES };
         }
-        return @{ @"ok": @YES, @"parked": @YES, @"mode": @"virtual", @"window_id": @(wid),
-                  @"virtual_display_id": @(cuContainerDisplayID), @"virtual_bounds": cuRectDict(cuContainerBounds),
-                  @"orig_frame": existing[@"orig"], @"parked_frame": cuRectDict(before), @"already_parked": @YES };
       }
-      NSString *why = nil;
-      if(!cuContainerEnsureDisplayLocked(&why)) {
-        return @{ @"ok": @YES, @"parked": @NO, @"window_id": @(wid), @"mode": @"window", @"frame": cuRectDict(before), @"reason": why ?: @"virtual_display_unavailable" };
+      parkedCount = cuParkedWindows.count;
+    }
+    if(alreadyParkedResp) return alreadyParkedResp;
+
+    CGDirectDisplayID vdispId = 0;
+    CGRect vb = CGRectZero;
+    NSString *why = nil;
+    if(!cuContainerEnsureDisplay(&vdispId, &vb, &why)) {
+      return @{ @"ok": @YES, @"parked": @NO, @"window_id": @(wid), @"mode": @"window", @"frame": cuRectDict(before), @"reason": why ?: @"virtual_display_unavailable" };
+    }
+    CGFloat margin = 40.0;
+    CGFloat maxW = MAX(200.0, vb.size.width - margin * 2.0);
+    CGFloat maxH = MAX(160.0, vb.size.height - margin * 2.0);
+    CGFloat w = MIN(before.size.width, maxW);
+    CGFloat h = MIN(before.size.height, maxH);
+    NSUInteger offset = (parkedCount % 4) * 28;
+    CGFloat x = vb.origin.x + margin + offset;
+    CGFloat y = vb.origin.y + margin + offset;
+    if(x + w > CGRectGetMaxX(vb) - 16.0) x = MAX(vb.origin.x + 16.0, CGRectGetMaxX(vb) - w - 16.0);
+    if(y + h > CGRectGetMaxY(vb) - 16.0) y = MAX(vb.origin.y + 16.0, CGRectGetMaxY(vb) - h - 16.0);
+    CGRect dest = CGRectMake(floor(x), floor(y), floor(w), floor(h));
+    AXError pe = kAXErrorFailure, se = kAXErrorFailure;
+    CGRect after = cuContainerApplyFrameSafe(appEl, winEl, dest, before, NO, &pe, &se);
+    if(!cuWindowFrameIsParkedInBounds(after, vb, vdispId) && CGDisplayIsActive(vdispId)) {
+      usleep(120000);
+      vb = cuLiveDisplayBounds(vdispId);
+      @synchronized(cuContainerLock) {
+        if(cuContainerDisplayID == vdispId && !CGRectIsEmpty(vb)) cuContainerBounds = vb;
       }
-      CGRect vb = cuContainerBounds;
-      CGFloat margin = 40.0;
-      CGFloat maxW = MAX(200.0, vb.size.width - margin * 2.0);
-      CGFloat maxH = MAX(160.0, vb.size.height - margin * 2.0);
-      CGFloat w = MIN(before.size.width, maxW);
-      CGFloat h = MIN(before.size.height, maxH);
-      NSUInteger offset = (cuParkedWindows.count % 4) * 28;
-      CGFloat x = vb.origin.x + margin + offset;
-      CGFloat y = vb.origin.y + margin + offset;
+      x = vb.origin.x + margin + offset;
+      y = vb.origin.y + margin + offset;
       if(x + w > CGRectGetMaxX(vb) - 16.0) x = MAX(vb.origin.x + 16.0, CGRectGetMaxX(vb) - w - 16.0);
       if(y + h > CGRectGetMaxY(vb) - 16.0) y = MAX(vb.origin.y + 16.0, CGRectGetMaxY(vb) - h - 16.0);
-      CGRect dest = CGRectMake(floor(x), floor(y), floor(w), floor(h));
-      AXError pe = kAXErrorFailure, se = kAXErrorFailure;
-      CGRect after = cuContainerApplyFrameSafe(appEl, winEl, dest, before, NO, &pe, &se);
-      if(!CGRectIntersectsRect(after, vb) && CGDisplayIsActive(cuContainerDisplayID)) {
-        usleep(120000);
-        vb = CGDisplayBounds(cuContainerDisplayID);
-        cuContainerBounds = vb;
-        x = vb.origin.x + margin + offset;
-        y = vb.origin.y + margin + offset;
-        if(x + w > CGRectGetMaxX(vb) - 16.0) x = MAX(vb.origin.x + 16.0, CGRectGetMaxX(vb) - w - 16.0);
-        if(y + h > CGRectGetMaxY(vb) - 16.0) y = MAX(vb.origin.y + 16.0, CGRectGetMaxY(vb) - h - 16.0);
-        dest = CGRectMake(floor(x), floor(y), floor(w), floor(h));
-        after = cuContainerApplyFrameSafe(appEl, winEl, dest, before, NO, &pe, &se);
-      }
-      if(!CGRectIntersectsRect(after, vb)) {
+      dest = CGRectMake(floor(x), floor(y), floor(w), floor(h));
+      after = cuContainerApplyFrameSafe(appEl, winEl, dest, before, NO, &pe, &se);
+    }
+    @synchronized(cuContainerLock) {
+      if(!cuWindowFrameIsParkedInBounds(after, vb, vdispId)) {
         if(cuParkedWindows.count == 0) cuContainerDestroyDisplayLocked();
         return @{ @"ok": @YES, @"parked": @NO, @"window_id": @(wid), @"mode": @"window", @"frame": cuRectDict(after), @"reason": @"window_refused_move" };
       }
-      NSMutableSet *owners = ownerId ? [NSMutableSet setWithObject:ownerId] : [NSMutableSet set];
-      cuParkedWindows[@(wid)] = [@{ @"window_id": @(wid), @"pid": @(pid), @"orig": cuRectDict(before), @"parked": cuRectDict(after), @"owners": owners } mutableCopy];
+      NSMutableDictionary *existing = cuParkedWindows[@(wid)];
+      NSMutableSet *owners = existing[@"owners"] ? [existing[@"owners"] mutableCopy] : [NSMutableSet set];
+      if(ownerId) [owners addObject:ownerId];
+      NSDictionary *origDict = existing[@"orig"] ?: cuRectDict(before);
+      cuParkedWindows[@(wid)] = [@{ @"window_id": @(wid), @"pid": @(pid), @"orig": origDict, @"parked": cuRectDict(after), @"owners": owners } mutableCopy];
       return @{ @"ok": @YES, @"parked": @YES, @"mode": @"virtual", @"window_id": @(wid),
-                @"virtual_display_id": @(cuContainerDisplayID), @"virtual_bounds": cuRectDict(vb),
-                @"orig_frame": cuRectDict(before), @"parked_frame": cuRectDict(after) };
+                @"virtual_display_id": @(vdispId), @"virtual_bounds": cuRectDict(vb),
+                @"orig_frame": origDict, @"parked_frame": cuRectDict(after) };
     }
   } @catch(NSException *e) {
     @synchronized(cuContainerLock) {
       if(cuParkedWindows.count == 0) cuContainerDestroyDisplayLocked();
     }
-    return @{ @"ok": @YES, @"parked": @NO, @"window_id": @(wantWid), @"mode": @"window", @"reason": e.reason ?: @"park_exception" };
+    return @{ @"ok": @YES, @"parked": @NO, @"window_id": @(wid), @"mode": @"window", @"reason": e.reason ?: @"park_exception" };
   } @finally {
     CFRelease(appEl);
   }
@@ -424,8 +847,16 @@ static NSDictionary *cuContainerUnpark(NSDictionary *req) {
   NSString *ownerId = [req[@"owner_id"] isKindOfClass:NSString.class] && [req[@"owner_id"] length] ? req[@"owner_id"] : nil;
   BOOL force = [req[@"force"] boolValue] || (filterPid <= 0 && filterWid == 0);
   NSMutableArray *restored = [NSMutableArray array];
-  BOOL vdispActive = NO;
+  NSMutableArray<NSDictionary *> *work = [NSMutableArray array];
+  CGDirectDisplayID vdispId = 0;
+  CGRect vb = CGRectZero;
+
   @synchronized(cuContainerLock) {
+    if(cuContainerDisplay && cuContainerDisplayID && CGDisplayIsActive(cuContainerDisplayID)) {
+      vdispId = cuContainerDisplayID;
+      vb = cuLiveDisplayBounds(vdispId);
+      if(!CGRectIsEmpty(vb)) cuContainerBounds = vb;
+    }
     NSArray *keys = [cuParkedWindows.allKeys copy];
     for(NSNumber *key in keys) {
       NSMutableDictionary *entry = cuParkedWindows[key];
@@ -436,46 +867,79 @@ static NSDictionary *cuContainerUnpark(NSDictionary *req) {
       NSMutableSet *owners = entry[@"owners"];
       if(!force && ownerId && owners.count > 0) {
         if(![owners containsObject:ownerId]) continue;
-        [owners removeObject:ownerId];
-        if(owners.count > 0) continue;
-      }
-      CGRect orig = cuDictRect(entry[@"orig"]);
-      CGRect parked = cuDictRect(entry[@"parked"]);
-      BOOL moved = NO;
-      BOOL keepRecord = NO;
-      NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-      if(app && !app.terminated) {
-        AXUIElementRef appEl = AXUIElementCreateApplication(pid);
-        AXUIElementSetMessagingTimeout(appEl, 1.0);
-        @try {
-          axPrepare(appEl);
-          uint32_t resolvedWid = 0;
-          id winObj = cuFindAXWindow(appEl, pid, wid, parked, YES, &resolvedWid);
-          if(winObj) {
-            AXUIElementRef winEl = (__bridge AXUIElementRef)winObj;
-            id minVal = attr(winEl, @"AXMinimized");
-            BOOL wasMin = [minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
-            if(wasMin) {
-              AXUIElementSetAttributeValue(winEl, kAXMinimizedAttribute, kCFBooleanFalse);
-              usleep(60000);
-            }
-            CGRect current = CGRectZero;
-            if(cuFrame(winEl, &current)) {
-              AXError pe = kAXErrorFailure, se = kAXErrorFailure;
-              cuContainerApplyFrameSafe(appEl, winEl, orig, current, YES, &pe, &se);
-              moved = (pe == kAXErrorSuccess);
-            }
-            if(wasMin && !moved && !force) keepRecord = YES;
-          }
-        } @catch(NSException *e) {
-          moved = NO;
-        } @finally {
-          CFRelease(appEl);
+        if(owners.count > 1) {
+          [owners removeObject:ownerId];
+          continue;
         }
       }
-      [restored addObject:@{ @"window_id": @(wid), @"pid": @(pid), @"restored": @(moved), @"orig_frame": entry[@"orig"] }];
+      [work addObject:@{ @"key": key, @"pid": @(pid), @"window_id": @(wid), @"orig": entry[@"orig"] ?: @{}, @"parked": entry[@"parked"] ?: @{} }];
+    }
+  }
+
+  for(NSDictionary *item in work) {
+    NSNumber *key = item[@"key"];
+    pid_t pid = [item[@"pid"] intValue];
+    uint32_t wid = [item[@"window_id"] unsignedIntValue];
+    CGRect orig = cuDictRect(item[@"orig"]);
+    CGRect parked = cuDictRect(item[@"parked"]);
+    BOOL moved = NO;
+    BOOL keepRecord = NO;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    BOOL appAlive = app != nil && !app.terminated;
+    BOOL winExists = appAlive && cuWindowExistsByID(wid);
+    if(appAlive && winExists) {
+      CGRect targetOrig = cuClampFrameToPhysicalDisplays(orig, vdispId);
+      AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+      AXUIElementSetMessagingTimeout(appEl, 1.0);
+      @try {
+        axPrepare(appEl);
+        uint32_t resolvedWid = 0;
+        id winObj = cuFindAXWindow(appEl, pid, wid, parked, YES, &resolvedWid);
+        if(!winObj && force && app.hidden) {
+          [app unhide];
+          usleep(80000);
+          winObj = cuFindAXWindow(appEl, pid, wid, parked, YES, &resolvedWid);
+        }
+        if(winObj) {
+          AXUIElementRef winEl = (__bridge AXUIElementRef)winObj;
+          id minVal = attr(winEl, @"AXMinimized");
+          BOOL wasMin = [minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
+          if(wasMin) {
+            AXUIElementSetAttributeValue(winEl, kAXMinimizedAttribute, kCFBooleanFalse);
+            usleep(60000);
+          }
+          CGRect current = CGRectZero;
+          if(cuFrame(winEl, &current)) {
+            AXError pe = kAXErrorFailure, se = kAXErrorFailure;
+            CGRect after = cuContainerApplyFrameSafe(appEl, winEl, targetOrig, current, YES, &pe, &se);
+            CGRect liveVb = (vdispId && CGDisplayIsActive(vdispId)) ? cuLiveDisplayBounds(vdispId) : CGRectZero;
+            if(CGRectIsEmpty(liveVb)) {
+              moved = (pe == kAXErrorSuccess);
+            } else {
+              CGPoint center = CGPointMake(CGRectGetMidX(after), CGRectGetMidY(after));
+              moved = !CGRectIsEmpty(after) && !CGRectContainsPoint(liveVb, center);
+            }
+          }
+          if(!moved && !force) keepRecord = YES;
+        } else if(!force) {
+          keepRecord = YES;
+        }
+      } @catch(NSException *e) {
+        moved = NO;
+        if(!force && cuWindowExistsByID(wid)) keepRecord = YES;
+      } @finally {
+        CFRelease(appEl);
+      }
+    }
+    @synchronized(cuContainerLock) {
       if(!keepRecord) [cuParkedWindows removeObjectForKey:key];
     }
+    [restored addObject:@{ @"window_id": @(wid), @"pid": @(pid), @"restored": @(moved), @"removed": keepRecord ? @NO : @YES, @"kept": @(keepRecord), @"orig_frame": item[@"orig"] }];
+  }
+
+  BOOL vdispActive = NO;
+  @synchronized(cuContainerLock) {
+    cuContainerPruneDeadLocked(!keepDisplay);
     if(cuParkedWindows.count == 0 && !keepDisplay) cuContainerDestroyDisplayLocked();
     vdispActive = (cuContainerDisplay != nil && cuContainerDisplayID != 0 && CGDisplayIsActive(cuContainerDisplayID));
   }
@@ -515,7 +979,17 @@ API_AVAILABLE(macos(14.0))
   NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, NO);
   if(!attachments.count) return;
   NSNumber *statusNum = attachments[0][SCStreamFrameInfoStatus];
-  if(![statusNum isKindOfClass:NSNumber.class] || [statusNum integerValue] != SCFrameStatusComplete) return;
+  if(![statusNum isKindOfClass:NSNumber.class]) return;
+  NSInteger status = [statusNum integerValue];
+  if(status == SCFrameStatusIdle) {
+    @synchronized(self) {
+      if(self.stream == stream && self.active && self.latestSample) {
+        self.lastFrameAt = NSProcessInfo.processInfo.systemUptime;
+      }
+    }
+    return;
+  }
+  if(status != SCFrameStatusComplete) return;
   if(!CMSampleBufferGetImageBuffer(sampleBuffer)) return;
   @synchronized(self) {
     if(self.stream != stream) return;
@@ -528,27 +1002,44 @@ API_AVAILABLE(macos(14.0))
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
   pid_t targetPid = 0;
   uint32_t targetWid = 0;
-  BOOL unexpected = NO;
   @synchronized(self) {
     if(self.stream != stream) return;
-    unexpected = YES;
     self.active = NO;
     targetPid = self.pid;
     targetWid = self.windowID;
     self.windowID = 0;
     self.pid = 0;
-    self.revoked = YES;
-    self.revokeReason = error.localizedDescription ?: @"Screen sharing stopped by user";
     self.stream = nil;
     [self clearSampleLocked];
   }
-  if(unexpected && (targetPid > 0 || targetWid > 0)) {
-    NSMutableDictionary *unparkReq = [NSMutableDictionary dictionary];
-    unparkReq[@"force"] = @YES;
-    if(targetPid > 0) unparkReq[@"pid"] = @(targetPid);
-    if(targetWid > 0) unparkReq[@"window_id"] = @(targetWid);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
-      cuContainerUnpark(unparkReq);
+  NSRunningApplication *running = targetPid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:targetPid] : nil;
+  BOOL pidAlive = running != nil && !running.terminated;
+  BOOL winAlive = targetWid > 0 && cuWindowExistsByID(targetWid);
+  BOOL isUserStopped = error != nil
+    && [error.domain isEqualToString:SCStreamErrorDomain]
+    && error.code == SCStreamErrorUserStopped
+    && pidAlive
+    && winAlive
+    && !cuScreenLocked();
+  cuContainerInit();
+  dispatch_queue_t q = cuCommandQ ?: cuContainerOpsQ;
+  if(isUserStopped) {
+    @synchronized(self) {
+      self.revoked = YES;
+      self.revokeReason = error.localizedDescription ?: @"Screen sharing stopped by user";
+    }
+    if(targetPid > 0 || targetWid > 0) {
+      NSMutableDictionary *unparkReq = [NSMutableDictionary dictionary];
+      unparkReq[@"force"] = @YES;
+      if(targetPid > 0) unparkReq[@"pid"] = @(targetPid);
+      if(targetWid > 0) unparkReq[@"window_id"] = @(targetWid);
+      dispatch_async(q, ^{ @autoreleasepool {
+        cuContainerUnpark(unparkReq);
+      } });
+    }
+  } else {
+    dispatch_async(q, ^{ @autoreleasepool {
+      cuContainerPruneDead();
     } });
   }
 }
@@ -592,11 +1083,11 @@ static id cuResidentStreamObj = nil;
 
 static id cuGetResidentStream(void) {
   if(@available(macOS 14.0, *)) {
-    cuContainerInit();
-    @synchronized(cuContainerLock) {
-      if(!cuResidentStreamObj) cuResidentStreamObj = [CUResidentStream new];
-      return cuResidentStreamObj;
-    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      cuResidentStreamObj = [CUResidentStream new];
+    });
+    return cuResidentStreamObj;
   }
   return nil;
 }
@@ -880,9 +1371,11 @@ static NSDictionary *cuContainerStatus(void) {
   CGDirectDisplayID did = 0;
   CGRect vb = CGRectZero;
   @synchronized(cuContainerLock) {
+    cuContainerPruneDeadLocked(YES);
     active = cuContainerDisplay != nil && cuContainerDisplayID && CGDisplayIsActive(cuContainerDisplayID);
     did = active ? cuContainerDisplayID : 0;
-    vb = active ? CGDisplayBounds(did) : CGRectZero;
+    vb = active ? cuLiveDisplayBounds(did) : CGRectZero;
+    if(active && !CGRectIsEmpty(vb)) cuContainerBounds = vb;
     for(NSDictionary *entry in cuParkedWindows.allValues) {
       [parked addObject:@{
         @"window_id": entry[@"window_id"] ?: @0,
@@ -900,8 +1393,18 @@ static NSDictionary *cuContainerStatus(void) {
 
 static void cuContainerTeardownAll(void) {
   cuContainerInit();
-  dispatch_sync(cuStreamCtrlQ, ^{ @autoreleasepool {
+  if(@available(macOS 14.0, *)) {
+    CUResidentStream *rs = cuGetResidentStream();
+    @synchronized(rs) {
+      cuStreamGen++;
+      rs.active = NO;
+    }
+  }
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  dispatch_async(cuStreamCtrlQ, ^{ @autoreleasepool {
     cuResidentStreamDetachOnCtrlQueue(0, NO);
+    dispatch_semaphore_signal(sem);
   } });
-  @try { cuContainerUnpark(@{}); } @catch(NSException *e) {}
+  dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC));
+  @try { cuContainerUnpark(@{ @"force": @YES }); } @catch(NSException *e) {}
 }

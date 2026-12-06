@@ -200,6 +200,11 @@ static const CGFloat kCUAgentCursorBox=96;
     cuDrawCursor(frame.origin.x+self.userX*frame.size.width, frame.origin.y+self.userY*frame.size.height,
       [NSColor whiteColor], @"you");
 }
+- (void)dealloc {
+  [_image release];
+  [_caption release];
+  [super dealloc];
+}
 @end
 @interface CUPreviewPanel : NSPanel
 @end
@@ -229,6 +234,7 @@ static NSRect cuPreviewFrame(NSRect screen) {
 
 @interface CUAppDelegate : NSObject <NSApplicationDelegate>
 - (void)pollChild:(NSTimer *)timer;
+- (void)terminateFallback:(NSTimer *)timer;
 - (void)updatePreview:(NSNotification *)notification;
 - (void)dismissPreview:(id)sender;
 - (void)expirePreview:(NSTimer *)timer;
@@ -243,19 +249,27 @@ static NSRect cuPreviewFrame(NSRect screen) {
 @property(retain) NSMutableSet *retiredPreviews;
 @property BOOL legacyPreviewDismissed;
 @property(retain) CUControlPanel *controls;
+@property(assign) BOOL terminating;
+@property(retain) NSTimer *terminateTimer;
 @end
 @implementation CUAppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-  self.controls=[CUControlPanel new]; [self.controls start];
+  self.controls=[[CUControlPanel new] autorelease]; [self.controls start];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
   [self.controls show:nil]; return YES;
+}
+- (void)retirePreviewOwner:(NSString *)owner {
+  if(!owner) return;
+  if(!self.retiredPreviews) self.retiredPreviews=[NSMutableSet set];
+  if(self.retiredPreviews.count>=256) [self.retiredPreviews removeAllObjects];
+  [self.retiredPreviews addObject:owner];
 }
 - (void)dismissPreview:(id)sender {
   if(!self.previewPanel.isVisible) return;
   NSString *owner=self.previewOwner;
   if(owner && ![owner isEqualToString:@"legacy"]) {
-    [self.retiredPreviews addObject:owner];
+    [self retirePreviewOwner:owner];
     NSString *marker=[cuPreviewDirectory() stringByAppendingPathComponent:[owner stringByAppendingString:@".dismissed"]];
     [@"dismissed" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
   } else self.legacyPreviewDismissed=YES;
@@ -266,13 +280,14 @@ static NSRect cuPreviewFrame(NSRect screen) {
   [self.previewPanel orderOut:nil]; self.previewOwner=nil; self.previewTimer=nil; self.controls.previewItem.enabled=NO;
 }
 - (void)updatePreview:(NSNotification *)notification {
-  NSDictionary *data=notification.userInfo;
+  NSDictionary *data=[notification.userInfo isKindOfClass:NSDictionary.class]?notification.userInfo:nil;
+  if(!data) return;
   NSString *owner=[data[@"owner"] isKindOfClass:NSString.class]?data[@"owner"]:nil;
   if(owner && ![[[NSUUID alloc] initWithUUIDString:owner] autorelease]) return;
   NSString *key=owner?:@"legacy";
   if(!self.retiredPreviews) self.retiredPreviews=[NSMutableSet set];
-  if (![data[@"enabled"] boolValue]) {
-    if(owner) [self.retiredPreviews addObject:owner]; else self.legacyPreviewDismissed=NO;
+  if (!cuNumberBool(data[@"enabled"])) {
+    if(owner) [self retirePreviewOwner:owner]; else self.legacyPreviewDismissed=NO;
     if([self.previewOwner isEqualToString:key]) {
       [self.previewTimer invalidate]; self.previewTimer=nil;
       [self.previewPanel orderOut:nil]; self.previewOwner=nil; self.controls.previewItem.enabled=NO;
@@ -281,17 +296,19 @@ static NSRect cuPreviewFrame(NSRect screen) {
   }
   if(owner && ([self.retiredPreviews containsObject:owner] || [[NSFileManager defaultManager] fileExistsAtPath:[cuPreviewDirectory() stringByAppendingPathComponent:[owner stringByAppendingString:@".dismissed"]]])) return;
   if(!owner && self.legacyPreviewDismissed) return;
-  if(![data[@"show"] boolValue] && ![self.previewOwner isEqualToString:key]) return;
-  if([data[@"show"] boolValue]) self.previewOwner=key;
+  BOOL show=cuNumberBool(data[@"show"]);
+  if(!show && ![self.previewOwner isEqualToString:key]) return;
+  if(show) self.previewOwner=key;
   if (!self.previewPanel) {
-    NSScreen *screen=NSScreen.mainScreen?:NSScreen.screens.firstObject;
+    NSScreen *screen=cuPhysicalScreen(nil,0);
     if(!screen) return;
     NSRect frame=cuPreviewFrame(screen.visibleFrame);
-    self.previewPanel=[[CUPreviewPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+    self.previewPanel=[[[CUPreviewPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO] autorelease];
     self.previewPanel.releasedWhenClosed=NO; self.previewPanel.hidesOnDeactivate=NO;
     self.previewPanel.movableByWindowBackground=YES; self.previewPanel.hasShadow=YES;
     self.previewPanel.opaque=NO; self.previewPanel.backgroundColor=[NSColor clearColor];
-    self.previewView=[[CUPreviewView alloc] initWithFrame:NSMakeRect(0,0,NSWidth(frame),NSHeight(frame))];
+    self.previewPanel.sharingType=NSWindowSharingNone;
+    self.previewView=[[[CUPreviewView alloc] initWithFrame:NSMakeRect(0,0,NSWidth(frame),NSHeight(frame))] autorelease];
     self.previewView.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     self.previewView.wantsLayer=YES; self.previewView.layer.cornerRadius=10; self.previewView.layer.masksToBounds=YES;
     self.previewPanel.contentView=self.previewView;
@@ -306,15 +323,17 @@ static NSRect cuPreviewFrame(NSRect screen) {
   }
   NSString *file=[cuPreviewDirectory() stringByAppendingPathComponent:owner?[owner stringByAppendingString:@".png"]:@"latest.png"];
   self.previewView.image=[[[NSImage alloc] initWithContentsOfFile:file] autorelease];
-  self.previewView.pointerX=data[@"x"]?[data[@"x"] doubleValue]:-1; self.previewView.pointerY=data[@"y"]?[data[@"y"] doubleValue]:-1;
-  self.previewView.userX=data[@"user_x"]?[data[@"user_x"] doubleValue]:-1; self.previewView.userY=data[@"user_y"]?[data[@"user_y"] doubleValue]:-1;
+  self.previewView.pointerX=cuNumberDouble(data[@"x"],-1); self.previewView.pointerY=cuNumberDouble(data[@"y"],-1);
+  self.previewView.userX=cuNumberDouble(data[@"user_x"],-1); self.previewView.userY=cuNumberDouble(data[@"user_y"],-1);
   self.previewView.caption=[data[@"title"] isKindOfClass:NSString.class]?data[@"title"]:@"Codewhale activity";
   [self.previewView setNeedsDisplay:YES];
-  BOOL show=[data[@"show"] boolValue];
   if(show || self.previewPanel.isVisible) {
     BOOL onScreen=NO;
-    for(NSScreen *screen in NSScreen.screens) if(NSContainsRect(screen.visibleFrame,self.previewPanel.frame)) { onScreen=YES; break; }
-    NSScreen *screen=NSScreen.mainScreen?:NSScreen.screens.firstObject;
+    for(NSScreen *screen in NSScreen.screens) {
+      if(cuIsVirtualDisplayID(cuScreenDisplayID(screen),0)) continue;
+      if(NSContainsRect(screen.visibleFrame,self.previewPanel.frame)) { onScreen=YES; break; }
+    }
+    NSScreen *screen=cuPhysicalScreen(nil,0);
     if(!onScreen && screen) [self.previewPanel setFrame:cuPreviewFrame(screen.visibleFrame) display:NO];
   }
   if(show) {
@@ -327,14 +346,16 @@ static NSRect cuPreviewFrame(NSRect screen) {
 // target uses), click:bool, glide_ms; or {hide:true}. An idle cursor fades
 // so a session that died without hiding it does not leave one behind.
 - (void)updateAgentCursor:(NSNotification *)notification {
-  NSDictionary *data=notification.userInfo;
+  NSDictionary *data=[notification.userInfo isKindOfClass:NSDictionary.class]?notification.userInfo:nil;
+  if(!data) return;
   if(@available(macOS 14.0, *)) {
     [(CUContainerPreviewController *)self.controls.containerPreview updateAgentCursor:data];
   }
-  if([data[@"hide"] boolValue]) { [self hideAgentCursor:nil]; return; }
-  if([data[@"in_container"] boolValue]) { [self hideAgentCursor:nil]; return; }
+  if(cuNumberBool(data[@"hide"])) { [self hideAgentCursor:nil]; return; }
+  if(cuNumberBool(data[@"in_container"])) { [self hideAgentCursor:nil]; return; }
+  if(![data[@"x"] isKindOfClass:NSNumber.class] || ![data[@"y"] isKindOfClass:NSNumber.class]) return;
   double x=[data[@"x"] doubleValue], y=[data[@"y"] doubleValue];
-  if(![data[@"x"] isKindOfClass:NSNumber.class] || ![data[@"y"] isKindOfClass:NSNumber.class] || !isfinite(x) || !isfinite(y)) return;
+  if(!isfinite(x) || !isfinite(y) || !NSScreen.screens.count) return;
   if(!self.cursorPanel) {
     CGFloat b=kCUAgentCursorBox;
     self.cursorPanel=[[[CUAgentCursorPanel alloc] initWithContentRect:NSMakeRect(0,0,b,b) styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO] autorelease];
@@ -349,9 +370,9 @@ static NSRect cuPreviewFrame(NSRect screen) {
   CUAgentCursorPanel *w=self.cursorPanel;
   CGFloat b=kCUAgentCursorBox, top=NSMaxY(NSScreen.screens.firstObject.frame);
   NSRect target=NSMakeRect(round(x-b/2),round(top-y-b/2),b,b);
-  BOOL click=[data[@"click"] boolValue];
-  CGFloat shown=[data[@"covered"] boolValue]?0.35:1;
-  double glide=MIN(MAX([data[@"glide_ms"] doubleValue],0),600)/1000.0;
+  BOOL click=cuNumberBool(data[@"click"]);
+  CGFloat shown=cuNumberBool(data[@"covered"])?0.35:1;
+  double glide=MIN(MAX(cuNumberDouble(data[@"glide_ms"],0),0),600)/1000.0;
   [self.cursorIdle invalidate];
   self.cursorIdle=[NSTimer scheduledTimerWithTimeInterval:8 target:self selector:@selector(hideAgentCursor:) userInfo:nil repeats:NO];
   CUAgentCursorView *view=self.cursorView;
@@ -376,13 +397,56 @@ static NSRect cuPreviewFrame(NSRect screen) {
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
   if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.controls.containerPreview invalidate];
-  forward(SIGTERM);
-  return NSTerminateNow;
+  if(child<=0) return NSTerminateNow;
+  int status=0;
+  if(waitpid(child,&status,WNOHANG)==child) {
+    child=0;
+    return NSTerminateNow;
+  }
+  if(!self.terminating) {
+    self.terminating=YES;
+    forward(SIGTERM);
+    [self.terminateTimer invalidate];
+    self.terminateTimer=[NSTimer scheduledTimerWithTimeInterval:3.5 target:self selector:@selector(terminateFallback:) userInfo:nil repeats:NO];
+  }
+  return NSTerminateLater;
+}
+- (void)terminateFallback:(NSTimer *)timer {
+  self.terminateTimer=nil;
+  if(self.terminating) {
+    forward(SIGKILL);
+    [NSApp replyToApplicationShouldTerminate:YES];
+  }
 }
 - (void)pollChild:(NSTimer *)timer {
+  if(child<=0) return;
   int status = 0;
-  if (waitpid(child, &status, WNOHANG) == child)
+  if (waitpid(child, &status, WNOHANG) == child) {
+    child = 0;
+    if(self.terminating) {
+      [self.terminateTimer invalidate];
+      self.terminateTimer = nil;
+      [NSApp replyToApplicationShouldTerminate:YES];
+      return;
+    }
     exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
+  }
+}
+- (void)dealloc {
+  [_terminateTimer invalidate];
+  [_terminateTimer release];
+  [_cursorIdle invalidate];
+  [_cursorIdle release];
+  [_previewTimer invalidate];
+  [_previewTimer release];
+  [_previewPanel release];
+  [_cursorPanel release];
+  [_cursorView release];
+  [_previewView release];
+  [_previewOwner release];
+  [_retiredPreviews release];
+  [_controls release];
+  [super dealloc];
 }
 @end
 
