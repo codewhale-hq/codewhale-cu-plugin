@@ -51,13 +51,15 @@
   self.button=[[[CUSessionPillButton alloc] initWithFrame:NSMakeRect(0,0,154,30)] autorelease];
   self.button.title=@"Codewhale"; self.button.target=self; self.button.action=@selector(showMenu:);
   self.panel.contentView.wantsLayer=YES; self.panel.contentView.layer.cornerRadius=15;
-  self.panel.contentView.layer.backgroundColor=NSColor.systemPurpleColor.CGColor;
+  self.panel.contentView.layer.backgroundColor=[NSColor colorWithSRGBRed:0x0D/255.0 green:0x14/255.0 blue:0x22/255.0 alpha:0.95].CGColor;
+  self.panel.contentView.layer.borderWidth=1.0;
+  self.panel.contentView.layer.borderColor=[NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor;
   self.button.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
   self.button.bordered=NO; self.button.font=[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
   self.button.image=[NSImage imageWithSystemSymbolName:@"person.crop.rectangle" accessibilityDescription:nil]?:[NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
-  self.button.imagePosition=NSImageLeft; self.button.contentTintColor=NSColor.whiteColor;
+  self.button.imagePosition=NSImageLeft; self.button.contentTintColor=[NSColor colorWithSRGBRed:0xED/255.0 green:0xF1/255.0 blue:0xF7/255.0 alpha:1.0];
   self.button.wantsLayer=YES; self.button.layer.cornerRadius=15;
-  self.button.layer.backgroundColor=NSColor.systemPurpleColor.CGColor;
+  self.button.layer.backgroundColor=NSColor.clearColor.CGColor;
   self.button.cell.lineBreakMode=NSLineBreakByTruncatingTail;
   [self.panel.contentView addSubview:self.button];
   self.stopButton=[[[CUSessionPillButton alloc] initWithFrame:NSMakeRect(154,0,34,30)] autorelease];
@@ -80,6 +82,7 @@
   if([state[@"mode"] isEqual:@"ready"] || [state[@"mode"] isEqual:@"paused"]) {
     for(NSDictionary *candidate in sessions) {
       if(![candidate isKindOfClass:NSDictionary.class] || ![candidate[@"sessionId"] isKindOfClass:NSString.class] || ![candidate[@"sessionId"] length] || ![candidate[@"target"] isKindOfClass:NSDictionary.class]) continue;
+      if(cuNumberBool(candidate[@"target"][@"parked"])) continue;
       pid_t cpid=cuNumberInt(candidate[@"target"][@"pid"]);
       if(cpid<=0) continue;
       BOOL active=[candidate[@"action"] isKindOfClass:NSString.class];
@@ -97,19 +100,29 @@
   NSString *name=[starget[@"name"] isKindOfClass:NSString.class]?starget[@"name"]:@"Application";
   BOOL pending=cuNumberBool(state[@"cleanupPending"]);
   NSString *status=pending?@"Releasing input":[state[@"mode"] isEqual:@"paused"]?@"Paused":[selected[@"action"] isKindOfClass:NSString.class]?@"Working":@"Connected";
-  self.button.title=[state[@"mode"] isEqual:@"paused"]?@"Paused":[status isEqual:@"Working"]?[@"Using " stringByAppendingString:name]:[name stringByAppendingString:@" · Ready"];
-  self.stopButton.enabled=!pending;
-  self.button.accessibilityLabel=[NSString stringWithFormat:@"Codewhale Computer Use, %@, %@. Open controls",name,status];
-  self.button.toolTip=[NSString stringWithFormat:@"%@ · %@",name,status];
-  if(!self.timer) self.timer=[NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+  NSString *nextTitle=[state[@"mode"] isEqual:@"paused"]?@"Paused":[status isEqual:@"Working"]?[@"Using " stringByAppendingString:name]:[name stringByAppendingString:@" · Ready"];
+  if(![self.button.title isEqualToString:nextTitle]) self.button.title=nextTitle;
+  if(self.stopButton.enabled!=!pending) self.stopButton.enabled=!pending;
+  NSString *nextA11y=[NSString stringWithFormat:@"Codewhale Computer Use, %@, %@. Open controls",name,status];
+  if(![self.button.accessibilityLabel isEqualToString:nextA11y]) self.button.accessibilityLabel=nextA11y;
+  NSString *nextTip=[NSString stringWithFormat:@"%@ · %@",name,status];
+  if(![self.button.toolTip isEqualToString:nextTip]) self.button.toolTip=nextTip;
+  if(!self.timer) self.timer=[NSTimer scheduledTimerWithTimeInterval:0.75 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
   [self tick:nil];
 }
+- (void)placePanelAtFrame:(NSRect)frame {
+  if(!self.panel) return;
+  if(NSEqualRects(self.panel.frame,frame) && self.panel.isVisible) return;
+  [self.panel setFrame:frame display:YES];
+  [self.panel orderFrontRegardless];
+}
 - (void)showFallback {
+  NSDictionary *target=[self.session[@"target"] isKindOfClass:NSDictionary.class]?self.session[@"target"]:nil;
+  if(cuNumberBool(target[@"parked"])) { [self.panel orderOut:nil]; return; }
   NSScreen *screen=cuPhysicalScreen(nil,[self currentVirtualDisplayId]);
   if(!screen) { [self.panel orderOut:nil]; return; }
   NSRect visible=screen.visibleFrame;
-  [self.panel setFrame:NSMakeRect(NSMaxX(visible)-200,NSMaxY(visible)-42,188,30) display:YES];
-  [self.panel orderFrontRegardless];
+  [self placePanelAtFrame:NSMakeRect(NSMaxX(visible)-200,NSMaxY(visible)-42,188,30)];
 }
 - (void)applyWindowBounds:(CGRect)bounds {
   if(!NSScreen.screens.count) { [self showFallback]; return; }
@@ -131,14 +144,14 @@
   x=MAX(NSMinX(visible)+4,MIN(x,NSMaxX(visible)-192));
   NSRect frame=NSMakeRect(x,y,188,30);
   if(!NSContainsRect(visible,frame)) { [self showFallback]; return; }
-  [self.panel setFrame:frame display:YES];
-  [self.panel orderFrontRegardless];
+  [self placePanelAtFrame:frame];
 }
 - (void)tick:(NSTimer *)timer {
   NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
   if(now<self.nextGeometryCheck || self.geoInFlight) return;
-  self.nextGeometryCheck=now+(self.panel.visible?0.25:1.0);
+  self.nextGeometryCheck=now+(self.panel.visible?0.75:1.5);
   NSDictionary *target=[self.session[@"target"] isKindOfClass:NSDictionary.class]?self.session[@"target"]:nil;
+  if(cuNumberBool(target[@"parked"])) { [self.panel orderOut:nil]; return; }
   pid_t pid=cuNumberInt(target[@"pid"]);
   NSRunningApplication *running=pid>0?[NSRunningApplication runningApplicationWithProcessIdentifier:pid]:nil;
   if(!running || running.terminated) { [self.panel orderOut:nil]; return; }

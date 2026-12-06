@@ -130,6 +130,11 @@ static BOOL cuIsRetiredContainerDisplayID(CGDirectDisplayID did) {
 }
 
 static double cuLastDisplaySyncAt = 0;
+static CGDirectDisplayID cuEmptyBoundsDid = 0;
+static double cuEmptyBoundsSince = 0;
+static BOOL cuEmptyBoundsSynced = NO;
+static uint64_t cuDisplayKeepaliveGen = 0;
+static double cuDisplayKeepaliveUntil = 0;
 
 static void cuSyncDisplayTable(void) {
   cuContainerInit();
@@ -146,10 +151,43 @@ static void cuSyncDisplayTable(void) {
 
 static CGRect cuLiveDisplayBounds(CGDirectDisplayID did) {
   if(!did) return CGRectZero;
+  cuContainerInit();
   CGRect b = CGDisplayBounds(did);
-  if(CGRectIsEmpty(b) && CGDisplayIsActive(did)) {
+  if(!CGRectIsEmpty(b)) {
+    @synchronized(cuContainerLock) {
+      if(cuEmptyBoundsDid == did) {
+        cuEmptyBoundsDid = 0;
+        cuEmptyBoundsSince = 0;
+        cuEmptyBoundsSynced = NO;
+      }
+    }
+    return b;
+  }
+  if(!CGDisplayIsActive(did)) return b;
+  BOOL shouldSync = NO;
+  double now = NSProcessInfo.processInfo.systemUptime;
+  @synchronized(cuContainerLock) {
+    if(cuEmptyBoundsDid != did) {
+      cuEmptyBoundsDid = did;
+      cuEmptyBoundsSince = now;
+      cuEmptyBoundsSynced = NO;
+    } else if(!cuEmptyBoundsSynced && now - cuEmptyBoundsSince >= 0.15) {
+      cuEmptyBoundsSynced = YES;
+      shouldSync = YES;
+    }
+  }
+  if(shouldSync) {
     cuSyncDisplayTable();
     b = CGDisplayBounds(did);
+    if(!CGRectIsEmpty(b)) {
+      @synchronized(cuContainerLock) {
+        if(cuEmptyBoundsDid == did) {
+          cuEmptyBoundsDid = 0;
+          cuEmptyBoundsSince = 0;
+          cuEmptyBoundsSynced = NO;
+        }
+      }
+    }
   }
   return b;
 }
@@ -182,6 +220,11 @@ static void cuContainerDestroyDisplayLocked(void) {
   if(cuContainerDisplayID) {
     cuRetiredContainerDisplayIDs[@(cuContainerDisplayID)] = @(NSProcessInfo.processInfo.systemUptime);
   }
+  cuDisplayKeepaliveGen++;
+  cuDisplayKeepaliveUntil = 0;
+  cuEmptyBoundsDid = 0;
+  cuEmptyBoundsSince = 0;
+  cuEmptyBoundsSynced = NO;
   cuContainerDisplay = nil;
   cuContainerDisplayID = 0;
   cuContainerBounds = CGRectZero;
@@ -226,7 +269,8 @@ static void cuContainerPruneDeadLocked(BOOL allowDestroy) {
     }
     for(NSNumber *key in dead) [cuParkedWindows removeObjectForKey:key];
   }
-  if(allowDestroy && cuParkedWindows.count == 0 && cuContainerDisplay) {
+  BOOL keepAlive = cuDisplayKeepaliveUntil > 0 && NSProcessInfo.processInfo.systemUptime < cuDisplayKeepaliveUntil;
+  if(allowDestroy && !keepAlive && cuParkedWindows.count == 0 && cuContainerDisplay) {
     cuContainerDestroyDisplayLocked();
   }
 }
@@ -236,6 +280,18 @@ static void cuContainerPruneDead(void) {
   @synchronized(cuContainerLock) {
     cuContainerPruneDeadLocked(YES);
   }
+}
+
+static BOOL cuHasParkedWindowForPid(pid_t pid) {
+  if(pid <= 0) return NO;
+  cuContainerInit();
+  @synchronized(cuContainerLock) {
+    if(!cuContainerDisplay || !cuContainerDisplayID) return NO;
+    for(NSDictionary *entry in cuParkedWindows.allValues) {
+      if([entry[@"pid"] intValue] == pid) return YES;
+    }
+  }
+  return NO;
 }
 
 static BOOL cuIsWindowParkedForPid(uint32_t wid, pid_t pid) {
@@ -456,7 +512,13 @@ static BOOL cuContainerEnsureDisplay(CGDirectDisplayID *outDid, CGRect *outBound
       };
       CUVirtualDisplayProxy *disp = [(CUVirtualDisplayProxy *)[dispCls alloc] initWithDescriptor:desc];
       if(!disp) continue;
-      CUVirtualDisplayModeProxy *mode = [(CUVirtualDisplayModeProxy *)[modeCls alloc] initWithWidth:1440 height:900 refreshRate:(hiDpi ? 60.0 : 30.0)];
+      double virtualHz = 60.0;
+      NSString *hzEnv = [NSProcessInfo.processInfo.environment objectForKey:@"CODEWHALE_CU_VIRTUAL_HZ"];
+      if([hzEnv isKindOfClass:NSString.class] && hzEnv.length) {
+        double parsedHz = [hzEnv doubleValue];
+        if(isfinite(parsedHz) && parsedHz >= 15.0 && parsedHz <= 120.0) virtualHz = parsedHz;
+      }
+      CUVirtualDisplayModeProxy *mode = [(CUVirtualDisplayModeProxy *)[modeCls alloc] initWithWidth:1440 height:900 refreshRate:virtualHz];
       CUVirtualDisplaySettingsProxy *settings = (CUVirtualDisplaySettingsProxy *)[setCls new];
       settings.hiDPI = hiDpi ? 1 : 0;
       settings.modes = @[mode];
@@ -728,6 +790,10 @@ static NSDictionary *cuContainerPark(NSDictionary *req) {
   NSString *ownerId = [req[@"owner_id"] isKindOfClass:NSString.class] && [req[@"owner_id"] length] ? req[@"owner_id"] : nil;
   if(pid <= 0) return @{ @"ok": @NO, @"error": @"bad_args: pid required" };
   NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+  for(int attempt = 0; (!app || app.terminated) && attempt < 5 && kill(pid, 0) == 0; attempt++) {
+    usleep(40000);
+    app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+  }
   if(!app || app.terminated) return @{ @"ok": @NO, @"error": @"app_not_found" };
   if([app.bundleIdentifier isEqual:@"net.codewhale.computer-use"]) return @{ @"ok": @NO, @"error": @"protected_application" };
 
@@ -782,6 +848,8 @@ static NSDictionary *cuContainerPark(NSDictionary *req) {
             [owners addObject:ownerId];
           }
           existing[@"parked"] = cuRectDict(before);
+          cuDisplayKeepaliveGen++;
+          cuDisplayKeepaliveUntil = 0;
           alreadyParkedResp = @{ @"ok": @YES, @"parked": @YES, @"mode": @"virtual", @"window_id": @(wid),
                                  @"virtual_display_id": @(cuContainerDisplayID), @"virtual_bounds": cuRectDict(cuContainerBounds),
                                  @"orig_frame": existing[@"orig"], @"parked_frame": cuRectDict(before), @"already_parked": @YES };
@@ -833,6 +901,8 @@ static NSDictionary *cuContainerPark(NSDictionary *req) {
       if(ownerId) [owners addObject:ownerId];
       NSDictionary *origDict = existing[@"orig"] ?: cuRectDict(before);
       cuParkedWindows[@(wid)] = [@{ @"window_id": @(wid), @"pid": @(pid), @"orig": origDict, @"parked": cuRectDict(after), @"owners": owners } mutableCopy];
+      cuDisplayKeepaliveGen++;
+      cuDisplayKeepaliveUntil = 0;
       return @{ @"ok": @YES, @"parked": @YES, @"mode": @"virtual", @"window_id": @(wid),
                 @"virtual_display_id": @(vdispId), @"virtual_bounds": cuRectDict(vb),
                 @"orig_frame": origDict, @"parked_frame": cuRectDict(after) };
@@ -851,7 +921,12 @@ static NSDictionary *cuContainerUnpark(NSDictionary *req) {
   cuContainerInit();
   pid_t filterPid = [req[@"pid"] intValue];
   uint32_t filterWid = [req[@"window_id"] unsignedIntValue];
-  BOOL keepDisplay = [req[@"keep_display"] boolValue];
+  int64_t keepTtlMs = 0;
+  if([req[@"keep_display_ttl_ms"] isKindOfClass:NSNumber.class]) {
+    double rawTtl = [req[@"keep_display_ttl_ms"] doubleValue];
+    if(isfinite(rawTtl) && rawTtl > 0) keepTtlMs = (int64_t)fmin(60000.0, floor(rawTtl));
+  }
+  BOOL keepDisplay = [req[@"keep_display"] boolValue] || keepTtlMs > 0;
   NSString *ownerId = [req[@"owner_id"] isKindOfClass:NSString.class] && [req[@"owner_id"] length] ? req[@"owner_id"] : nil;
   BOOL force = [req[@"force"] boolValue] || (filterPid <= 0 && filterWid == 0);
   NSMutableArray *restored = [NSMutableArray array];
@@ -946,10 +1021,30 @@ static NSDictionary *cuContainerUnpark(NSDictionary *req) {
   }
 
   BOOL vdispActive = NO;
+  uint64_t ttlGen = 0;
   @synchronized(cuContainerLock) {
     cuContainerPruneDeadLocked(!keepDisplay);
-    if(cuParkedWindows.count == 0 && !keepDisplay) cuContainerDestroyDisplayLocked();
+    if(cuParkedWindows.count == 0) {
+      if(!keepDisplay) {
+        cuContainerDestroyDisplayLocked();
+      } else if(keepTtlMs > 0 && cuContainerDisplay) {
+        ttlGen = ++cuDisplayKeepaliveGen;
+        cuDisplayKeepaliveUntil = NSProcessInfo.processInfo.systemUptime + ((double)keepTtlMs / 1000.0);
+      }
+    }
     vdispActive = (cuContainerDisplay != nil && cuContainerDisplayID != 0 && CGDisplayIsActive(cuContainerDisplayID));
+  }
+  if(ttlGen > 0 && keepTtlMs > 0) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, keepTtlMs * NSEC_PER_MSEC), cuContainerOpsQ, ^{ @autoreleasepool {
+      @synchronized(cuContainerLock) {
+        if(cuDisplayKeepaliveGen != ttlGen) return;
+        cuDisplayKeepaliveUntil = 0;
+        cuContainerPruneDeadLocked(YES);
+        if(cuParkedWindows.count == 0 && cuContainerDisplay) {
+          cuContainerDestroyDisplayLocked();
+        }
+      }
+    } });
   }
   return @{ @"ok": @YES, @"restored": restored, @"virtual_display_active": @(vdispActive) };
 }
@@ -963,6 +1058,7 @@ API_AVAILABLE(macos(14.0))
 @property(assign) BOOL revoked;
 @property(copy) NSString *revokeReason;
 @property(assign) double lastFrameAt;
+@property(assign) uint64_t frameSeq;
 @property(assign) CMSampleBufferRef latestSample;
 @property(strong) dispatch_queue_t sampleQueue;
 @end
@@ -1005,6 +1101,7 @@ API_AVAILABLE(macos(14.0))
     if(self.latestSample) CFRelease(self.latestSample);
     self.latestSample = sampleBuffer;
     self.lastFrameAt = NSProcessInfo.processInfo.systemUptime;
+    self.frameSeq++;
   }
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -1051,13 +1148,22 @@ API_AVAILABLE(macos(14.0))
     } });
   }
 }
-- (CGImageRef)copyLatestImageForWindow:(uint32_t)wid maxAge:(double)maxAge {
+- (NSString *)frameHashForWindow:(uint32_t)wid maxDim:(size_t)maxDim maxAge:(double)maxAge {
+  @synchronized(self) {
+    if(!self.active || self.windowID != wid || !self.latestSample || self.frameSeq == 0) return nil;
+    if(NSProcessInfo.processInfo.systemUptime - self.lastFrameAt > maxAge) return nil;
+    return [NSString stringWithFormat:@"s%u-%llu-%zu", wid, (unsigned long long)self.frameSeq, maxDim];
+  }
+}
+- (CGImageRef)copyLatestImageForWindow:(uint32_t)wid maxAge:(double)maxAge outFrameSeq:(uint64_t *)outSeq {
   if(!cuResolveCoreVideo()) return NULL;
   CMSampleBufferRef sample = NULL;
+  uint64_t seq = 0;
   @synchronized(self) {
     if(!self.active || self.windowID != wid || !self.latestSample) return NULL;
     if(NSProcessInfo.processInfo.systemUptime - self.lastFrameAt > maxAge) return NULL;
     sample = (CMSampleBufferRef)CFRetain(self.latestSample);
+    seq = self.frameSeq;
   }
   if(!sample) return NULL;
   void *buf = CMSampleBufferGetImageBuffer(sample);
@@ -1083,7 +1189,11 @@ API_AVAILABLE(macos(14.0))
     cuCVUnlock(buf, 1);
   }
   CFRelease(sample);
+  if(img && outSeq) *outSeq = seq;
   return img;
+}
+- (CGImageRef)copyLatestImageForWindow:(uint32_t)wid maxAge:(double)maxAge {
+  return [self copyLatestImageForWindow:wid maxAge:maxAge outFrameSeq:NULL];
 }
 @end
 
@@ -1124,12 +1234,24 @@ static BOOL cuResidentStreamIsRevoked(NSString **reasonOut) {
   return NO;
 }
 
-static CGImageRef cuResidentStreamCopyFrame(uint32_t wid) {
+static NSString *cuResidentStreamFrameHash(uint32_t wid, size_t maxDim) {
   if(@available(macOS 14.0, *)) {
     CUResidentStream *rs = cuGetResidentStream();
-    return [rs copyLatestImageForWindow:wid maxAge:2.0];
+    return [rs frameHashForWindow:wid maxDim:maxDim maxAge:2.0];
+  }
+  return nil;
+}
+
+static CGImageRef cuResidentStreamCopyFrameSeq(uint32_t wid, uint64_t *outSeq) {
+  if(@available(macOS 14.0, *)) {
+    CUResidentStream *rs = cuGetResidentStream();
+    return [rs copyLatestImageForWindow:wid maxAge:2.0 outFrameSeq:outSeq];
   }
   return NULL;
+}
+
+static CGImageRef cuResidentStreamCopyFrame(uint32_t wid) {
+  return cuResidentStreamCopyFrameSeq(wid, NULL);
 }
 
 static void cuResidentStreamDetachOnCtrlQueue(uint32_t filterWid, BOOL clearRevoked) {
@@ -1409,6 +1531,10 @@ static NSDictionary *cuContainerStatus(void) {
 
 static void cuContainerTeardownAll(void) {
   cuContainerInit();
+  @synchronized(cuContainerLock) {
+    cuDisplayKeepaliveGen++;
+    cuDisplayKeepaliveUntil = 0;
+  }
   if(@available(macOS 14.0, *)) {
     CUResidentStream *rs = cuGetResidentStream();
     @synchronized(rs) {

@@ -74,6 +74,8 @@ static NSInteger cuResolveWindowIndex(NSArray *axWindows, pid_t pid, id windowId
 static id cuSelectPrimaryAXWindow(AXUIElementRef appEl, NSArray *wins, pid_t pid, uint32_t preferredWid, NSInteger *outIndex, uint32_t *outWid, CGRect *outFrame);
 static void cuContainerPruneDead(void);
 static dispatch_queue_t cuCommandQ;
+static void cuInspectImage(CGImageRef image, uint32_t wid, size_t maxDim, BOOL *outBlank, uint64_t *outHash);
+static CGImageRef cuCreateScaledImage(CGImageRef image, size_t maxDim);
 static BOOL cuRectsMatchTolerance(CGRect a, CGRect b, CGFloat tol) {
   return fabs(a.origin.x - b.origin.x) <= tol && fabs(a.origin.y - b.origin.y) <= tol
     && fabs(a.size.width - b.size.width) <= tol && fabs(a.size.height - b.size.height) <= tol;
@@ -255,7 +257,8 @@ static void axPrepare(AXUIElementRef app);
  * the window an action is routed to may belong to a hosting service.
  */
 static BOOL cuWindowInfoForNumber(uint32_t winNum, CGRect *outFrame, pid_t *outPid) {
-  NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID));
+  if(!winNum) return NO;
+  NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, winNum));
   for(NSDictionary *w in windows) {
     if([w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != winNum) continue;
     if(outPid) *outPid = [w[(__bridge NSString *)kCGWindowOwnerPID] intValue];
@@ -406,21 +409,24 @@ static BOOL cuFrontLeaseHeldForPid(pid_t pid) {
   NSDictionary *held = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
   return [held isKindOfClass:NSDictionary.class] && [held[@"targetPid"] intValue] == pid;
 }
-static BOOL cuMenuOpenForApp(pid_t pid) {
-  // An AppKit menu is its own window at the pop-up menu level, and the app
-  // may not answer accessibility while it tracks the menu, so the window list
-  // is checked first.
+static BOOL cuMenuOpenForAppDepth(pid_t pid, BOOL deep) {
   NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
   for(NSDictionary *w in windows)
     if([w[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid && [w[(__bridge NSString *)kCGWindowLayer] intValue] == kCGPopUpMenuWindowLevel) return YES;
   AXUIElementRef app = AXUIElementCreateApplication(pid);
-  AXUIElementSetMessagingTimeout(app, 1.0);
+  AXUIElementSetMessagingTimeout(app, deep ? 1.0 : 0.25);
   axPrepare(app);
-  // Chromium vends an open select popup inside the window's subtree rather
-  // than as an app-level AXMenu, so both shapes are searched, bounded.
+  NSArray *directChildren = attr(app, @"AXChildren") ?: @[];
+  if(!deep) {
+    BOOL open = NO;
+    for(id node in directChildren) {
+      if([attr((__bridge AXUIElementRef)node, @"AXRole") isEqual:@"AXMenu"]) { open = YES; break; }
+    }
+    CFRelease(app);
+    return open;
+  }
   int budget = 400;
-  NSMutableArray *stack = [NSMutableArray array];
-  [stack addObjectsFromArray:attr(app, @"AXChildren") ?: @[]];
+  NSMutableArray *stack = [NSMutableArray arrayWithArray:directChildren];
   [stack addObjectsFromArray:attr(app, @"AXWindows") ?: @[]];
   BOOL open = NO;
   while(stack.count && budget-- > 0 && !open) {
@@ -433,6 +439,9 @@ static BOOL cuMenuOpenForApp(pid_t pid) {
   }
   CFRelease(app);
   return open;
+}
+static BOOL cuMenuOpenForApp(pid_t pid) {
+  return cuMenuOpenForAppDepth(pid, YES);
 }
 static void cuHoldMenuForPid(pid_t pid);
 static void cuFrontLeaseHold(cuBgLease *lease) { cuHoldMenuForPid(lease->targetPid); }
@@ -549,14 +558,32 @@ static BOOL cuAppKeyWindowIs(pid_t pid, uint32_t wid) {
   return window && cuElementWindow(window, pid, &number, nil, nil) && number == wid;
 }
 static BOOL cuFrame(AXUIElementRef el, CGRect *out);
+static NSArray *cuProcessInstance(pid_t pid);
 static NSDictionary *cuPointerToolkit(NSRunningApplication *app) {
+  static NSMutableDictionary<NSNumber *, NSDictionary *> *cuToolkitCache = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ cuToolkitCache = [NSMutableDictionary dictionary]; });
+  pid_t pid = app.processIdentifier;
+  NSArray *started = cuProcessInstance(pid);
+  double now = NSProcessInfo.processInfo.systemUptime;
+  if(pid > 0 && started) {
+    @synchronized(cuToolkitCache) {
+      NSDictionary *cached = cuToolkitCache[@(pid)];
+      if(cached && [cached[@"started"] isEqual:started]) {
+        BOOL stickyChromium = [cached[@"chromium"] boolValue];
+        if(stickyChromium || now - [cached[@"at"] doubleValue] < 15.0) {
+          return @{@"chromium":@(stickyChromium)};
+        }
+      }
+    }
+  }
   BOOL chromium=[app.bundleIdentifier.lowercaseString containsString:@"chrome"] || [app.bundleIdentifier.lowercaseString containsString:@"chromium"];
   for(int flavor=22;flavor>=8;flavor-=14) {
     uint64_t address=0;
     BOOL readAny=NO;
     for(int i=0;i<65536;i++) {
       struct proc_regionwithpathinfo region={0};
-      int n=proc_pidinfo(app.processIdentifier,flavor,address,&region,sizeof(region));
+      int n=proc_pidinfo(pid,flavor,address,&region,sizeof(region));
       if(n!=(int)sizeof(region)) break;
       readAny=YES;
       NSString *image=[NSString stringWithUTF8String:region.prp_vip.vip_path]?:@"";
@@ -570,6 +597,12 @@ static NSDictionary *cuPointerToolkit(NSRunningApplication *app) {
       address=next;
     }
     if(readAny) break;
+  }
+  if(pid > 0 && started) {
+    @synchronized(cuToolkitCache) {
+      if(cuToolkitCache.count >= 64) [cuToolkitCache removeAllObjects];
+      cuToolkitCache[@(pid)] = @{@"chromium":@(chromium), @"started":started, @"at":@(now)};
+    }
   }
   return @{@"chromium":@(chromium)};
 }
@@ -759,12 +792,21 @@ static NSDictionary *cuBgPointer(NSRunningApplication *inputApp, NSDictionary *a
         if([step[@"type"] isKindOfClass:NSNumber.class]) { lastType = [step[@"type"] intValue]; break; }
       }
       BOOL clickEnded = lastType == kCGEventLeftMouseUp || lastType == kCGEventRightMouseUp || lastType == kCGEventOtherMouseUp;
-      NSInteger pollMs = MAX(0, MIN(10000, [args[@"menu_poll_ms"] integerValue] ?: 720));
-      menuLeaseHeld = cuMenuOpenForApp(inputApp.processIdentifier);
-      if(!menuLeaseHeld && clickEnded) {
-        for(NSInteger waited = 0; waited < pollMs && !menuLeaseHeld; waited += 60) {
-          usleep(60000);
-          menuLeaseHeld = cuMenuOpenForApp(inputApp.processIdentifier);
+      BOOL explicitPoll = [args[@"menu_poll_ms"] isKindOfClass:NSNumber.class];
+      BOOL rightClick = lastType == kCGEventRightMouseUp;
+      BOOL deepMenu = explicitPoll || rightClick;
+      NSInteger pollMs = explicitPoll
+        ? MAX(0, MIN(10000, [args[@"menu_poll_ms"] integerValue]))
+        : (rightClick ? 720 : 180);
+      NSInteger intervalMs = deepMenu ? 150 : 60;
+      menuLeaseHeld = cuMenuOpenForAppDepth(inputApp.processIdentifier, deepMenu);
+      if(!menuLeaseHeld && clickEnded && pollMs > 0) {
+        NSInteger maxChecks = deepMenu ? 100 : 3;
+        for(NSInteger waited = 0, checks = 0; waited < pollMs && checks < maxChecks && !menuLeaseHeld; checks++) {
+          NSInteger stepMs = MIN(intervalMs, pollMs - waited);
+          usleep((useconds_t)(stepMs * 1000));
+          waited += stepMs;
+          menuLeaseHeld = cuMenuOpenForAppDepth(inputApp.processIdentifier, deepMenu);
         }
       }
     }
@@ -850,22 +892,62 @@ static NSDictionary *geometry(id v, BOOL size) {
   else { CGPoint p; if (AXValueGetValue((__bridge AXValueRef)v,kAXValueCGPointType,&p)) return @{ @"x":@(p.x), @"y":@(p.y) }; }
   return nil;
 }
+static CFArrayRef cuInfoAttrNames(void) {
+  static CFArrayRef names = NULL;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    names = CFBridgingRetain(@[@"AXRole",@"AXSubrole",@"AXValue",@"AXEnabled",@"AXFocused",@"AXTitle",@"AXDescription",@"AXPosition",@"AXSize"]);
+  });
+  return names;
+}
 static NSDictionary *info(AXUIElementRef el, NSInteger index, NSInteger win, NSArray *path) {
   NSMutableDictionary *d = [@{@"index":@(index), @"windowIndex":@(win), @"path":path} mutableCopy];
-  for (NSString *key in @[@"role",@"subrole",@"value",@"enabled",@"focused"]) {
-    NSDictionary *names = @{@"role":@"AXRole",@"subrole":@"AXSubrole",@"value":@"AXValue",@"enabled":@"AXEnabled",@"focused":@"AXFocused"};
-    id v = attr(el,names[key]);
-    if ([v isKindOfClass:NSString.class]) d[key] = [v length]>12000 ? [v substringToIndex:12000] : v;
-    else if ([v isKindOfClass:NSNumber.class]) d[key] = v;
+  static NSArray<NSString *> *keys = nil;
+  static NSArray<NSString *> *attrKeys = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    keys = @[@"role",@"subrole",@"value",@"enabled",@"focused"];
+    attrKeys = @[@"AXRole",@"AXSubrole",@"AXValue",@"AXEnabled",@"AXFocused"];
+  });
+  BOOL isFake = NO;
+#ifdef CU_TEST
+  isFake = [(__bridge id)el isKindOfClass:NSDictionary.class];
+#endif
+  NSArray *batched = nil;
+  if(!isFake) {
+    CFArrayRef values = NULL;
+    if(AXUIElementCopyMultipleAttributeValues(el, cuInfoAttrNames(), 0, &values) == kAXErrorSuccess && values) {
+      NSArray *arr = CFBridgingRelease(values);
+      if(arr.count == 9) batched = arr;
+    }
   }
-  id label = attr(el,@"AXTitle");
-  if (![label isKindOfClass:NSString.class] || ![label length]) label = attr(el,@"AXDescription");
-  if ([label isKindOfClass:NSString.class]) d[@"label"] = label;
-  id p=geometry(attr(el,@"AXPosition"),NO), s=geometry(attr(el,@"AXSize"),YES);
-  if(p) d[@"position"]=p; if(s) d[@"size"]=s;
+  if(batched) {
+    for(NSUInteger i = 0; i < 5; i++) {
+      id v = batched[i];
+      if([v isKindOfClass:NSString.class]) d[keys[i]] = [v length]>12000 ? [v substringToIndex:12000] : v;
+      else if([v isKindOfClass:NSNumber.class]) d[keys[i]] = v;
+    }
+    id title = batched[5];
+    id desc = batched[6];
+    id label = ([title isKindOfClass:NSString.class] && [title length]) ? title : ([desc isKindOfClass:NSString.class] ? desc : nil);
+    if([label isKindOfClass:NSString.class]) d[@"label"] = label;
+    id p = geometry(batched[7], NO), s = geometry(batched[8], YES);
+    if(p) d[@"position"] = p; if(s) d[@"size"] = s;
+  } else {
+    for(NSUInteger i = 0; i < 5; i++) {
+      id v = attr(el, attrKeys[i]);
+      if([v isKindOfClass:NSString.class]) d[keys[i]] = [v length]>12000 ? [v substringToIndex:12000] : v;
+      else if([v isKindOfClass:NSNumber.class]) d[keys[i]] = v;
+    }
+    id label = attr(el,@"AXTitle");
+    if (![label isKindOfClass:NSString.class] || ![label length]) label = attr(el,@"AXDescription");
+    if ([label isKindOfClass:NSString.class]) d[@"label"] = label;
+    id p=geometry(attr(el,@"AXPosition"),NO), s=geometry(attr(el,@"AXSize"),YES);
+    if(p) d[@"position"]=p; if(s) d[@"size"]=s;
+  }
   CFArrayRef actions=NULL;
 #ifdef CU_TEST
-  if([(__bridge id)el isKindOfClass:NSDictionary.class]) d[@"actions"]=attr(el,@"actions")?:@[];
+  if(isFake) d[@"actions"]=attr(el,@"actions")?:@[];
   else
 #endif
   if(AXUIElementCopyActionNames(el,&actions)==kAXErrorSuccess) d[@"actions"]=CFBridgingRelease(actions);
@@ -2094,6 +2176,41 @@ static id execute(NSDictionary *p) {
     id fixture=args[@"focused"];
     return cuType(args, nil, [fixture isKindOfClass:NSDictionary.class]?[fixture mutableCopy]:nil, YES);
   }
+  if([tool isEqual:@"inspect_image_ops"]) {
+    size_t w=(size_t)MAX(1,MIN(4096,[args[@"w"] integerValue] ?: 400));
+    size_t h=(size_t)MAX(1,MIN(4096,[args[@"h"] integerValue] ?: 300));
+    uint32_t wid=[args[@"wid"] unsignedIntValue] ?: 77;
+    size_t maxDim=(size_t)MAX(0,MIN(8192,[args[@"max_dimension"] integerValue]));
+    BOOL fillAlpha=[args[@"blank"] boolValue] ? NO : YES;
+    uint8_t rVal=(uint8_t)([args[@"r"] intValue] & 0xFF);
+    uint8_t gVal=(uint8_t)([args[@"g"] intValue] & 0xFF);
+    uint8_t bVal=(uint8_t)([args[@"b"] intValue] & 0xFF);
+    CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx=CGBitmapContextCreate(NULL,w,h,8,0,rgb,(CGBitmapInfo)(kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst));
+    CGColorSpaceRelease(rgb);
+    if(!ctx) @throw [NSException exceptionWithName:@"image" reason:@"bitmap context failed" userInfo:nil];
+    if(fillAlpha) {
+      CGContextSetRGBFillColor(ctx,rVal/255.0,gVal/255.0,bVal/255.0,1.0);
+      CGContextFillRect(ctx,CGRectMake(0,0,(CGFloat)w,(CGFloat)h));
+    }
+    CGImageRef img=CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    BOOL blank=YES;
+    uint64_t hash=0;
+    cuInspectImage(img,wid,maxDim,&blank,&hash);
+    NSString *frameHash=[NSString stringWithFormat:@"h%u-%zux%zu-%016llx",wid,w,h,(unsigned long long)hash];
+    size_t outW=w, outH=h;
+    if(maxDim>=256) {
+      CGImageRef scaled=cuCreateScaledImage(img,maxDim);
+      if(scaled) {
+        outW=CGImageGetWidth(scaled);
+        outH=CGImageGetHeight(scaled);
+        CGImageRelease(scaled);
+      }
+    }
+    CGImageRelease(img);
+    return @{@"blank":@(blank),@"frame_hash":frameHash,@"scaled":@{@"w":@(outW),@"h":@(outH)}};
+  }
 #endif
   if([tool isEqual:@"permissions"]) return @{@"trusted":AXIsProcessTrusted()?@YES:@NO,@"screen_recording":CGPreflightScreenCaptureAccess()?@YES:@NO};
   if([tool isEqual:@"request_permissions"]) {
@@ -2409,17 +2526,27 @@ static id execute(NSDictionary *p) {
   // The agent's pointer is drawn by the app (launcher.c), never the user's
   // cursor: glide it to the action's point, then act once it has arrived.
   NSDictionary *agentPointer=args[@"agent_pointer"];
-  if(AXIsProcessTrusted() && [NSRunningApplication runningApplicationsWithBundleIdentifier:@"net.codewhale.computer-use"].count && [agentPointer isKindOfClass:NSDictionary.class] && [agentPointer[@"x"] isKindOfClass:NSNumber.class] && [agentPointer[@"y"] isKindOfClass:NSNumber.class]) {
-    double glide=MIN(MAX([agentPointer[@"glide_ms"] doubleValue],0),600);
-    NSArray *ownPids=[[NSRunningApplication runningApplicationsWithBundleIdentifier:@"net.codewhale.computer-use"] valueForKey:@"processIdentifier"];
-    NSArray *onScreen=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
-    CGPoint ap=CGPointMake([agentPointer[@"x"] doubleValue],[agentPointer[@"y"] doubleValue]);
-    pid_t targetPid=resolve(args[@"input_app_ref"]).processIdentifier;
-    BOOL covered=cuPointCovered(onScreen,ap,targetPid,ownPids);
-    BOOL inContainer=cuContainerContainsPoint(ap);
-    [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.agent-cursor" object:nil
-      userInfo:@{@"x":agentPointer[@"x"],@"y":agentPointer[@"y"],@"click":@([agentPointer[@"click"] boolValue] && (!covered || inContainer)),@"covered":@(covered),@"in_container":@(inContainer),@"pid":@(targetPid),@"glide_ms":@(glide)} deliverImmediately:YES];
-    if(glide>0) usleep((useconds_t)(glide*1000));
+  if(AXIsProcessTrusted() && [agentPointer isKindOfClass:NSDictionary.class] && [agentPointer[@"x"] isKindOfClass:NSNumber.class] && [agentPointer[@"y"] isKindOfClass:NSNumber.class]) {
+    NSArray *cuApps=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"net.codewhale.computer-use"];
+    if(cuApps.count) {
+      CGPoint ap=CGPointMake([agentPointer[@"x"] doubleValue],[agentPointer[@"y"] doubleValue]);
+      BOOL inContainer=cuContainerContainsPoint(ap);
+      pid_t targetPid=inputApp ? inputApp.processIdentifier : resolve(args[@"input_app_ref"]).processIdentifier;
+      double glide=inContainer ? 0 : MIN(MAX([agentPointer[@"glide_ms"] doubleValue],0),600);
+      BOOL covered=NO;
+      if(!inContainer) {
+        NSArray *ownPids=[cuApps valueForKey:@"processIdentifier"];
+        NSArray *onScreen=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+        covered=cuPointCovered(onScreen,ap,targetPid,ownPids);
+      }
+      NSMutableDictionary *cursorInfo=[@{@"x":agentPointer[@"x"],@"y":agentPointer[@"y"],@"click":@([agentPointer[@"click"] boolValue] && (!covered || inContainer)),@"covered":@(covered),@"in_container":@(inContainer),@"pid":@(targetPid),@"glide_ms":@(glide)} mutableCopy];
+      for(NSString *extraKey in @[@"clicks",@"kind",@"from_x",@"from_y",@"scroll_dx",@"scroll_dy"]) {
+        id extraVal=agentPointer[extraKey];
+        if([extraVal isKindOfClass:NSNumber.class] || [extraVal isKindOfClass:NSString.class]) cursorInfo[extraKey]=extraVal;
+      }
+      [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.agent-cursor" object:nil userInfo:cursorInfo deliverImmediately:YES];
+      if(!inContainer && glide>0) usleep((useconds_t)(glide*1000));
+    }
   }
   if(mutates) { cuCheckCancelled(); cuLockInput(); }
   if(!AXIsProcessTrusted()) @throw [NSException exceptionWithName:@"permission" reason:@"Accessibility permission is missing for Codewhale Computer Use (or the direct host)." userInfo:nil];
@@ -2852,7 +2979,7 @@ static NSMutableDictionary<NSNumber *, NSMutableDictionary *> *cuWatches;
 static CFMachPortRef cuFrontTap;
 static pid_t cuFrontTapPid;
 static double cuLookupUntil;
-static uint64_t cuEpoch, cuTailGen;
+static uint64_t cuEpoch, cuTailGen, cuTapTeardownGen, cuAwakeGen;
 static uint64_t cuReleased, cuMissed, cuReverted, cuRestored;
 static NSDictionary *cuLate;
 static uint32_t cuAwakeId;
@@ -2918,10 +3045,25 @@ static uint32_t cuFrontWindowOfPid(pid_t pid, NSArray *windows) {
   for(NSDictionary *w in windows ?: cuAgentWindows()) if([w[@"pid"] intValue] == pid && [w[@"layer"] intValue] == 0) return [w[@"window_id"] unsignedIntValue];
   return 0;
 }
-static BOOL cuTargetAboveFront(pid_t target, pid_t front) {
+static BOOL cuTargetAllWindowsParked(pid_t target, NSArray *windows) {
+  if(target <= 0 || !cuHasParkedWindowForPid(target)) return NO;
+  BOOL sawTarget = NO;
+  for(NSDictionary *w in windows) {
+    if([w[@"pid"] intValue] != target || [w[@"layer"] intValue] != 0) continue;
+    sawTarget = YES;
+    uint32_t wid = [w[@"window_id"] unsignedIntValue];
+    if(wid > 0 && cuIsWindowParkedForPid(wid, target)) continue;
+    NSDictionary *b = w[@"bounds"];
+    CGPoint center = CGPointMake([b[@"x"] doubleValue] + [b[@"w"] doubleValue] / 2.0,
+                                 [b[@"y"] doubleValue] + [b[@"h"] doubleValue] / 2.0);
+    if(!cuContainerContainsPoint(center)) return NO;
+  }
+  return sawTarget;
+}
+static BOOL cuTargetAboveFront(pid_t target, pid_t front, NSArray *windows) {
   if(target <= 0 || front <= 0 || target == front) return NO;
   BOOL targetFirst = NO;
-  for(NSDictionary *w in cuAgentWindows()) {
+  for(NSDictionary *w in windows ?: cuAgentWindows()) {
     if([w[@"layer"] intValue] != 0) continue;
     pid_t pid = [w[@"pid"] intValue];
     if(pid == front) return targetFirst;
@@ -2943,8 +3085,8 @@ static BOOL cuUserSwitchedRecently(void) {
   }
   return (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl)) != 0;
 }
-static BOOL cuRestoreFrontIfRaised(pid_t target, pid_t front) {
-  if(cuAgentFrontPid() != front || !cuTargetAboveFront(target, front)) return NO;
+static BOOL cuRestoreFrontIfRaised(pid_t target, pid_t front, NSArray *windows) {
+  if(cuAgentFrontPid() != front || !cuTargetAboveFront(target, front, windows)) return NO;
   AXUIElementRef app = AXUIElementCreateApplication(front);
   AXUIElementSetMessagingTimeout(app, 0.5);
   id window = attr(app, @"AXFocusedWindow");
@@ -3012,7 +3154,7 @@ static CGEventRef cuFrontTapCallback(CGEventTapProxy proxy, CGEventType type, CG
   pid_t target = (pid_t)thief, front = cuFrontTapPid;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
     cuWaitMenuWindow(target, 0.15);
-    cuRestoreFrontIfRaised(target, front);
+    cuRestoreFrontIfRaised(target, front, nil);
     BOOL released = cuReleaseTargetTheft();
     @synchronized(cuAgentLock) { if(released) cuReleased++; else cuMissed++; }
   });
@@ -3045,12 +3187,22 @@ static void cuRemoveTap(CFMachPortRef port) {
   CFRelease(port);
 }
 static BOOL cuEnsureTaps(pid_t front, pid_t target) {
-  if(cuFrontTapPid != front || !cuFrontTap) {
-    cuRemoveTap(cuFrontTap);
-    cuFrontTap = cuInstallTap(front, cuFrontTapCallback);
-    cuFrontTapPid = cuFrontTap ? front : 0;
+  CFMachPortRef existingFront = NULL;
+  pid_t existingPid = 0;
+  @synchronized(cuAgentLock) {
+    existingFront = cuFrontTap;
+    existingPid = cuFrontTapPid;
   }
-  if(!cuFrontTap) return NO;
+  if(existingPid != front || !existingFront) {
+    cuRemoveTap(existingFront);
+    CFMachPortRef installed = cuInstallTap(front, cuFrontTapCallback);
+    @synchronized(cuAgentLock) {
+      cuFrontTap = installed;
+      cuFrontTapPid = installed ? front : 0;
+    }
+    existingFront = installed;
+  }
+  if(!existingFront) return NO;
   BOOL have;
   @synchronized(cuAgentLock) { have = cuTargetTaps[@(target)] != nil; }
   if(!have) {
@@ -3060,10 +3212,15 @@ static BOOL cuEnsureTaps(pid_t front, pid_t target) {
   return YES;
 }
 static void cuScheduleTapTeardown(double delay) {
+  uint64_t gen;
+  @synchronized(cuAgentLock) { gen = ++cuTapTeardownGen; }
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     NSMutableArray *idle = [NSMutableArray array];
-    BOOL none;
+    BOOL none = NO;
+    CFMachPortRef frontToRemove = NULL;
+    double nextDelay = 0;
     @synchronized(cuAgentLock) {
+      if(cuTapTeardownGen != gen) return;
       double now = cuNow();
       for(NSNumber *pid in cuGuards.allKeys)
         if(!cuGuardLive(cuGuards[pid], now)) [cuGuards removeObjectForKey:pid];
@@ -3071,19 +3228,37 @@ static void cuScheduleTapTeardown(double delay) {
         if(now - [cuAgentActions[aid][@"at"] doubleValue] > 60.0) [cuAgentActions removeObjectForKey:aid];
       for(NSNumber *pid in cuTargetTaps.allKeys) if(!cuGuards[pid]) { [idle addObject:cuTargetTaps[pid]]; [cuTargetTaps removeObjectForKey:pid]; }
       none = cuGuards.count == 0;
+      if(none) {
+        frontToRemove = cuFrontTap;
+        cuFrontTap = NULL;
+        cuFrontTapPid = 0;
+      } else {
+        double maxLeft = 0;
+        for(NSDictionary *g in cuGuards.allValues) {
+          double leaseLeft = [g[@"leases"] intValue] > 0 ? (30.0 - (now - [g[@"armed_at"] doubleValue])) : 0;
+          double untilLeft = [g[@"until"] doubleValue] - now;
+          double left = fmax(leaseLeft, untilLeft);
+          if(left > maxLeft) maxLeft = left;
+        }
+        nextDelay = fmax(1.0, maxLeft + 0.5);
+      }
     }
     for(NSValue *v in idle) cuRemoveTap((CFMachPortRef)v.pointerValue);
-    if(none) { cuRemoveTap(cuFrontTap); cuFrontTap = NULL; cuFrontTapPid = 0; }
+    if(frontToRemove) cuRemoveTap(frontToRemove);
+    if(nextDelay > 0) cuScheduleTapTeardown(nextDelay);
   });
 }
 static void cuNoteActivity(double awake) {
   if(awake <= 0 || !cuPMCreate) return;
+  uint64_t gen;
   @synchronized(cuAgentLock) {
     cuAwakeUntil = cuNow() + awake;
+    gen = ++cuAwakeGen;
     if(!cuAwakeId) cuPMCreate(CFSTR("PreventUserIdleDisplaySleep"), 255, CFSTR("Codewhale Computer Use is working"), &cuAwakeId);
   }
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((awake + 1) * NSEC_PER_SEC)), cuAgentQ, ^{
     @synchronized(cuAgentLock) {
+      if(cuAwakeGen != gen) return;
       if(cuAwakeId && cuNow() >= cuAwakeUntil) { cuPMRelease(cuAwakeId); cuAwakeId = 0; }
     }
   });
@@ -3093,100 +3268,132 @@ static NSArray *cuNewWindows(NSSet *before, NSArray *now) {
   for(NSDictionary *w in now) if(![before containsObject:w[@"window_id"]]) [out addObject:w];
   return out;
 }
-static NSDictionary *cuAgentArm(NSDictionary *req) {
-  if(!cuAgentResolve()) return @{ @"ok": @NO, @"error": @"agent_unavailable" };
-  pid_t target = [req[@"target_pid"] intValue];
-  pid_t front = cuAgentFrontPid(), holder = cuAgentKeyFocusPid() ?: front;
-  NSArray *windows = cuAgentWindows();
-  NSMutableSet *ids = [NSMutableSet set];
-  for(NSDictionary *w in windows) [ids addObject:w[@"window_id"]];
-  NSString *aid = NSUUID.UUID.UUIDString;
-  BOOL guarded = NO;
-  uint64_t epoch;
-  NSArray *earlier;
-  @synchronized(cuAgentLock) {
-    epoch = cuEpoch;
-    earlier = cuLate && cuNow() - [cuLate[@"at"] doubleValue] < 10 ? cuLate[@"new_windows"] : @[];
-    cuLate = nil;
-    cuTailGen++;
-    if(target > 0) {
-      NSMutableDictionary *g = cuGuards[@(target)] ?: [@{ @"leases": @0 } mutableCopy];
-      g[@"leases"] = @([g[@"leases"] intValue] + 1);
-      g[@"until"] = @(cuNow() + 3.0);
-      g[@"armed_at"] = @(cuNow());
-      g[@"epoch"] = @(epoch);
-      cuGuards[@(target)] = g;
+static void cuAgentArm(NSDictionary *req, void (^reply)(NSDictionary *)) {
+  dispatch_async(cuAgentQ, ^{ @autoreleasepool {
+    if(!cuAgentResolve()) { reply(@{ @"ok": @NO, @"error": @"agent_unavailable" }); return; }
+    pid_t target = [req[@"target_pid"] intValue];
+    pid_t front = cuAgentFrontPid(), holder = cuAgentKeyFocusPid() ?: front;
+    NSArray *windows = cuAgentWindows();
+    NSMutableSet *ids = [NSMutableSet set];
+    for(NSDictionary *w in windows) [ids addObject:w[@"window_id"]];
+    NSString *aid = NSUUID.UUID.UUIDString;
+    __block BOOL guarded = NO;
+    uint64_t epoch;
+    NSArray *earlier;
+    BOOL tapsAlreadyReady = NO;
+    @synchronized(cuAgentLock) {
+      epoch = cuEpoch;
+      earlier = cuLate && cuNow() - [cuLate[@"at"] doubleValue] < 10 ? cuLate[@"new_windows"] : @[];
+      cuLate = nil;
+      cuTailGen++;
+      if(target > 0) {
+        NSMutableDictionary *g = cuGuards[@(target)] ?: [@{ @"leases": @0 } mutableCopy];
+        g[@"leases"] = @([g[@"leases"] intValue] + 1);
+        g[@"until"] = @(cuNow() + 3.0);
+        g[@"armed_at"] = @(cuNow());
+        g[@"epoch"] = @(epoch);
+        cuGuards[@(target)] = g;
+      }
+      tapsAlreadyReady = (cuFrontTap != NULL && cuFrontTapPid == front && cuTargetTaps[@(target)] != nil);
     }
-  }
-  if(target > 0 && front > 0 && holder == front && front != target && front != getpid() && cuStealFocus && cuReleaseFocus && cuMainConn)
-    guarded = cuEnsureTaps(front, target);
-  BOOL above = cuTargetAboveFront(target, front);
-  @synchronized(cuAgentLock) {
-    cuAgentActions[aid] = [@{ @"at": @(cuNow()), @"target": @(target), @"front": @(front), @"ids": ids, @"epoch": @(epoch), @"above": @(above), @"earlier": earlier ?: @[],
-                         @"released": @(cuReleased), @"missed": @(cuMissed), @"reverted": @(cuReverted), @"restored": @(cuRestored) } mutableCopy];
-  }
-  cuNoteActivity([req[@"awake_s"] doubleValue]);
-  cuScheduleTapTeardown(31.0);
-  return @{ @"ok": @YES, @"action": aid, @"front_pid": @(front), @"key_focus_pid": @(holder), @"key_focus_guard": @(guarded), @"screen_locked": @(cuScreenLocked()) };
+    if(target > 0 && front > 0 && holder == front && front != target && front != getpid() && cuStealFocus && cuReleaseFocus && cuMainConn) {
+      if(tapsAlreadyReady) {
+        guarded = YES;
+      } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+          guarded = cuEnsureTaps(front, target);
+        });
+      }
+    }
+    BOOL above = cuTargetAboveFront(target, front, windows);
+    @synchronized(cuAgentLock) {
+      cuAgentActions[aid] = [@{ @"at": @(cuNow()), @"target": @(target), @"front": @(front), @"ids": ids, @"epoch": @(epoch), @"above": @(above), @"earlier": earlier ?: @[],
+                           @"released": @(cuReleased), @"missed": @(cuMissed), @"reverted": @(cuReverted), @"restored": @(cuRestored) } mutableCopy];
+    }
+    cuNoteActivity([req[@"awake_s"] doubleValue]);
+    cuScheduleTapTeardown(31.0);
+    reply(@{ @"ok": @YES, @"action": aid, @"front_pid": @(front), @"key_focus_pid": @(holder), @"key_focus_guard": @(guarded), @"screen_locked": @(cuScreenLocked()) });
+  } });
 }
-static void cuWatchTick(NSNumber *key) {
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), cuAgentQ, ^{ @autoreleasepool {
+static void cuWatchTick(NSNumber *key, int64_t delayMs) {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), cuAgentQ, ^{ @autoreleasepool {
     NSMutableDictionary *w;
     uint64_t epoch, tailNow;
     @synchronized(cuAgentLock) { w = cuWatches[key]; epoch = cuEpoch; tailNow = cuTailGen; }
     if(!w) return;
+    double now = cuNow();
     pid_t target = key.intValue, front = [w[@"front"] intValue];
     BOOL live = [w[@"epoch"] unsignedLongLongValue] == epoch;
     if(live && [w[@"reverts"] intValue] < 3 && cuRevertActivation(target, front)) w[@"reverts"] = @([w[@"reverts"] intValue] + 1);
-    if(live && [w[@"order"] boolValue] && [w[@"restores"] intValue] < 3 && cuRestoreFrontIfRaised(target, front)) w[@"restores"] = @([w[@"restores"] intValue] + 1);
-    if([w[@"tail"] unsignedLongLongValue] == tailNow && cuNow() < [w[@"late_until"] doubleValue]) {
-      NSArray *fresh = cuNewWindows(w[@"ids"], cuAgentWindows());
-      if(fresh.count > [w[@"seen"] count]) {
-        w[@"seen"] = fresh;
-        @synchronized(cuAgentLock) { if(cuTailGen == [w[@"tail"] unsignedLongLongValue]) cuLate = @{ @"at": @(cuNow()), @"new_windows": fresh }; }
+    BOOL needOrder = live && [w[@"order"] boolValue] && [w[@"restores"] intValue] < 3 && ![w[@"all_parked"] boolValue];
+    BOOL needLate = [w[@"tail"] unsignedLongLongValue] == tailNow && now < [w[@"late_until"] doubleValue];
+    if((needOrder || needLate) && now - [w[@"last_win_scan"] doubleValue] >= 0.18) {
+      w[@"last_win_scan"] = @(now);
+      NSArray *windows = cuAgentWindows();
+      BOOL allParked = cuTargetAllWindowsParked(target, windows);
+      w[@"all_parked"] = @(allParked);
+      if(needOrder && !allParked && cuRestoreFrontIfRaised(target, front, windows)) {
+        w[@"restores"] = @([w[@"restores"] intValue] + 1);
+      }
+      if(needLate) {
+        NSArray *fresh = cuNewWindows(w[@"ids"], windows);
+        if(fresh.count > [w[@"seen"] count]) {
+          w[@"seen"] = fresh;
+          @synchronized(cuAgentLock) { if(cuTailGen == [w[@"tail"] unsignedLongLongValue]) cuLate = @{ @"at": @(now), @"new_windows": fresh }; }
+        }
       }
     }
-    BOOL more = live && cuNow() < [w[@"until"] doubleValue];
+    BOOL more = live && now < [w[@"until"] doubleValue];
     @synchronized(cuAgentLock) { if(!more && cuWatches[key] == w) [cuWatches removeObjectForKey:key]; }
-    if(more) cuWatchTick(key);
+    if(more) {
+      double elapsed = now - [w[@"started_at"] doubleValue];
+      int64_t nextMs = elapsed < 0.3 ? 50 : (elapsed < 1.0 ? 120 : 250);
+      cuWatchTick(key, nextMs);
+    }
   } });
 }
-static void cuWatchStart(pid_t target, pid_t front, NSSet *ids, uint64_t epoch, uint64_t tail, BOOL order, NSArray *seen) {
+static void cuWatchStart(pid_t target, pid_t front, NSSet *ids, uint64_t epoch, uint64_t tail, BOOL order, NSArray *seen, BOOL allParked) {
   NSNumber *key = @(target);
   BOOL running;
+  double now = cuNow();
   @synchronized(cuAgentLock) {
     NSMutableDictionary *w = cuWatches[key];
     running = w != nil && [w[@"epoch"] unsignedLongLongValue] == epoch;
     if(!running) { w = [@{ @"reverts": @0, @"restores": @0 } mutableCopy]; cuWatches[key] = w; }
     [w addEntriesFromDictionary:@{ @"front": @(front), @"ids": ids, @"epoch": @(epoch), @"tail": @(tail), @"order": @(order), @"seen": seen,
-                                   @"until": @(cuNow() + 2.5), @"late_until": @(cuNow() + 1.0) }];
+                                   @"started_at": @(now), @"last_win_scan": @(now), @"all_parked": @(allParked),
+                                   @"until": @(now + 2.5), @"late_until": @(now + 1.0) }];
   }
-  if(!running) cuWatchTick(key);
+  if(!running) cuWatchTick(key, 50);
 }
 static void cuAgentSettle(NSDictionary *req, void (^reply)(NSDictionary *)) {
   NSString *aid = req[@"action"];
-  NSMutableDictionary *a;
-  @synchronized(cuAgentLock) { a = cuAgentActions[aid]; if(a) [cuAgentActions removeObjectForKey:aid]; }
-  if(!a) { reply(@{ @"ok": @NO, @"error": @"unknown_action" }); return; }
   double report = req[@"report_ms"] ? [req[@"report_ms"] doubleValue] / 1000.0 : 0.3;
   dispatch_async(cuAgentQ, ^{ @autoreleasepool {
+    NSMutableDictionary *a;
+    @synchronized(cuAgentLock) { a = cuAgentActions[aid]; if(a) [cuAgentActions removeObjectForKey:aid]; }
+    if(!a) { reply(@{ @"ok": @NO, @"error": @"unknown_action" }); return; }
     pid_t target = req[@"target_pid"] ? [req[@"target_pid"] intValue] : [a[@"target"] intValue], front = [a[@"front"] intValue];
     NSSet *ids = a[@"ids"];
     uint64_t epoch = [a[@"epoch"] unsignedLongLongValue];
     BOOL order = ![a[@"above"] boolValue];
     double deadline = cuNow() + report;
     NSArray *fresh = @[];
+    NSArray *lastWindows = nil;
+    BOOL allParked = NO;
     pid_t nowFront = front;
     BOOL reverted = NO, restored = NO;
     do {
-      if(report > 0) usleep(25000);
+      if(report > 0) usleep(60000);
       uint64_t current;
       @synchronized(cuAgentLock) { current = cuEpoch; }
+      lastWindows = cuAgentWindows();
+      allParked = cuTargetAllWindowsParked(target, lastWindows);
       if(current == epoch) {
         if(!reverted) reverted = cuRevertActivation(target, front);
-        if(order && !restored) restored = cuRestoreFrontIfRaised(target, front);
+        if(order && !restored && !allParked) restored = cuRestoreFrontIfRaised(target, front, lastWindows);
       }
-      fresh = cuNewWindows(ids, cuAgentWindows());
+      fresh = cuNewWindows(ids, lastWindows);
       nowFront = cuAgentFrontPid();
       if(fresh.count) break;
     } while(cuNow() < deadline);
@@ -3210,7 +3417,7 @@ static void cuAgentSettle(NSDictionary *req, void (^reply)(NSDictionary *)) {
     reply(result);
     uint64_t tail;
     @synchronized(cuAgentLock) { tail = cuTailGen; }
-    cuWatchStart(target, front, ids, epoch, tail, order, fresh);
+    cuWatchStart(target, front, ids, epoch, tail, order, fresh, allParked);
     cuScheduleTapTeardown(4.0);
   } });
 }
@@ -3310,10 +3517,80 @@ static BOOL cuImageBlank(CGImageRef image) {
   CGContextRef ctx = CGBitmapContextCreate(px, side, side, 8, side * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
   CGColorSpaceRelease(rgb);
   if(!ctx) return NO;
+  CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
   CGContextDrawImage(ctx, CGRectMake(0, 0, side, side), image);
   CGContextRelease(ctx);
   for(size_t i = 3; i < sizeof px; i += 4) if(px[i]) return NO;
   return YES;
+}
+static void cuInspectImage(CGImageRef image, uint32_t wid, size_t maxDim, BOOL *outBlank, uint64_t *outHash) {
+  if(!image) {
+    if(outBlank) *outBlank = YES;
+    if(outHash) *outHash = 0;
+    return;
+  }
+  size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+  if(w < 1 || h < 1) {
+    if(outBlank) *outBlank = YES;
+    if(outHash) *outHash = 0;
+    return;
+  }
+  enum { side = 96 };
+  const size_t total = side * side * 4;
+  uint8_t *px = calloc(total, 1);
+  if(!px) {
+    if(outBlank) *outBlank = NO;
+    if(outHash) *outHash = 0;
+    return;
+  }
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(px, side, side, 8, side * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  CGColorSpaceRelease(rgb);
+  if(!ctx) {
+    free(px);
+    if(outBlank) *outBlank = NO;
+    if(outHash) *outHash = 0;
+    return;
+  }
+  CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+  CGContextDrawImage(ctx, CGRectMake(0, 0, side, side), image);
+  CGContextRelease(ctx);
+  BOOL blank = YES;
+  uint64_t hash = 14695981039346656037ULL;
+  const uint64_t prime = 1099511628211ULL;
+  uint64_t meta[4] = { (uint64_t)w, (uint64_t)h, (uint64_t)wid, (uint64_t)maxDim };
+  const uint8_t *mb = (const uint8_t *)meta;
+  for(size_t i = 0; i < sizeof meta; i++) {
+    hash ^= mb[i];
+    hash *= prime;
+  }
+  for(size_t i = 0; i < total; i += 4) {
+    if(px[i + 3]) blank = NO;
+    hash ^= px[i];     hash *= prime;
+    hash ^= px[i + 1]; hash *= prime;
+    hash ^= px[i + 2]; hash *= prime;
+    hash ^= px[i + 3]; hash *= prime;
+  }
+  free(px);
+  if(outBlank) *outBlank = blank;
+  if(outHash) *outHash = hash;
+}
+static CGImageRef cuCreateScaledImage(CGImageRef image, size_t maxDim) {
+  if(!image || maxDim < 256) return NULL;
+  size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+  if(!w || !h || (w <= maxDim && h <= maxDim)) return NULL;
+  double ratio = (double)maxDim / (double)(w > h ? w : h);
+  size_t nw = MAX((size_t)2, (size_t)llround((double)w * ratio));
+  size_t nh = MAX((size_t)2, (size_t)llround((double)h * ratio));
+  CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(NULL, nw, nh, 8, 0, rgb, (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst));
+  CGColorSpaceRelease(rgb);
+  if(!ctx) return NULL;
+  CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+  CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)nw, (CGFloat)nh), image);
+  CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+  CGContextRelease(ctx);
+  return scaled;
 }
 static CGImageRef cuHWCaptureWindow(uint32_t wid) {
   cuResolveCapture();
@@ -3372,6 +3649,11 @@ static void cuAgentCapture(NSDictionary *req, void (^reply)(NSDictionary *)) {
   uint32_t wid = [req[@"window_id"] unsignedIntValue];
   NSString *file = req[@"file"];
   BOOL png = [req[@"format"] isEqual:@"png"];
+  size_t maxDim = 0;
+  if([req[@"max_dimension"] isKindOfClass:NSNumber.class]) {
+    NSInteger rawMax = [req[@"max_dimension"] integerValue];
+    if(rawMax >= 256 && rawMax <= 8192) maxDim = (size_t)rawMax;
+  }
   if(!wid || ![file isKindOfClass:NSString.class] || !file.length) { reply(@{ @"ok": @NO, @"error": @"bad_args" }); return; }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
     NSString *revokeReason = nil;
@@ -3395,7 +3677,7 @@ static void cuAgentCapture(NSDictionary *req, void (^reply)(NSDictionary *)) {
         [tried addObject:@{ @"route": @"screencapturekit-stream", @"ok": @YES, @"reason": NSNull.null }];
       }
     }
-    NSArray *order = [onSpace isEqual:@NO] ? @[@"window-backing-store", @"screencapturekit"] : @[@"screencapturekit", @"window-backing-store"];
+    NSArray *order = @[@"window-backing-store", @"screencapturekit"];
     for(NSString *r in order) {
       if(image) break;
       NSString *why = nil;
@@ -3412,6 +3694,13 @@ static void cuAgentCapture(NSDictionary *req, void (^reply)(NSDictionary *)) {
       if(candidate) { image = candidate; route = r; break; }
     }
     if(!image) { reply(@{ @"ok": @NO, @"error": @"capture_failed", @"tried": tried, @"on_current_space": onSpace ?: NSNull.null }); return; }
+    if(maxDim >= 256) {
+      CGImageRef scaled = cuCreateScaledImage(image, maxDim);
+      if(scaled) {
+        CGImageRelease(image);
+        image = scaled;
+      }
+    }
     size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
     BOOL written = cuWriteImage(image, file, png);
     CGImageRelease(image);
@@ -3424,6 +3713,7 @@ static void cuAgentStreamFrame(NSDictionary *req, void (^reply)(NSDictionary *))
   NSInteger rawMax = [req[@"max_dimension"] integerValue];
   size_t maxDim = (rawMax >= 256 && rawMax <= 1280) ? (size_t)rawMax : 960;
   double quality = [req[@"quality"] isKindOfClass:NSNumber.class] ? fmax(0.35, fmin(0.9, [req[@"quality"] doubleValue])) : 0.68;
+  NSString *ifNoneMatch = ([req[@"if_none_match"] isKindOfClass:NSString.class] && [req[@"if_none_match"] length]) ? req[@"if_none_match"] : nil;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
     NSString *revokeReason = nil;
     if(cuResidentStreamIsRevoked(&revokeReason)) {
@@ -3436,24 +3726,93 @@ static void cuAgentStreamFrame(NSDictionary *req, void (^reply)(NSDictionary *))
     BOOL streamActive = cuResidentStreamActiveTarget(&streamWid, &streamPid);
     uint32_t wid = wantWid ? wantWid : streamWid;
     if(!wid) { reply(@{ @"ok": @NO, @"error": @"no_window" }); return; }
-    CGImageRef image = cuResidentStreamCopyFrame(wid);
+    NSString *streamHash = cuResidentStreamFrameHash(wid, maxDim);
+    if(ifNoneMatch && streamHash && [ifNoneMatch isEqualToString:streamHash]) {
+      pid_t winPid = (streamActive && streamWid == wid) ? streamPid : 0;
+      CGRect bounds = cuWindowBoundsByID(wid, &winPid);
+      CGDirectDisplayID vdisp = 0;
+      BOOL parked = cuContainerWindowParkedInfo(wid, &vdisp);
+      reply(@{
+        @"ok": @YES,
+        @"unchanged": @YES,
+        @"frame_hash": streamHash,
+        @"window_id": @(wid),
+        @"pid": @(winPid),
+        @"frame": CGRectIsEmpty(bounds) ? NSNull.null : cuRectDict(bounds),
+        @"parked": @(parked),
+        @"virtual_display_id": @(vdisp),
+        @"streaming": @(streamActive && streamWid == wid),
+        @"source": @"stream",
+      });
+      return;
+    }
+    uint64_t streamSeq = 0;
+    CGImageRef image = cuResidentStreamCopyFrameSeq(wid, &streamSeq);
     NSString *source = @"stream";
-    if(image && cuImageBlank(image)) { CGImageRelease(image); image = NULL; }
+    NSString *frameHash = nil;
+    if(image) {
+      if(cuImageBlank(image)) {
+        CGImageRelease(image);
+        image = NULL;
+      } else if(streamSeq > 0) {
+        frameHash = [NSString stringWithFormat:@"s%u-%llu-%zu", wid, (unsigned long long)streamSeq, maxDim];
+      }
+    }
     if(!image) {
       if(!CGPreflightScreenCaptureAccess()) { reply(@{ @"ok": @NO, @"error": @"screen_recording_missing" }); return; }
       source = @"backing-store";
       image = cuHWCaptureWindow(wid);
-      if(image && cuImageBlank(image)) { CGImageRelease(image); image = NULL; }
+      if(image) {
+        BOOL blank = YES;
+        uint64_t hval = 0;
+        cuInspectImage(image, wid, maxDim, &blank, &hval);
+        if(blank) {
+          CGImageRelease(image);
+          image = NULL;
+        } else {
+          frameHash = [NSString stringWithFormat:@"h%u-%zux%zu-%016llx", wid, CGImageGetWidth(image), CGImageGetHeight(image), (unsigned long long)hval];
+        }
+      }
     }
     if(!image) {
       source = @"sck";
       NSString *why = nil;
       if(@available(macOS 14.0, *)) image = cuSCKCaptureWindow(wid, &why);
-      if(image && cuImageBlank(image)) { CGImageRelease(image); image = NULL; }
+      if(image) {
+        BOOL blank = YES;
+        uint64_t hval = 0;
+        cuInspectImage(image, wid, maxDim, &blank, &hval);
+        if(blank) {
+          CGImageRelease(image);
+          image = NULL;
+        } else {
+          frameHash = [NSString stringWithFormat:@"h%u-%zux%zu-%016llx", wid, CGImageGetWidth(image), CGImageGetHeight(image), (unsigned long long)hval];
+        }
+      }
     }
     if(!image) {
       cuContainerPruneDead();
       reply(@{ @"ok": @NO, @"error": @"frame_unavailable" });
+      return;
+    }
+    if(ifNoneMatch && frameHash && [ifNoneMatch isEqualToString:frameHash]) {
+      CGImageRelease(image);
+      pid_t winPid = (streamActive && streamWid == wid) ? streamPid : 0;
+      CGRect bounds = cuWindowBoundsByID(wid, &winPid);
+      CGDirectDisplayID vdisp = 0;
+      BOOL parked = cuContainerWindowParkedInfo(wid, &vdisp);
+      reply(@{
+        @"ok": @YES,
+        @"unchanged": @YES,
+        @"frame_hash": frameHash,
+        @"window_id": @(wid),
+        @"pid": @(winPid),
+        @"frame": CGRectIsEmpty(bounds) ? NSNull.null : cuRectDict(bounds),
+        @"parked": @(parked),
+        @"virtual_display_id": @(vdisp),
+        @"streaming": @(streamActive && streamWid == wid),
+        @"source": source,
+      });
       return;
     }
     size_t pw = 0, ph = 0;
@@ -3467,6 +3826,8 @@ static void cuAgentStreamFrame(NSDictionary *req, void (^reply)(NSDictionary *))
     BOOL parked = cuContainerWindowParkedInfo(wid, &vdisp);
     reply(@{
       @"ok": @YES,
+      @"unchanged": @NO,
+      @"frame_hash": frameHash ?: @"",
       @"mime": @"image/jpeg",
       @"data": [jpeg base64EncodedStringWithOptions:0],
       @"pixels": @{ @"w": @(pw), @"h": @(ph) },
@@ -3549,7 +3910,7 @@ static void cuAgentHandle(NSDictionary *req) {
     else if([cmd isEqual:@"cancel"]) {
       @synchronized(cuAgentLock) { [cuCommandJobs[req[@"cancel_id"]] cancel]; }
       reply(@{@"ok":@YES});
-    } else if([cmd isEqual:@"arm"]) reply(cuAgentArm(req));
+    } else if([cmd isEqual:@"arm"]) cuAgentArm(req, reply);
     else if([cmd isEqual:@"settle"]) cuAgentSettle(req, reply);
     else if([cmd isEqual:@"wait_window"]) cuAgentWaitWindow(req, reply);
     else if([cmd isEqual:@"capture"]) cuAgentCapture(req, reply);

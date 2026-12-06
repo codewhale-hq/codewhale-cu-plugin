@@ -3,10 +3,66 @@
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 
+static NSColor *cuPreviewColor(uint8_t r, uint8_t g, uint8_t b, CGFloat a) {
+  return [NSColor colorWithSRGBRed:(CGFloat)r / 255.0 green:(CGFloat)g / 255.0 blue:(CGFloat)b / 255.0 alpha:a];
+}
+
+static CGImageRef cuCodewhaleCursorImage(void) {
+  static CGImageRef cached = NULL;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    const size_t pxSide = 64;
+    const CGFloat ptSide = 32.0;
+    const CGFloat pad = 5.0;
+    const CGFloat s = 0.20;
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, pxSide, pxSide, 8, pxSide * 4, rgb, (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst));
+    CGColorSpaceRelease(rgb);
+    if(!ctx) return;
+    CGContextScaleCTM(ctx, 2.0, 2.0);
+    CGContextTranslateCTM(ctx, 0, ptSide);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathMoveToPoint(path, NULL, pad, pad);
+    CGPathAddLineToPoint(path, NULL, pad + 90.0 * s, pad + 68.0 * s);
+    CGPathAddLineToPoint(path, NULL, pad + 48.0 * s, pad + 74.0 * s);
+    CGPathAddLineToPoint(path, NULL, pad + 29.0 * s, pad + 112.0 * s);
+    CGPathCloseSubpath(path);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSaveGState(ctx);
+    CGColorRef shadowColor = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.55);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, -1.0), 2.5, shadowColor);
+    CGColorRelease(shadowColor);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.96);
+    CGContextSetLineWidth(ctx, 3.4);
+    CGContextAddPath(ctx, path);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+    CGContextSetRGBFillColor(ctx, (CGFloat)0x69 / 255.0, (CGFloat)0xDA / 255.0, (CGFloat)0xE4 / 255.0, 1.0);
+    CGContextAddPath(ctx, path);
+    CGContextFillPath(ctx);
+    CGContextSetRGBStrokeColor(ctx, (CGFloat)0x14 / 255.0, (CGFloat)0x23 / 255.0, (CGFloat)0x3B / 255.0, 1.0);
+    CGContextSetLineWidth(ctx, 1.4);
+    CGContextAddPath(ctx, path);
+    CGContextStrokePath(ctx);
+    CGPathRelease(path);
+    cached = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+  });
+  return cached;
+}
+
 @interface CUContainerActionButton : NSButton
 @end
 @implementation CUContainerActionButton
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+@end
+
+@interface CUContainerHoverPillView : NSView
+@end
+@implementation CUContainerHoverPillView
+- (NSView *)hitTest:(NSPoint)point { return nil; }
 @end
 
 @interface CUContainerWindow : NSPanel
@@ -19,15 +75,26 @@
 @interface CUContainerVideoView : NSView
 @property(retain) CALayer *videoLayer;
 @property(retain) CALayer *overlayLayer;
-@property(retain) CAShapeLayer *cursorDot;
+@property(retain) CALayer *cursorLayer;
 @property(retain) NSTextField *placeholder;
+@property(retain) CUContainerHoverPillView *hoverPill;
+@property(retain) NSTextField *hoverPillLabel;
+@property(retain) NSTrackingArea *hoverTracking;
+@property(copy) NSString *hoverHint;
+@property(copy) void (^onClickZoom)(void);
 @property(assign) CGSize frameSize;
 @property(assign) CGFloat normX;
 @property(assign) CGFloat normY;
+@property(assign) CGPoint lastCursorPoint;
+@property(assign) NSPoint mouseDownPoint;
+@property(assign) BOOL mouseDownActive;
+@property(assign) BOOL hovering;
 @property(assign) BOOL hasCursor;
 @property(retain) NSTimer *cursorFade;
 - (void)presentSurface:(IOSurfaceRef)surface size:(CGSize)size;
 - (void)clearVideo;
+- (void)setHoverHintText:(NSString *)text;
+- (void)showCursorAtNormX:(CGFloat)nx normY:(CGFloat)ny click:(BOOL)click clicks:(NSInteger)clicks kind:(NSString *)kind hasFrom:(BOOL)hasFrom fromNormX:(CGFloat)fromNx fromNormY:(CGFloat)fromNy scrollDx:(double)scrollDx scrollDy:(double)scrollDy;
 - (void)showCursorAtNormX:(CGFloat)nx normY:(CGFloat)ny click:(BOOL)click;
 - (void)hideCursor;
 @end
@@ -37,7 +104,7 @@
   self = [super initWithFrame:frame];
   if(self) {
     self.wantsLayer = YES;
-    self.layer.backgroundColor = [NSColor colorWithSRGBRed:0.045 green:0.060 blue:0.095 alpha:1.0].CGColor;
+    self.layer.backgroundColor = cuPreviewColor(0x05, 0x07, 0x0B, 1.0).CGColor;
     self.videoLayer = [CALayer layer];
     self.videoLayer.contentsGravity = kCAGravityResizeAspect;
     self.videoLayer.masksToBounds = YES;
@@ -45,27 +112,103 @@
     self.overlayLayer = [CALayer layer];
     self.overlayLayer.masksToBounds = YES;
     [self.layer addSublayer:self.overlayLayer];
-    self.cursorDot = [CAShapeLayer layer];
-    self.cursorDot.bounds = CGRectMake(0, 0, 12, 12);
-    CGPathRef circle = CGPathCreateWithEllipseInRect(self.cursorDot.bounds, NULL);
-    self.cursorDot.path = circle;
-    CGPathRelease(circle);
-    self.cursorDot.fillColor = [NSColor colorWithSRGBRed:0x69/255.0 green:0xDA/255.0 blue:0xE4/255.0 alpha:0.95].CGColor;
-    self.cursorDot.strokeColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.95].CGColor;
-    self.cursorDot.lineWidth = 2.0;
-    self.cursorDot.opacity = 0;
-    [self.overlayLayer addSublayer:self.cursorDot];
+    self.cursorLayer = [CALayer layer];
+    self.cursorLayer.bounds = CGRectMake(0, 0, 32, 32);
+    self.cursorLayer.anchorPoint = CGPointMake(5.0 / 32.0, 1.0 - 5.0 / 32.0);
+    self.cursorLayer.contentsScale = 2.0;
+    self.cursorLayer.contents = (id)cuCodewhaleCursorImage();
+    self.cursorLayer.opacity = 0;
+    [self.overlayLayer addSublayer:self.cursorLayer];
     self.placeholder = [NSTextField labelWithString:@"Starting live container view…"];
     self.placeholder.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-    self.placeholder.textColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.55];
+    self.placeholder.textColor = cuPreviewColor(0xB2, 0xBF, 0xCD, 0.78);
     self.placeholder.alignment = NSTextAlignmentCenter;
     self.placeholder.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin | NSViewMaxYMargin;
     self.placeholder.frame = NSMakeRect(16, (NSHeight(frame) - 20) / 2, MAX(40, NSWidth(frame) - 32), 20);
     [self addSubview:self.placeholder];
+    self.hoverPill = [[[CUContainerHoverPillView alloc] initWithFrame:NSMakeRect(0, 10, 200, 26)] autorelease];
+    self.hoverPill.wantsLayer = YES;
+    self.hoverPill.layer.cornerRadius = 13;
+    self.hoverPill.layer.backgroundColor = cuPreviewColor(0x09, 0x0E, 0x19, 0.88).CGColor;
+    self.hoverPill.layer.borderWidth = 1.0;
+    self.hoverPill.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.16].CGColor;
+    self.hoverPill.layer.opacity = 0.0;
+    self.hoverPillLabel = [NSTextField labelWithString:@"Click to focus app"];
+    self.hoverPillLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    self.hoverPillLabel.textColor = cuPreviewColor(0xED, 0xF1, 0xF7, 1.0);
+    self.hoverPillLabel.alignment = NSTextAlignmentCenter;
+    self.hoverPillLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.hoverPill addSubview:self.hoverPillLabel];
+    [self addSubview:self.hoverPill];
     self.normX = -1;
     self.normY = -1;
   }
   return self;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)resetCursorRects {
+  [super resetCursorRects];
+  [self addCursorRect:self.bounds cursor:[NSCursor pointingHandCursor]];
+}
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  if(self.hoverTracking) [self removeTrackingArea:self.hoverTracking];
+  NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+  self.hoverTracking = [[[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil] autorelease];
+  [self addTrackingArea:self.hoverTracking];
+}
+- (void)layoutHoverPill {
+  if(!self.hoverPill || !self.hoverPillLabel) return;
+  [self.hoverPillLabel sizeToFit];
+  CGFloat maxW = MAX(80.0, NSWidth(self.bounds) - 24.0);
+  CGFloat pillW = MIN(maxW, MAX(120.0, NSWidth(self.hoverPillLabel.frame) + 24.0));
+  CGFloat pillH = 26.0;
+  self.hoverPill.frame = NSMakeRect(floor((NSWidth(self.bounds) - pillW) / 2.0), 10.0, pillW, pillH);
+  self.hoverPillLabel.frame = NSMakeRect(10.0, 5.0, MAX(20.0, pillW - 20.0), 16.0);
+}
+- (void)setHoverHintText:(NSString *)text {
+  NSString *next = text.length ? text : @"Click to focus app";
+  if([self.hoverHint isEqualToString:next]) return;
+  self.hoverHint = next;
+  self.hoverPillLabel.stringValue = next;
+  self.toolTip = next;
+  [self setAccessibilityLabel:next];
+  [self layoutHoverPill];
+}
+- (void)setHoverPillVisible:(BOOL)visible {
+  if(!self.hoverPill) return;
+  BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+  [CATransaction begin];
+  if(reduceMotion) {
+    [CATransaction setDisableActions:YES];
+  } else {
+    [CATransaction setAnimationDuration:0.14];
+  }
+  self.hoverPill.layer.opacity = visible ? 1.0f : 0.0f;
+  [CATransaction commit];
+}
+- (void)mouseEntered:(NSEvent *)event {
+  self.hovering = YES;
+  [self layoutHoverPill];
+  [self setHoverPillVisible:YES];
+}
+- (void)mouseExited:(NSEvent *)event {
+  self.hovering = NO;
+  self.mouseDownActive = NO;
+  [self setHoverPillVisible:NO];
+}
+- (void)mouseDown:(NSEvent *)event {
+  self.mouseDownPoint = [self convertPoint:event.locationInWindow fromView:nil];
+  self.mouseDownActive = YES;
+}
+- (void)mouseUp:(NSEvent *)event {
+  if(!self.mouseDownActive) return;
+  self.mouseDownActive = NO;
+  NSPoint up = [self convertPoint:event.locationInWindow fromView:nil];
+  if(hypot(up.x - self.mouseDownPoint.x, up.y - self.mouseDownPoint.y) > 4.0) return;
+  if(!NSPointInRect(up, self.bounds)) return;
+  if(self.onClickZoom) self.onClickZoom();
 }
 - (void)layout {
   [super layout];
@@ -74,7 +217,17 @@
   self.videoLayer.frame = self.bounds;
   self.overlayLayer.frame = self.bounds;
   [CATransaction commit];
-  if(self.hasCursor) [self positionCursorAnimated:NO click:NO];
+  [self layoutHoverPill];
+  if(self.hasCursor && self.window && self.window.isVisible) {
+    CGRect r = [self renderedContentRect];
+    CGPoint pt = CGPointMake(r.origin.x + self.normX * r.size.width, r.origin.y + (1.0 - self.normY) * r.size.height);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.cursorLayer.position = pt;
+    self.cursorLayer.opacity = 1.0f;
+    [CATransaction commit];
+    self.lastCursorPoint = pt;
+  }
 }
 - (CGRect)renderedContentRect {
   CGRect bounds = self.bounds;
@@ -92,7 +245,16 @@
   [CATransaction setDisableActions:YES];
   self.videoLayer.contents = (id)surface;
   [CATransaction commit];
-  if(self.hasCursor) [self positionCursorAnimated:NO click:NO];
+  if(self.hasCursor && self.window && self.window.isVisible) {
+    CGRect r = [self renderedContentRect];
+    CGPoint pt = CGPointMake(r.origin.x + self.normX * r.size.width, r.origin.y + (1.0 - self.normY) * r.size.height);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.cursorLayer.position = pt;
+    self.cursorLayer.opacity = 1.0f;
+    [CATransaction commit];
+    self.lastCursorPoint = pt;
+  }
 }
 - (void)clearVideo {
   [CATransaction begin];
@@ -103,49 +265,176 @@
   self.placeholder.hidden = NO;
   [self hideCursor];
 }
-- (void)positionCursorAnimated:(BOOL)animated click:(BOOL)click {
-  if(self.normX < 0 || self.normX > 1 || self.normY < 0 || self.normY > 1) return;
-  CGRect r = [self renderedContentRect];
-  CGPoint pt = CGPointMake(r.origin.x + self.normX * r.size.width, r.origin.y + (1.0 - self.normY) * r.size.height);
-  [CATransaction begin];
-  [CATransaction setDisableActions:!animated];
-  [CATransaction setAnimationDuration:animated ? 0.14 : 0.0];
-  self.cursorDot.position = pt;
-  self.cursorDot.opacity = 1.0;
-  [CATransaction commit];
-  if(click) {
-    CAShapeLayer *ring = [CAShapeLayer layer];
-    ring.bounds = CGRectMake(0, 0, 26, 26);
-    ring.position = pt;
-    CGPathRef p = CGPathCreateWithEllipseInRect(ring.bounds, NULL);
-    ring.path = p;
-    CGPathRelease(p);
-    ring.fillColor = [NSColor colorWithSRGBRed:0x69/255.0 green:0xDA/255.0 blue:0xE4/255.0 alpha:0.25].CGColor;
-    ring.strokeColor = [NSColor colorWithSRGBRed:0x69/255.0 green:0xDA/255.0 blue:0xE4/255.0 alpha:0.95].CGColor;
-    ring.lineWidth = 1.8;
-    ring.opacity = 0;
-    [self.overlayLayer insertSublayer:ring below:self.cursorDot];
-    CABasicAnimation *sc = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-    sc.fromValue = @0.35; sc.toValue = @1.35;
-    CABasicAnimation *op = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    op.fromValue = @0.9; op.toValue = @0.0;
-    CAAnimationGroup *grp = [CAAnimationGroup animation];
-    grp.animations = @[sc, op];
-    grp.duration = 0.38;
-    [CATransaction begin];
-    [CATransaction setCompletionBlock:^{ [ring removeFromSuperlayer]; }];
-    [ring addAnimation:grp forKey:@"pulse"];
-    [CATransaction commit];
+- (void)spawnClickRingAt:(CGPoint)pt color:(NSColor *)color delay:(CFTimeInterval)delay maxScale:(CGFloat)maxScale {
+  CAShapeLayer *ring = [CAShapeLayer layer];
+  ring.bounds = CGRectMake(0, 0, 26, 26);
+  ring.position = pt;
+  CGPathRef p = CGPathCreateWithEllipseInRect(ring.bounds, NULL);
+  ring.path = p;
+  CGPathRelease(p);
+  ring.fillColor = [color colorWithAlphaComponent:0.22].CGColor;
+  ring.strokeColor = [color colorWithAlphaComponent:0.95].CGColor;
+  ring.lineWidth = 1.8;
+  ring.opacity = 0;
+  [self.overlayLayer insertSublayer:ring below:self.cursorLayer];
+  CABasicAnimation *sc = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+  sc.fromValue = @0.35; sc.toValue = @(maxScale);
+  CABasicAnimation *op = [CABasicAnimation animationWithKeyPath:@"opacity"];
+  op.fromValue = @0.9; op.toValue = @0.0;
+  CAAnimationGroup *grp = [CAAnimationGroup animation];
+  grp.animations = @[sc, op];
+  grp.duration = 0.38;
+  grp.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+  if(delay > 0) {
+    grp.beginTime = CACurrentMediaTime() + delay;
+    grp.fillMode = kCAFillModeBackwards;
   }
+  [CATransaction begin];
+  [CATransaction setCompletionBlock:^{ [ring removeFromSuperlayer]; }];
+  [ring addAnimation:grp forKey:@"pulse"];
+  [CATransaction commit];
 }
-- (void)showCursorAtNormX:(CGFloat)nx normY:(CGFloat)ny click:(BOOL)click {
+- (void)spawnWakeFrom:(CGPoint)fromPt to:(CGPoint)toPt {
+  CAShapeLayer *wake = [CAShapeLayer layer];
+  CGMutablePathRef path = CGPathCreateMutable();
+  CGPathMoveToPoint(path, NULL, fromPt.x, fromPt.y);
+  CGPathAddLineToPoint(path, NULL, toPt.x, toPt.y);
+  wake.path = path;
+  CGPathRelease(path);
+  wake.strokeColor = cuPreviewColor(0x69, 0xDA, 0xE4, 0.5).CGColor;
+  wake.fillColor = nil;
+  wake.lineWidth = 2.0;
+  wake.lineCap = kCALineCapRound;
+  wake.opacity = 0;
+  [self.overlayLayer insertSublayer:wake below:self.cursorLayer];
+  CABasicAnimation *op = [CABasicAnimation animationWithKeyPath:@"opacity"];
+  op.fromValue = @0.55; op.toValue = @0.0;
+  op.duration = 0.26;
+  op.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+  [CATransaction begin];
+  [CATransaction setCompletionBlock:^{ [wake removeFromSuperlayer]; }];
+  [wake addAnimation:op forKey:@"wake"];
+  [CATransaction commit];
+}
+- (void)spawnDragPathFrom:(CGPoint)fromPt to:(CGPoint)toPt {
+  CAShapeLayer *drag = [CAShapeLayer layer];
+  CGMutablePathRef path = CGPathCreateMutable();
+  CGPathAddEllipseInRect(path, NULL, CGRectMake(fromPt.x - 3.5, fromPt.y - 3.5, 7.0, 7.0));
+  CGPathMoveToPoint(path, NULL, fromPt.x, fromPt.y);
+  CGPathAddLineToPoint(path, NULL, toPt.x, toPt.y);
+  drag.path = path;
+  CGPathRelease(path);
+  drag.strokeColor = cuPreviewColor(0x69, 0xDA, 0xE4, 0.85).CGColor;
+  drag.fillColor = cuPreviewColor(0x69, 0xDA, 0xE4, 0.35).CGColor;
+  drag.lineWidth = 1.8;
+  drag.lineDashPattern = @[@5, @4];
+  drag.lineCap = kCALineCapRound;
+  drag.opacity = 0;
+  [self.overlayLayer insertSublayer:drag below:self.cursorLayer];
+  CABasicAnimation *op = [CABasicAnimation animationWithKeyPath:@"opacity"];
+  op.fromValue = @0.85; op.toValue = @0.0;
+  op.duration = 0.9;
+  op.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+  [CATransaction begin];
+  [CATransaction setCompletionBlock:^{ [drag removeFromSuperlayer]; }];
+  [drag addAnimation:op forKey:@"drag"];
+  [CATransaction commit];
+}
+- (void)spawnScrollCueAt:(CGPoint)pt dx:(double)dx dy:(double)dy {
+  CAShapeLayer *chev = [CAShapeLayer layer];
+  chev.bounds = CGRectMake(0, 0, 16, 16);
+  chev.position = pt;
+  CGMutablePathRef p = CGPathCreateMutable();
+  CGFloat shiftX = 0, shiftY = 0;
+  if(fabs(dx) > fabs(dy)) {
+    if(dx > 0) {
+      CGPathMoveToPoint(p, NULL, 5, 3); CGPathAddLineToPoint(p, NULL, 11, 8); CGPathAddLineToPoint(p, NULL, 5, 13);
+      shiftX = 10.0;
+    } else {
+      CGPathMoveToPoint(p, NULL, 11, 3); CGPathAddLineToPoint(p, NULL, 5, 8); CGPathAddLineToPoint(p, NULL, 11, 13);
+      shiftX = -10.0;
+    }
+  } else {
+    if(dy > 0) {
+      CGPathMoveToPoint(p, NULL, 3, 5); CGPathAddLineToPoint(p, NULL, 8, 11); CGPathAddLineToPoint(p, NULL, 13, 5);
+      shiftY = 10.0;
+    } else {
+      CGPathMoveToPoint(p, NULL, 3, 11); CGPathAddLineToPoint(p, NULL, 8, 5); CGPathAddLineToPoint(p, NULL, 13, 11);
+      shiftY = -10.0;
+    }
+  }
+  chev.path = p;
+  CGPathRelease(p);
+  chev.strokeColor = cuPreviewColor(0x69, 0xDA, 0xE4, 0.95).CGColor;
+  chev.fillColor = nil;
+  chev.lineWidth = 2.0;
+  chev.lineCap = kCALineCapRound;
+  chev.lineJoin = kCALineJoinRound;
+  chev.opacity = 0;
+  [self.overlayLayer insertSublayer:chev below:self.cursorLayer];
+  CABasicAnimation *mv = [CABasicAnimation animationWithKeyPath:@"position"];
+  mv.fromValue = [NSValue valueWithPoint:NSMakePoint(pt.x, pt.y)];
+  mv.toValue = [NSValue valueWithPoint:NSMakePoint(pt.x + shiftX, pt.y + shiftY)];
+  CABasicAnimation *op = [CABasicAnimation animationWithKeyPath:@"opacity"];
+  op.fromValue = @0.9; op.toValue = @0.0;
+  CAAnimationGroup *grp = [CAAnimationGroup animation];
+  grp.animations = @[mv, op];
+  grp.duration = 0.42;
+  grp.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+  [CATransaction begin];
+  [CATransaction setCompletionBlock:^{ [chev removeFromSuperlayer]; }];
+  [chev addAnimation:grp forKey:@"scroll"];
+  [CATransaction commit];
+}
+- (void)showCursorAtNormX:(CGFloat)nx normY:(CGFloat)ny click:(BOOL)click clicks:(NSInteger)clicks kind:(NSString *)kind hasFrom:(BOOL)hasFrom fromNormX:(CGFloat)fromNx fromNormY:(CGFloat)fromNy scrollDx:(double)scrollDx scrollDy:(double)scrollDy {
+  if(!self.window || !self.window.isVisible) return;
+  if(nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
   BOOL wasVisible = self.hasCursor;
+  CGPoint prevPt = self.lastCursorPoint;
   self.normX = nx;
   self.normY = ny;
   self.hasCursor = YES;
-  [self positionCursorAnimated:wasVisible click:click];
+  CGRect r = [self renderedContentRect];
+  CGPoint pt = CGPointMake(r.origin.x + nx * r.size.width, r.origin.y + (1.0 - ny) * r.size.height);
+  self.lastCursorPoint = pt;
+  BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+  BOOL animate = !reduceMotion && wasVisible;
+  [CATransaction begin];
+  [CATransaction setDisableActions:!animate];
+  if(animate) {
+    [CATransaction setAnimationDuration:0.18];
+    [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f]];
+  }
+  self.cursorLayer.position = pt;
+  self.cursorLayer.opacity = 1.0f;
+  [CATransaction commit];
+  if(!reduceMotion) {
+    if(wasVisible && hypot(pt.x - prevPt.x, pt.y - prevPt.y) > 18.0) {
+      [self spawnWakeFrom:prevPt to:pt];
+    }
+    if(hasFrom) {
+      CGPoint fromPt = CGPointMake(r.origin.x + fromNx * r.size.width, r.origin.y + (1.0 - fromNy) * r.size.height);
+      if(hypot(pt.x - fromPt.x, pt.y - fromPt.y) > 6.0) [self spawnDragPathFrom:fromPt to:pt];
+    }
+    if(scrollDx != 0 || scrollDy != 0 || [kind isEqualToString:@"scroll"]) {
+      [self spawnScrollCueAt:pt dx:scrollDx dy:scrollDy];
+    }
+    NSInteger effectiveClicks = clicks > 0 ? clicks : (click ? 1 : 0);
+    if([kind isEqualToString:@"double_click"] && effectiveClicks < 2) effectiveClicks = 2;
+    if(effectiveClicks >= 1) {
+      BOOL isRight = [kind isEqualToString:@"right_click"] || [kind isEqualToString:@"context"];
+      NSColor *ringColor = isRight ? cuPreviewColor(0xF0, 0xBE, 0x82, 1.0) : cuPreviewColor(0x69, 0xDA, 0xE4, 1.0);
+      [self spawnClickRingAt:pt color:ringColor delay:0.0 maxScale:1.4];
+      if(effectiveClicks >= 2) {
+        [self spawnClickRingAt:pt color:ringColor delay:0.11 maxScale:1.65];
+      }
+    }
+  }
   [self.cursorFade invalidate];
   self.cursorFade = [NSTimer scheduledTimerWithTimeInterval:6.0 target:self selector:@selector(hideCursorTimer:) userInfo:nil repeats:NO];
+}
+- (void)showCursorAtNormX:(CGFloat)nx normY:(CGFloat)ny click:(BOOL)click {
+  [self showCursorAtNormX:nx normY:ny click:click clicks:(click ? 1 : 0) kind:nil hasFrom:NO fromNormX:0 fromNormY:0 scrollDx:0 scrollDy:0];
 }
 - (void)hideCursorTimer:(NSTimer *)timer {
   self.cursorFade = nil;
@@ -155,14 +444,22 @@
   [self.cursorFade invalidate];
   self.cursorFade = nil;
   self.hasCursor = NO;
-  self.cursorDot.opacity = 0;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  self.cursorLayer.opacity = 0;
+  [CATransaction commit];
 }
 - (void)dealloc {
   [self.cursorFade invalidate];
   [_cursorFade release];
+  [_hoverTracking release];
+  [_hoverPill release];
+  [_hoverPillLabel release];
+  [_hoverHint release];
+  [_onClickZoom release];
   [_videoLayer release];
   [_overlayLayer release];
-  [_cursorDot release];
+  [_cursorLayer release];
   [_placeholder release];
   [super dealloc];
 }
@@ -172,8 +469,12 @@ API_AVAILABLE(macos(14.0))
 @interface CUContainerPreviewController : NSObject <SCStreamOutput, SCStreamDelegate, NSWindowDelegate>
 @property(retain) CUContainerWindow *panel;
 @property(retain) NSView *headerBar;
+@property(retain) NSView *headerTopHighlight;
+@property(retain) NSView *headerBottomBorder;
+@property(retain) NSImageView *brandIconView;
 @property(retain) NSView *statusDot;
 @property(retain) NSTextField *titleLabel;
+@property(retain) NSTextField *subtitleLabel;
 @property(retain) CUContainerActionButton *returnButton;
 @property(retain) CUContainerActionButton *pauseButton;
 @property(retain) CUContainerActionButton *stopButton;
@@ -183,6 +484,7 @@ API_AVAILABLE(macos(14.0))
 @property(retain) SCStreamConfiguration *streamConfig;
 @property(assign) dispatch_queue_t sampleQueue;
 @property(retain) NSDictionary *state;
+@property(retain) NSDictionary *renderedHeader;
 @property(retain) NSDictionary *session;
 @property(copy) NSString *dismissedSessionId;
 @property(retain) NSMutableSet *revokedSessionIds;
@@ -311,21 +613,23 @@ API_AVAILABLE(macos(14.0))
   CUContainerActionButton *btn = [[[CUContainerActionButton alloc] initWithFrame:NSMakeRect(0, 0, 26, 24)] autorelease];
   btn.bordered = NO;
   btn.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tip];
-  btn.contentTintColor = tint ?: [NSColor colorWithCalibratedWhite:0.92 alpha:0.9];
+  btn.contentTintColor = tint ?: cuPreviewColor(0xED, 0xF1, 0xF7, 0.92);
   btn.toolTip = tip;
   btn.accessibilityLabel = tip;
   btn.target = self;
   btn.action = action;
   btn.wantsLayer = YES;
-  btn.layer.cornerRadius = 6;
-  btn.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.08].CGColor;
+  btn.layer.cornerRadius = 7;
+  btn.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.06].CGColor;
+  btn.layer.borderWidth = 1.0;
+  btn.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.10].CGColor;
   return btn;
 }
 - (void)buildPanel {
   NSScreen *screen = cuPhysicalScreen(nil, [self currentVirtualDisplayId]);
   NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
   CGFloat w = MIN(460, MAX(320, NSWidth(visible) - 32));
-  CGFloat h = MIN(312, MAX(220, NSHeight(visible) - 32));
+  CGFloat h = MIN(316, MAX(224, NSHeight(visible) - 32));
   NSRect frame = NSMakeRect(NSMaxX(visible) - w - 16, NSMinY(visible) + 16, w, h);
   self.panel = [[[CUContainerWindow alloc] initWithContentRect:frame
                                                      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskResizable
@@ -351,56 +655,108 @@ API_AVAILABLE(macos(14.0))
   root.wantsLayer = YES;
   root.layer.cornerRadius = 14;
   root.layer.masksToBounds = YES;
-  root.layer.backgroundColor = [NSColor colorWithSRGBRed:0.055 green:0.075 blue:0.115 alpha:0.96].CGColor;
-  root.layer.borderWidth = 1.5;
-  root.layer.borderColor = [NSColor.systemPurpleColor colorWithAlphaComponent:0.82].CGColor;
+  root.layer.backgroundColor = cuPreviewColor(0x09, 0x0E, 0x19, 0.98).CGColor;
+  root.layer.borderWidth = 1.0;
+  root.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor;
   self.panel.contentView = root;
 
-  CGFloat barH = 36;
+  CGFloat barH = 40;
   self.headerBar = [[[NSView alloc] initWithFrame:NSMakeRect(0, h - barH, w, barH)] autorelease];
   self.headerBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
   self.headerBar.wantsLayer = YES;
-  self.headerBar.layer.backgroundColor = [NSColor colorWithSRGBRed:0.09 green:0.11 blue:0.17 alpha:0.95].CGColor;
+  self.headerBar.layer.backgroundColor = cuPreviewColor(0x0D, 0x14, 0x22, 0.98).CGColor;
   [root addSubview:self.headerBar];
 
-  self.statusDot = [[[NSView alloc] initWithFrame:NSMakeRect(12, 14, 8, 8)] autorelease];
+  self.headerTopHighlight = [[[NSView alloc] initWithFrame:NSMakeRect(0, barH - 1, w, 1)] autorelease];
+  self.headerTopHighlight.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  self.headerTopHighlight.wantsLayer = YES;
+  self.headerTopHighlight.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.16].CGColor;
+  [self.headerBar addSubview:self.headerTopHighlight];
+
+  self.headerBottomBorder = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, 1)] autorelease];
+  self.headerBottomBorder.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+  self.headerBottomBorder.wantsLayer = YES;
+  self.headerBottomBorder.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.08].CGColor;
+  [self.headerBar addSubview:self.headerBottomBorder];
+
+  NSImage *brandImg = nil;
+  NSString *appIconPath = [NSBundle.mainBundle pathForResource:@"AppIcon" ofType:@"icns"];
+  if(appIconPath.length) brandImg = [[[NSImage alloc] initWithContentsOfFile:appIconPath] autorelease];
+  if(!brandImg) {
+    NSString *menuIconPath = [NSBundle.mainBundle pathForResource:@"MenuBarIcon" ofType:@"png"];
+    if(menuIconPath.length) brandImg = [[[NSImage alloc] initWithContentsOfFile:menuIconPath] autorelease];
+  }
+  if(!brandImg) brandImg = NSApp.applicationIconImage;
+  self.brandIconView = [[[NSImageView alloc] initWithFrame:NSMakeRect(10, 12, 16, 16)] autorelease];
+  self.brandIconView.imageScaling = NSImageScaleProportionallyUpOrDown;
+  self.brandIconView.image = brandImg;
+  [self.headerBar addSubview:self.brandIconView];
+
+  self.statusDot = [[[NSView alloc] initWithFrame:NSMakeRect(32, 17, 7, 7)] autorelease];
   self.statusDot.wantsLayer = YES;
-  self.statusDot.layer.cornerRadius = 4;
-  self.statusDot.layer.backgroundColor = NSColor.systemPurpleColor.CGColor;
+  self.statusDot.layer.cornerRadius = 3.5;
+  self.statusDot.layer.backgroundColor = cuPreviewColor(0x7F, 0xDF, 0xC8, 1.0).CGColor;
   [self.headerBar addSubview:self.statusDot];
 
-  self.titleLabel = [NSTextField labelWithString:@"Codewhale Container"];
+  self.titleLabel = [NSTextField labelWithString:@"Codewhale"];
   self.titleLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
-  self.titleLabel.textColor = [NSColor colorWithCalibratedWhite:0.96 alpha:1.0];
+  self.titleLabel.textColor = cuPreviewColor(0xED, 0xF1, 0xF7, 1.0);
   self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-  self.titleLabel.frame = NSMakeRect(26, 9, MAX(80, w - 160), 18);
+  self.titleLabel.frame = NSMakeRect(45, 20, MAX(60, w - 220), 15);
   self.titleLabel.autoresizingMask = NSViewWidthSizable;
   [self.headerBar addSubview:self.titleLabel];
 
-  self.hideButton = [self headerButtonWithSymbol:@"xmark" tip:@"Hide container preview" tint:[NSColor colorWithCalibratedWhite:0.82 alpha:0.9] action:@selector(hidePressed:)];
-  self.hideButton.frame = NSMakeRect(w - 34, 6, 26, 24);
+  self.subtitleLabel = [NSTextField labelWithString:@"Isolated"];
+  self.subtitleLabel.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+  self.subtitleLabel.textColor = cuPreviewColor(0x7F, 0xDF, 0xC8, 0.95);
+  self.subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+  self.subtitleLabel.frame = NSMakeRect(45, 5, MAX(60, w - 220), 14);
+  self.subtitleLabel.autoresizingMask = NSViewWidthSizable;
+  [self.headerBar addSubview:self.subtitleLabel];
+
+  self.hideButton = [self headerButtonWithSymbol:@"chevron.down" tip:@"Hide mini view (agent keeps running)" tint:cuPreviewColor(0xB2, 0xBF, 0xCD, 0.92) action:@selector(hidePressed:)];
+  self.hideButton.frame = NSMakeRect(w - 34, 8, 26, 24);
   self.hideButton.autoresizingMask = NSViewMinXMargin;
   [self.headerBar addSubview:self.hideButton];
 
-  self.stopButton = [self headerButtonWithSymbol:@"stop.fill" tip:@"Stop computer use" tint:[NSColor systemRedColor] action:@selector(stopPressed:)];
-  self.stopButton.frame = NSMakeRect(w - 64, 6, 26, 24);
+  self.stopButton = [[[CUContainerActionButton alloc] initWithFrame:NSMakeRect(w - 102, 8, 62, 24)] autorelease];
+  self.stopButton.bordered = NO;
+  self.stopButton.image = [NSImage imageWithSystemSymbolName:@"stop.fill" accessibilityDescription:@"Stop computer use"];
+  self.stopButton.imagePosition = NSImageLeft;
+  self.stopButton.imageHugsTitle = YES;
+  self.stopButton.contentTintColor = cuPreviewColor(0xF4, 0xA8, 0xA0, 1.0);
+  self.stopButton.attributedTitle = [[[NSAttributedString alloc] initWithString:@" Stop" attributes:@{
+    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+    NSForegroundColorAttributeName: cuPreviewColor(0xF4, 0xA8, 0xA0, 1.0),
+  }] autorelease];
+  self.stopButton.toolTip = @"Stop computer use";
+  self.stopButton.accessibilityLabel = @"Stop computer use";
+  self.stopButton.target = self;
+  self.stopButton.action = @selector(stopPressed:);
+  self.stopButton.wantsLayer = YES;
+  self.stopButton.layer.cornerRadius = 12;
+  self.stopButton.layer.backgroundColor = cuPreviewColor(0xF4, 0xA8, 0xA0, 0.16).CGColor;
+  self.stopButton.layer.borderWidth = 1.0;
+  self.stopButton.layer.borderColor = cuPreviewColor(0xF4, 0xA8, 0xA0, 0.45).CGColor;
   self.stopButton.autoresizingMask = NSViewMinXMargin;
   [self.headerBar addSubview:self.stopButton];
 
-  self.pauseButton = [self headerButtonWithSymbol:@"pause.fill" tip:@"Pause computer use" tint:[NSColor colorWithCalibratedWhite:0.92 alpha:0.95] action:@selector(pausePressed:)];
-  self.pauseButton.frame = NSMakeRect(w - 94, 6, 26, 24);
+  self.pauseButton = [self headerButtonWithSymbol:@"pause.fill" tip:@"Pause computer use" tint:cuPreviewColor(0xED, 0xF1, 0xF7, 0.95) action:@selector(pausePressed:)];
+  self.pauseButton.frame = NSMakeRect(w - 134, 8, 26, 24);
   self.pauseButton.autoresizingMask = NSViewMinXMargin;
   [self.headerBar addSubview:self.pauseButton];
 
-  self.returnButton = [self headerButtonWithSymbol:@"macwindow.on.rectangle" tip:@"Return window to main screen" tint:[NSColor colorWithSRGBRed:0x69/255.0 green:0xDA/255.0 blue:0xE4/255.0 alpha:1.0] action:@selector(returnWindowPressed:)];
-  self.returnButton.frame = NSMakeRect(w - 124, 6, 26, 24);
+  self.returnButton = [self headerButtonWithSymbol:@"arrow.up.left.and.arrow.down.right" tip:@"Open app on your screen" tint:cuPreviewColor(0x7F, 0xDF, 0xC8, 1.0) action:@selector(returnWindowPressed:)];
+  self.returnButton.frame = NSMakeRect(w - 166, 8, 26, 24);
   self.returnButton.autoresizingMask = NSViewMinXMargin;
-  self.returnButton.hidden = YES;
   [self.headerBar addSubview:self.returnButton];
 
   self.videoView = [[[CUContainerVideoView alloc] initWithFrame:NSMakeRect(0, 0, w, h - barH)] autorelease];
   self.videoView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  __block CUContainerPreviewController *weakSelf = self;
+  self.videoView.onClickZoom = ^{ [weakSelf focusCurrentSession]; };
   [root addSubview:self.videoView];
+  self.renderedHeader = nil;
 }
 - (void)stopStream {
   [self.retryTimer invalidate];
@@ -787,19 +1143,33 @@ API_AVAILABLE(macos(14.0))
   BOOL paused = [state[@"mode"] isEqual:@"paused"];
   BOOL parked = cuNumberBool(target[@"parked"]);
   BOOL pending = cuNumberBool(state[@"cleanupPending"]);
-  self.titleLabel.stringValue = paused
-    ? [name stringByAppendingString:@" · Paused"]
-    : parked
-      ? [name stringByAppendingString:@" · Container"]
-      : [name stringByAppendingString:@" · Shared window"];
-  self.statusDot.layer.backgroundColor = paused ? NSColor.systemOrangeColor.CGColor : NSColor.systemPurpleColor.CGColor;
-  self.panel.contentView.layer.borderColor = [(paused ? NSColor.systemOrangeColor : NSColor.systemPurpleColor) colorWithAlphaComponent:0.82].CGColor;
-  self.returnButton.hidden = !parked;
-  self.returnButton.enabled = !pending;
-  self.pauseButton.enabled = !pending;
-  self.stopButton.enabled = !pending;
-  self.pauseButton.image = [NSImage imageWithSystemSymbolName:(paused ? @"play.fill" : @"pause.fill") accessibilityDescription:(paused ? @"Resume computer use" : @"Pause computer use")];
-  self.pauseButton.toolTip = paused ? @"Resume computer use" : @"Pause computer use";
+  NSDictionary *headerKey = @{ @"name": name, @"paused": @(paused), @"parked": @(parked), @"pending": @(pending) };
+  if(![self.renderedHeader isEqual:headerKey]) {
+    self.renderedHeader = headerKey;
+    self.titleLabel.stringValue = name;
+    self.subtitleLabel.stringValue = paused ? @"Paused" : (parked ? @"Isolated" : @"On screen");
+    self.subtitleLabel.textColor = paused ? cuPreviewColor(0xF0, 0xBE, 0x82, 0.95) : (parked ? cuPreviewColor(0x7F, 0xDF, 0xC8, 0.95) : cuPreviewColor(0xB2, 0xBF, 0xCD, 0.95));
+    self.statusDot.layer.backgroundColor = (paused ? cuPreviewColor(0xF0, 0xBE, 0x82, 1.0) : cuPreviewColor(0x7F, 0xDF, 0xC8, 1.0)).CGColor;
+    self.panel.contentView.layer.borderColor = (paused ? cuPreviewColor(0xF0, 0xBE, 0x82, 0.42) : [NSColor colorWithCalibratedWhite:1.0 alpha:0.14]).CGColor;
+    self.returnButton.hidden = NO;
+    self.returnButton.enabled = !pending;
+    NSString *toggleTip = parked ? [NSString stringWithFormat:@"Open %@ on your screen", name] : [NSString stringWithFormat:@"Return %@ to container", name];
+    NSImage *toggleImg = parked
+      ? [NSImage imageWithSystemSymbolName:@"arrow.up.left.and.arrow.down.right" accessibilityDescription:toggleTip]
+      : ([NSImage imageWithSystemSymbolName:@"pip.enter" accessibilityDescription:toggleTip] ?: [NSImage imageWithSystemSymbolName:@"arrow.down.right.and.arrow.up.left" accessibilityDescription:toggleTip]);
+    self.returnButton.image = toggleImg;
+    self.returnButton.contentTintColor = parked ? cuPreviewColor(0x7F, 0xDF, 0xC8, 1.0) : cuPreviewColor(0x94, 0xBE, 0xFF, 1.0);
+    self.returnButton.toolTip = toggleTip;
+    self.returnButton.accessibilityLabel = toggleTip;
+    self.pauseButton.enabled = !pending;
+    self.stopButton.enabled = !pending;
+    self.pauseButton.image = [NSImage imageWithSystemSymbolName:(paused ? @"play.fill" : @"pause.fill") accessibilityDescription:(paused ? @"Resume computer use" : @"Pause computer use")];
+    self.pauseButton.toolTip = paused ? @"Resume computer use" : @"Pause computer use";
+    self.pauseButton.accessibilityLabel = paused ? @"Resume computer use" : @"Pause computer use";
+    [self.videoView setHoverHintText:parked
+      ? [NSString stringWithFormat:@"Click to open %@ on your screen", name]
+      : [NSString stringWithFormat:@"Click to focus %@", name]];
+  }
   pid_t pid = cuNumberInt(target[@"pid"]);
   uint32_t wantWid = cuNumberUInt32(target[@"windowId"]);
   CGDirectDisplayID wantDisp = cuNumberUInt32(target[@"virtualDisplayId"]);
@@ -844,7 +1214,21 @@ API_AVAILABLE(macos(14.0))
   if(x < f.origin.x || x > CGRectGetMaxX(f) || y < f.origin.y || y > CGRectGetMaxY(f)) return;
   CGFloat nx = (x - f.origin.x) / f.size.width;
   CGFloat ny = (y - f.origin.y) / f.size.height;
-  [self.videoView showCursorAtNormX:nx normY:ny click:cuNumberBool(data[@"click"])];
+  BOOL hasFrom = NO;
+  CGFloat fromNx = 0, fromNy = 0;
+  if([data[@"from_x"] isKindOfClass:NSNumber.class] && [data[@"from_y"] isKindOfClass:NSNumber.class]) {
+    double fx = [data[@"from_x"] doubleValue], fy = [data[@"from_y"] doubleValue];
+    if(isfinite(fx) && isfinite(fy)) {
+      fromNx = MIN(1.0, MAX(0.0, (fx - f.origin.x) / f.size.width));
+      fromNy = MIN(1.0, MAX(0.0, (fy - f.origin.y) / f.size.height));
+      hasFrom = YES;
+    }
+  }
+  NSInteger clicks = [data[@"clicks"] isKindOfClass:NSNumber.class] ? [data[@"clicks"] integerValue] : (cuNumberBool(data[@"click"]) ? 1 : 0);
+  NSString *kind = [data[@"kind"] isKindOfClass:NSString.class] ? data[@"kind"] : nil;
+  double scrollDx = cuNumberDouble(data[@"scroll_dx"], 0.0);
+  double scrollDy = cuNumberDouble(data[@"scroll_dy"], 0.0);
+  [self.videoView showCursorAtNormX:nx normY:ny click:cuNumberBool(data[@"click"]) clicks:clicks kind:kind hasFrom:hasFrom fromNormX:fromNx fromNormY:fromNy scrollDx:scrollDx scrollDy:scrollDy];
 }
 - (void)showContainer {
   self.userHidden = NO;
@@ -861,6 +1245,7 @@ API_AVAILABLE(macos(14.0))
 - (void)hideContainer {
   self.userHidden = YES;
   if([self.session[@"sessionId"] isKindOfClass:NSString.class]) self.dismissedSessionId = self.session[@"sessionId"];
+  [self.videoView hideCursor];
   [self.panel orderOut:nil];
   [self setPanelVisibleAtomic:NO];
   [self syncStreamConfiguration];
@@ -875,18 +1260,27 @@ API_AVAILABLE(macos(14.0))
     cuSendJSON(@{ @"command": @"stop_session", @"sessionId": sid, @"reason": @"user_clicked_stop" });
   } else cuSend(@"stop");
 }
+- (void)focusCurrentSession {
+  NSString *sid = [self.session[@"sessionId"] isKindOfClass:NSString.class] ? self.session[@"sessionId"] : nil;
+  if(sid.length) cuSendJSON(@{ @"command": @"focus_session", @"sessionId": sid });
+}
 - (void)returnWindowPressed:(id)sender {
   NSString *sid = [self.session[@"sessionId"] isKindOfClass:NSString.class] ? self.session[@"sessionId"] : nil;
-  if(sid.length) cuSendJSON(@{ @"command": @"unpark_session", @"sessionId": sid });
+  if(!sid.length) return;
+  NSDictionary *target = [self.session[@"target"] isKindOfClass:NSDictionary.class] ? self.session[@"target"] : nil;
+  BOOL parked = cuNumberBool(target[@"parked"]);
+  cuSendJSON(@{ @"command": parked ? @"focus_session" : @"park_session", @"sessionId": sid });
 }
 - (void)invalidate {
   [self stopStream];
   [self.panel orderOut:nil];
   [self setPanelVisibleAtomic:NO];
   self.session = nil;
+  self.renderedHeader = nil;
 }
 - (void)dealloc {
   _panel.delegate = nil;
+  _videoView.onClickZoom = nil;
   [self invalidate];
   if(_sampleQueue) dispatch_release(_sampleQueue);
   [_retryTimer release];
@@ -895,14 +1289,19 @@ API_AVAILABLE(macos(14.0))
   [_session release];
   [_panel release];
   [_headerBar release];
+  [_headerTopHighlight release];
+  [_headerBottomBorder release];
+  [_brandIconView release];
   [_statusDot release];
   [_titleLabel release];
+  [_subtitleLabel release];
   [_returnButton release];
   [_pauseButton release];
   [_stopButton release];
   [_hideButton release];
   [_videoView release];
   [_state release];
+  [_renderedHeader release];
   [_dismissedSessionId release];
   [_revokedSessionIds release];
   [_onStateChange release];

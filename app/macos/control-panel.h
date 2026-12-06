@@ -161,6 +161,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 @property(retain) NSMenuItem *pauseItem;
 @property(retain) NSMenuItem *stopItem;
 @property(retain) NSDictionary *state;
+@property(retain) NSDictionary *renderedState;
 @property(retain) NSStackView *setupSection;
 @property(retain) NSStackView *settingsSection;
 @property(retain) NSStackView *activityButtons;
@@ -296,7 +297,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 - (void)show:(id)sender {
   [self layoutWindow];
   [self.window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
-  if(!self.timer) self.timer=[NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+  if(!self.timer) self.timer=[NSTimer scheduledTimerWithTimeInterval:1.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
   [self tick:nil];
 }
 - (void)settings:(id)sender {
@@ -416,14 +417,14 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   }];
 }
 - (void)syncContainerUI {
-  BOOL containerStreaming=NO;
+  BOOL suppressPill=NO;
   if(@available(macOS 14.0, *)) {
     CUContainerPreviewController *cp=(CUContainerPreviewController *)self.containerPreview;
-    containerStreaming=cp!=nil && [cp isHandlingSession];
+    suppressPill=cp!=nil && ([cp isHandlingSession] || cp.isActiveSession);
     self.containerItem.enabled=cp!=nil && cp.isActiveSession;
     self.containerItem.title=(cp!=nil && cp.isPanelVisible)?@"Hide container preview":@"Show container preview";
   }
-  if(containerStreaming) [self.sessionPill invalidate];
+  if(suppressPill) [self.sessionPill invalidate];
   else if(self.state) [self.sessionPill updateWithState:self.state controlTarget:self];
 }
 - (void)layoutWindow {
@@ -444,16 +445,21 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 - (void)render:(NSDictionary *)state {
   self.state=state;
   [self.consent handle:state[@"consent"]];
-  BOOL containerStreaming=NO;
+  BOOL suppressPill=NO;
   if(@available(macOS 14.0, *)) {
     CUContainerPreviewController *cp=(CUContainerPreviewController *)self.containerPreview;
-    containerStreaming=[cp updateWithState:state];
+    BOOL handling=[cp updateWithState:state];
+    suppressPill=handling || (cp!=nil && cp.isActiveSession);
     self.containerItem.enabled=cp!=nil && cp.isActiveSession;
     self.containerItem.title=(cp!=nil && cp.isPanelVisible)?@"Hide container preview":@"Show container preview";
   }
-  if(containerStreaming) [self.sessionPill invalidate];
+  if(suppressPill) [self.sessionPill invalidate];
   else [self.sessionPill updateWithState:state controlTarget:self];
   [self renderHosts];
+  BOOL ax=AXIsProcessTrusted(), sc=CGPreflightScreenCaptureAccess();
+  NSDictionary *uiKey=@{@"state":state?:@{},@"ax":@(ax),@"sc":@(sc),@"visible":@(self.window.isVisible)};
+  if([self.renderedState isEqual:uiKey]) return;
+  self.renderedState=uiKey;
   NSString *mode=[state[@"mode"] isKindOfClass:NSString.class]?state[@"mode"]:@"stopped"; BOOL ready=[mode isEqual:@"ready"], pending=cuNumberBool(state[@"cleanupPending"]);
   NSArray *sessions=[state[@"sessions"] isKindOfClass:NSArray.class]?state[@"sessions"]:@[];
   BOOL foreground=NO, running=NO; NSMutableArray *lines=[NSMutableArray array];
@@ -466,7 +472,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
     if(lines.count<4) [lines addObject:[NSString stringWithFormat:@"%@ · %@",targetName,shared?@"Foreground":parked?@"Container":@"Background"]];
   }
   if(sessions.count>4) [lines addObject:[NSString stringWithFormat:@"And %lu more sessions",(unsigned long)sessions.count-4]];
-  BOOL setupRequired=!AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess(), waiting=[state[@"consent"] isKindOfClass:NSDictionary.class];
+  BOOL setupRequired=!ax || !sc, waiting=[state[@"consent"] isKindOfClass:NSDictionary.class];
   self.activity.stringValue=setupRequired?@"Finish setting up this Mac":pending?@"Stopping computer use…":!ready?([mode isEqual:@"paused"]?@"Computer use is paused":@"Computer use is stopped"):waiting?@"Waiting for your approval":running?@"Working in your apps":sessions.count?@"Connected to your apps":@"Ready";
   self.targets.stringValue=setupRequired?@"Allow the missing Mac permissions below, then return to your task.":waiting?@"Review the Computer Use request. Only allow it if you asked your agent to do this.":lines.count?[lines componentsJoinedByString:@"\n"]:!ready?@"Your agent cannot use this Mac. Resume when you are ready.":@"Ask your agent to work in an app. You can stop computer use from the menu bar.";
   self.targets.textColor=foreground?NSColor.systemOrangeColor:NSColor.secondaryLabelColor;
@@ -478,7 +484,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.item.button.toolTip=[NSString stringWithFormat:@"Computer Use — %@",self.activity.stringValue];
   BOOL checking=cuNumberBool(state[@"checking"]);
   self.checkButton.title=checking?@"Checking…":@"Run background check";
-  self.checkButton.enabled=AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() && ready && !checking && !pending && !waiting && sessions.count==0;
+  self.checkButton.enabled=ax && sc && ready && !checking && !pending && !waiting && sessions.count==0;
   if([state[@"backgroundCheck"] isKindOfClass:NSDictionary.class]) {
     id msg=state[@"backgroundCheck"][@"message"];
     self.checkResult.stringValue=[msg isKindOfClass:NSString.class]?msg:@"Check finished.";
@@ -502,10 +508,15 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 }
 - (void)tick:(NSTimer *)timer {
   BOOL ax=AXIsProcessTrusted(), sc=CGPreflightScreenCaptureAccess();
-  self.setupSection.hidden=ax && sc && !self.settingsVisible;
-  self.accessStatus.stringValue=ax?@"Granted · read controls and send input":@"Required to read controls and send input";
-  self.screenStatus.stringValue=sc?@"Granted · capture app windows":(cuScreenRecordingApp()?[NSString stringWithFormat:@"Required for screenshots. Turn on %@ in Settings: Computer Use runs inside it.",cuScreenRecordingApp()]:@"Required for screenshots. If missing in Settings, add Computer Use with +.");
-  self.accessButton.title=ax?@"Settings…":@"Allow…"; self.screenButton.title=sc?@"Settings…":@"Allow…";
+  BOOL hideSetup=ax && sc && !self.settingsVisible;
+  if(self.setupSection.hidden!=hideSetup) self.setupSection.hidden=hideSetup;
+  NSString *axText=ax?@"Granted · read controls and send input":@"Required to read controls and send input";
+  if(![self.accessStatus.stringValue isEqualToString:axText]) self.accessStatus.stringValue=axText;
+  NSString *scText=sc?@"Granted · capture app windows":(cuScreenRecordingApp()?[NSString stringWithFormat:@"Required for screenshots. Turn on %@ in Settings: Computer Use runs inside it.",cuScreenRecordingApp()]:@"Required for screenshots. If missing in Settings, add Computer Use with +.");
+  if(![self.screenStatus.stringValue isEqualToString:scText]) self.screenStatus.stringValue=scText;
+  NSString *axBtn=ax?@"Settings…":@"Allow…", *scBtn=sc?@"Settings…":@"Allow…";
+  if(![self.accessButton.title isEqualToString:axBtn]) self.accessButton.title=axBtn;
+  if(![self.screenButton.title isEqualToString:scBtn]) self.screenButton.title=scBtn;
   cuSend(@"status");
 }
 - (void)drain {
@@ -534,6 +545,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
     self.targets.stringValue=@"Quit and reopen Computer Use to reconnect.";
     self.pauseButton.enabled=NO; self.stopButton.enabled=NO; self.checkButton.enabled=NO;
     self.pauseItem.enabled=NO; self.stopItem.enabled=NO; self.updateButton.enabled=NO;
+    self.renderedState=nil;
     [self renderHosts];
     return;
   }

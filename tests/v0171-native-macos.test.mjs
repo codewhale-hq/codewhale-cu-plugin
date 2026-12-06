@@ -144,6 +144,50 @@ test("native primary-window selector, list_windows metadata, get_app_state order
   const outside = runTool("inspect_recording_crop", { display: { x: 0, y: 0, w: 1440, h: 900 }, region: [2000, 0, 400, 300] });
   assert.equal(outside.status, 0, outside.stderr);
   assert.equal(outside.json.valid, false);
+
+  const blankImg = runTool("inspect_image_ops", { w: 400, h: 300, wid: 77, max_dimension: 960, blank: true });
+  assert.equal(blankImg.status, 0, blankImg.stderr);
+  assert.equal(blankImg.json.blank, true);
+
+  const imgA = runTool("inspect_image_ops", { w: 1200, h: 800, wid: 77, max_dimension: 960, r: 20, g: 40, b: 60 });
+  const imgA2 = runTool("inspect_image_ops", { w: 1200, h: 800, wid: 77, max_dimension: 960, r: 20, g: 40, b: 60 });
+  const imgDiffColor = runTool("inspect_image_ops", { w: 1200, h: 800, wid: 77, max_dimension: 960, r: 21, g: 40, b: 60 });
+  const imgDiffDim = runTool("inspect_image_ops", { w: 1200, h: 800, wid: 77, max_dimension: 640, r: 20, g: 40, b: 60 });
+  const imgDiffWid = runTool("inspect_image_ops", { w: 1200, h: 800, wid: 78, max_dimension: 960, r: 20, g: 40, b: 60 });
+  assert.equal(imgA.status, 0, imgA.stderr);
+  assert.equal(imgA.json.blank, false);
+  assert.match(imgA.json.frame_hash, /^h77-1200x800-[0-9a-f]{16}$/);
+  assert.equal(imgA.json.frame_hash, imgA2.json.frame_hash);
+  assert.notEqual(imgA.json.frame_hash, imgDiffColor.json.frame_hash);
+  assert.notEqual(imgA.json.frame_hash, imgDiffDim.json.frame_hash);
+  assert.notEqual(imgA.json.frame_hash, imgDiffWid.json.frame_hash);
+
+  const scaledDown = runTool("inspect_image_ops", { w: 2000, h: 1000, wid: 77, max_dimension: 800, r: 10, g: 20, b: 30 });
+  assert.equal(scaledDown.status, 0, scaledDown.stderr);
+  assert.deepEqual(scaledDown.json.scaled, { w: 800, h: 400 });
+
+  const notUpscaled = runTool("inspect_image_ops", { w: 600, h: 400, wid: 77, max_dimension: 800, r: 10, g: 20, b: 30 });
+  assert.equal(notUpscaled.status, 0, notUpscaled.stderr);
+  assert.deepEqual(notUpscaled.json.scaled, { w: 600, h: 400 });
+
+  const infoShape = runTool("inspect_observation", {
+    app: { pid: 42 },
+    windows: [{
+      AXRole: "AXWindow", AXSubrole: "AXStandardWindow", AXTitle: "", AXDescription: "Fallback Label",
+      AXEnabled: true, AXFocused: false, AXPosition: { x: 10, y: 20 }, AXSize: { w: 500, h: 400 },
+      cg_window_id: 555, actions: ["AXRaise"],
+      AXChildren: [{ AXRole: "AXTextField", AXTitle: "Email", AXValue: "hi@example.com", AXEnabled: true, AXFocused: true, AXPosition: { x: 20, y: 40 }, AXSize: { w: 200, h: 28 }, actions: ["AXConfirm"] }],
+    }],
+  });
+  assert.equal(infoShape.status, 0, infoShape.stderr);
+  const winInfoEl = infoShape.json.elements.find((e) => e.role === "AXWindow");
+  const tfEl = infoShape.json.elements.find((e) => e.role === "AXTextField");
+  assert.equal(winInfoEl.label, "Fallback Label");
+  assert.deepEqual(winInfoEl.actions, ["AXRaise"]);
+  assert.equal(tfEl.value, "hi@example.com");
+  assert.equal(tfEl.focused, true);
+  assert.deepEqual(tfEl.position, { x: 20, y: 40 });
+  assert.deepEqual(tfEl.size, { w: 200, h: 28 });
 });
 
 test("resolve() narrows duplicate helper processes to NSApplicationActivationPolicyRegular and line-2404 tools honor input_app_ref", { skip: process.platform !== "darwin" }, (t) => {
@@ -315,6 +359,79 @@ test("live accessibility agent reports window_index, list_windows metadata, remo
   assert.equal(firstWin.parked, true);
   assert.equal(firstWin.capturable, true);
 
+  const stateRes = await sendAgent("execute", { tool: "get_app_state", args: { app_ref: { pid: prac1.pid } } });
+  assert.equal(stateRes.ok, true, JSON.stringify(stateRes));
+  const liveWin = stateRes.data.elements.find((e) => e.role === "AXWindow");
+  assert.ok(liveWin, "batched info() returned AXWindow");
+  assert.ok(liveWin.position && typeof liveWin.position.x === "number");
+  assert.ok(liveWin.size && liveWin.size.w >= 40 && liveWin.size.h >= 40);
+  assert.ok(Array.isArray(liveWin.actions));
+
+  const armed = await sendAgent("arm", { target_pid: prac1.pid, awake_s: 2 });
+  assert.equal(armed.ok, true, JSON.stringify(armed));
+  assert.ok(typeof armed.action === "string" && armed.action.length > 0);
+  const settled = await sendAgent("settle", { action: armed.action, target_pid: prac1.pid, report_ms: 120 });
+  assert.equal(settled.ok, true, JSON.stringify(settled));
+  assert.ok(Array.isArray(settled.new_windows));
+
+  if (perms.screen_recording) {
+    const sf1 = await sendAgent("stream_frame", { window_id: parked1.window_id, max_dimension: 640 });
+    assert.equal(sf1.ok, true, JSON.stringify(sf1));
+    assert.equal(sf1.unchanged, false);
+    assert.ok(typeof sf1.frame_hash === "string" && sf1.frame_hash.length > 0);
+    assert.ok(typeof sf1.data === "string" && sf1.data.length > 100);
+
+    const sf2 = await sendAgent("stream_frame", { window_id: parked1.window_id, max_dimension: 640, if_none_match: sf1.frame_hash });
+    assert.equal(sf2.ok, true, JSON.stringify(sf2));
+    assert.equal(sf2.unchanged, true, JSON.stringify(sf2));
+    assert.equal(sf2.frame_hash, sf1.frame_hash);
+    assert.equal(sf2.data, undefined);
+    assert.equal(sf2.window_id, parked1.window_id);
+    assert.equal(sf2.parked, true);
+
+    const attached = await sendAgent("stream_attach", { window_id: parked1.window_id, pid: prac1.pid });
+    if (attached.ok && attached.streaming) {
+      let streamFrame = null;
+      for (let i = 0; i < 15; i++) {
+        const probe = await sendAgent("stream_frame", { window_id: parked1.window_id, max_dimension: 640 });
+        if (probe.ok && probe.source === "stream" && typeof probe.frame_hash === "string" && probe.frame_hash.startsWith("s")) {
+          streamFrame = probe;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      if (streamFrame) {
+        const sfStreamHit = await sendAgent("stream_frame", { window_id: parked1.window_id, max_dimension: 640, if_none_match: streamFrame.frame_hash });
+        assert.equal(sfStreamHit.ok, true, JSON.stringify(sfStreamHit));
+        assert.equal(sfStreamHit.unchanged, true);
+        assert.equal(sfStreamHit.source, "stream");
+        assert.equal(sfStreamHit.frame_hash, streamFrame.frame_hash);
+        assert.equal(sfStreamHit.data, undefined);
+      }
+      await sendAgent("stream_detach", { window_id: parked1.window_id });
+    }
+
+    const capFull = path.join(dir, "cap-full.jpg");
+    const capFullRes = await sendAgent("capture", { window_id: parked1.window_id, file: capFull, format: "jpg" });
+    assert.equal(capFullRes.ok, true, JSON.stringify(capFullRes));
+    assert.equal(capFullRes.tried?.[0]?.route, "window-backing-store");
+    assert.ok(fs.existsSync(capFull));
+
+    const capSmall = path.join(dir, "cap-small.jpg");
+    const capSmallRes = await sendAgent("capture", { window_id: parked1.window_id, file: capSmall, format: "jpg", max_dimension: 320 });
+    assert.equal(capSmallRes.ok, true, JSON.stringify(capSmallRes));
+    assert.ok(capSmallRes.pixels.w <= 320 && capSmallRes.pixels.h <= 320);
+    if (Math.max(capFullRes.pixels.w, capFullRes.pixels.h) > 320) {
+      assert.equal(Math.max(capSmallRes.pixels.w, capSmallRes.pixels.h), 320);
+    }
+    const sipsOut = spawnSync("sips", ["-g", "pixelWidth", "-g", "pixelHeight", capSmall], { encoding: "utf8" });
+    assert.equal(sipsOut.status, 0, sipsOut.stderr);
+    const pw = Number(sipsOut.stdout.match(/pixelWidth:\s*(\d+)/)?.[1]);
+    const ph = Number(sipsOut.stdout.match(/pixelHeight:\s*(\d+)/)?.[1]);
+    assert.equal(pw, capSmallRes.pixels.w);
+    assert.equal(ph, capSmallRes.pixels.h);
+  }
+
   const prac2 = await startPractice();
   await sendAgent("wait_window", { pid: prac2.pid, timeout_ms: 3000 });
   const parked2 = await sendAgent("container_park", { pid: prac2.pid, virtual_display: true, owner_id: "o2" });
@@ -342,6 +459,30 @@ test("live accessibility agent reports window_index, list_windows metadata, remo
   await sendAgent("wait_window", { pid: prac3.pid, timeout_ms: 3000 });
   const parked3 = await sendAgent("container_park", { pid: prac3.pid, virtual_display: true, owner_id: "o3" });
   assert.equal(parked3.parked, true, JSON.stringify(parked3));
+  const ttlDispId = parked3.virtual_display_id;
+  assert.ok(ttlDispId > 0);
+
+  const unparkKeep = await sendAgent("container_unpark", { pid: prac3.pid, window_id: parked3.window_id, owner_id: "o3", keep_display_ttl_ms: 2000 });
+  assert.equal(unparkKeep.ok, true, JSON.stringify(unparkKeep));
+  assert.equal(unparkKeep.virtual_display_active, true);
+  const statusKept = await sendAgent("container_status");
+  assert.equal(statusKept.virtual_display_active, true);
+  assert.equal(statusKept.virtual_display_id, ttlDispId);
+  assert.deepEqual(statusKept.parked_windows, []);
+
+  const reparked3 = await sendAgent("container_park", { pid: prac3.pid, virtual_display: true, owner_id: "o3" });
+  assert.equal(reparked3.parked, true, JSON.stringify(reparked3));
+  assert.equal(reparked3.virtual_display_id, ttlDispId);
+
+  const unparkExpire = await sendAgent("container_unpark", { pid: prac3.pid, window_id: reparked3.window_id, owner_id: "o3", keep_display_ttl_ms: 400 });
+  assert.equal(unparkExpire.ok, true, JSON.stringify(unparkExpire));
+  assert.equal(unparkExpire.virtual_display_active, true);
+  await new Promise((r) => setTimeout(r, 650));
+  const statusExpired = await sendAgent("container_status");
+  assert.equal(statusExpired.virtual_display_active, false, JSON.stringify(statusExpired));
+
+  const parked3Final = await sendAgent("container_park", { pid: prac3.pid, virtual_display: true, owner_id: "o3" });
+  assert.equal(parked3Final.parked, true, JSON.stringify(parked3Final));
   await new Promise((resolve) => { prac3.once("exit", resolve); prac3.kill("SIGKILL"); });
   await new Promise((r) => setTimeout(r, 150));
 
@@ -379,16 +520,41 @@ test("rebuilt codewhale-cu universal binary linkage, signature, and native sourc
   assert.match(previewSrc, /CMTimeMake\(2,\s*1\)/);
   assert.match(previewSrc, /CMTimeMake\(1,\s*12\)/);
   assert.match(previewSrc, /updateConfiguration:/);
+  assert.match(previewSrc, /acceptsFirstMouse:/);
+  assert.match(previewSrc, /mouseDownCanMoveWindow/);
+  assert.match(previewSrc, /onClickZoom/);
+  assert.match(previewSrc, /@"focus_session"/);
+  assert.match(previewSrc, /@"park_session"/);
+  assert.match(previewSrc, /NSTrackingArea/);
+  assert.match(previewSrc, /Click to open %@ on your screen/);
+  assert.match(previewSrc, /Click to focus %@/);
+  assert.match(previewSrc, /@"chevron\.down"/);
+  assert.match(previewSrc, /Hide mini view \(agent keeps running\)/);
+  assert.match(previewSrc, /@"stop\.fill"/);
+  assert.match(previewSrc, /cuCodewhaleCursorImage/);
+  assert.match(previewSrc, /cursorLayer/);
+  assert.match(previewSrc, /accessibilityDisplayShouldReduceMotion/);
+  assert.doesNotMatch(previewSrc, /systemPurpleColor/);
 
   const launcherSrc = fs.readFileSync(path.join(ROOT, "app", "macos", "launcher.c"), "utf8");
   assert.match(launcherSrc, /NSTerminateLater/);
   assert.match(launcherSrc, /replyToApplicationShouldTerminate:YES/);
   assert.match(launcherSrc, /previewPanel\.sharingType\s*=\s*NSWindowSharingNone/);
+  assert.match(launcherSrc, /setFrame:target display:NO/);
 
   const pillSrc = fs.readFileSync(path.join(ROOT, "app", "macos", "session-pill.h"), "utf8");
   assert.match(pillSrc, /sharingType\s*=\s*NSWindowSharingNone/);
   assert.match(pillSrc, /acceptsFirstMouse:/);
   assert.match(pillSrc, /\[_panel release\]/);
+  assert.match(pillSrc, /NSEqualRects\(self\.panel\.frame,\s*frame\)/);
+  assert.match(pillSrc, /target\[@"parked"\]/);
+  assert.match(pillSrc, /scheduledTimerWithTimeInterval:0\.75/);
+  assert.doesNotMatch(pillSrc, /systemPurpleColor/);
+
+  const panelSrc = fs.readFileSync(path.join(ROOT, "app", "macos", "control-panel.h"), "utf8");
+  assert.match(panelSrc, /scheduledTimerWithTimeInterval:1\.5/);
+  assert.match(panelSrc, /cp\.isActiveSession/);
+  assert.match(panelSrc, /renderedState/);
 
   const containerSrc = fs.readFileSync(path.join(ROOT, "src", "backends", "darwin-container.h"), "utf8");
   assert.match(containerSrc, /SCStreamErrorDomain/);
@@ -396,4 +562,17 @@ test("rebuilt codewhale-cu universal binary linkage, signature, and native sourc
   assert.match(containerSrc, /SCFrameStatusIdle/);
   assert.match(containerSrc, /cuContainerPruneDeadLocked/);
   assert.match(containerSrc, /CGCancelDisplayConfiguration/);
+  assert.match(containerSrc, /CODEWHALE_CU_VIRTUAL_HZ/);
+  assert.match(containerSrc, /double virtualHz = 60\.0/);
+  assert.match(containerSrc, /keep_display_ttl_ms/);
+  assert.match(containerSrc, /frameSeq/);
+  assert.match(containerSrc, /cuResidentStreamFrameHash/);
+
+  const axSrc = fs.readFileSync(AX_SRC, "utf8");
+  assert.match(axSrc, /kCGWindowListOptionIncludingWindow,\s*winNum/);
+  assert.match(axSrc, /cuInspectImage/);
+  assert.match(axSrc, /AXUIElementCopyMultipleAttributeValues/);
+  assert.match(axSrc, /cuTapTeardownGen/);
+  assert.match(axSrc, /cuAwakeGen/);
+  assert.match(axSrc, /@\[@"window-backing-store",\s*@"screencapturekit"\]/);
 });

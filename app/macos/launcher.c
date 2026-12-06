@@ -384,7 +384,7 @@ static NSRect cuPreviewFrame(NSRect screen) {
   }
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){
     ctx.duration=glide; ctx.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-    [[w animator] setFrame:target display:YES]; [[w animator] setAlphaValue:shown];
+    [[w animator] setFrame:target display:NO]; [[w animator] setAlphaValue:shown];
   } completionHandler:^{ if(click) [view pulse]; }];
 }
 - (void)hideAgentCursor:(NSTimer *)timer {
