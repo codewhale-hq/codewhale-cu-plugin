@@ -1642,6 +1642,7 @@ export function create() {
       };
     },
     async type() { return { action_sent: true }; },
+    async input_owner() { return { pid: 4110, name: "Notes", bundle_id: "com.apple.Notes" }; },
     async focusBoundApp() {
       parked = false;
       return { focused: true, unparked: true, stillParked: false, parked: false, restored: [{ window_id: 8200, pid: 4110, restored: true }], target: { name: "Notes", pid: 4110 } };
@@ -1824,7 +1825,7 @@ export function create() {
   assert.equal(roWhileSessPaused.result.isError, undefined, "read-only tools stay allowed during session pause");
   await rpc("tools/call", { name: "ui_control", arguments: { action: "resume" } });
   const okAfterSessResume = await rpc("tools/call", { name: "type", arguments: { text: "works-again" } });
-  assert.equal(okAfterSessResume.result.isError, undefined);
+  assert.equal(okAfterSessResume.result.isError, undefined, JSON.stringify(okAfterSessResume.result));
 
   await rpc("tools/call", { name: "stop_computer_control", arguments: {} });
   const focusAfterKill = await rpc("tools/call", { name: "ui_control", arguments: { action: "focus" } });
