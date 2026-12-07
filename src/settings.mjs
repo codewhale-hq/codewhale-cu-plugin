@@ -72,7 +72,7 @@ export function effectiveAgentCursor() {
   const raw = process.env.CODEWHALE_CU_AGENT_CURSOR;
   if (raw === "0") return false;
   if (raw === "1") return true;
-  if (effectiveDemoMode()) return false;
+  if (effectiveDemoMode()) return true;
   return readSettings().agentCursor;
 }
 

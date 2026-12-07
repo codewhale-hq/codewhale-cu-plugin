@@ -445,7 +445,7 @@ static BOOL cuStateUnbranded(NSDictionary *state) {
   self.autoPreviewItem.target=self;
   self.unbrandedItem=[menu addItemWithTitle:@"Unbranded mode (hide branding)" action:@selector(toggleUnbranded:) keyEquivalent:@""];
   self.unbrandedItem.target=self; self.unbrandedItem.state=self.unbrandedEnabled?NSControlStateValueOn:NSControlStateValueOff;
-  self.demoModeItem=[menu addItemWithTitle:@"Demo mode (human cursor, typing & clean screen)" action:@selector(toggleDemoMode:) keyEquivalent:@""];
+  self.demoModeItem=[menu addItemWithTitle:@"Demo mode (neutral 2nd cursor, human typing & clean screen)" action:@selector(toggleDemoMode:) keyEquivalent:@""];
   self.demoModeItem.target=self; self.demoModeItem.state=self.demoModeEnabled?NSControlStateValueOn:NSControlStateValueOff;
   [menu addItem:NSMenuItem.separatorItem];
   NSMenuItem *show=[menu addItemWithTitle:@"Settings & Permissions…" action:@selector(show:) keyEquivalent:@","]; show.target=self;
@@ -536,7 +536,7 @@ static BOOL cuStateUnbranded(NSDictionary *state) {
   self.autoPreviewCheck=[NSButton checkboxWithTitle:@"Auto-show floating mini preview when active" target:self action:@selector(toggleAutoPreview:)];
   self.unbrandedCheck=[NSButton checkboxWithTitle:@"Unbranded mode (hide branding)" target:self action:@selector(toggleUnbranded:)];
   self.unbrandedCheck.state=self.unbrandedEnabled?NSControlStateValueOn:NSControlStateValueOff;
-  self.demoModeCheck=[NSButton checkboxWithTitle:@"Demo mode (human cursor, typing & clean screen)" target:self action:@selector(toggleDemoMode:)];
+  self.demoModeCheck=[NSButton checkboxWithTitle:@"Demo mode (neutral 2nd cursor, human typing & clean screen)" target:self action:@selector(toggleDemoMode:)];
   self.demoModeCheck.state=self.demoModeEnabled?NSControlStateValueOn:NSControlStateValueOff;
   self.prefsSection=cuStack(@[cuSeparator(),cuLabel(@"Quick preferences",15,NSFontWeightSemibold),modeRow,self.modeDetail,approvalRow,self.approvalDetail,self.menuBarLabelCheck,self.agentCursorCheck,self.reduceMotionCheck,self.autoPreviewCheck,self.unbrandedCheck,self.demoModeCheck],NSUserInterfaceLayoutOrientationVertical,10);
 
@@ -836,6 +836,9 @@ static BOOL cuStateUnbranded(NSDictionary *state) {
     if(suppressPill) [self.sessionPill invalidate];
     else [self.sessionPill updateWithState:state controlTarget:self];
   }
+  NSDictionary *earlySettings=[state[@"settings"] isKindOfClass:NSDictionary.class]?state[@"settings"]:@{};
+  BOOL earlyAgentCursor=earlySettings[@"agentCursor"]?cuNumberBool(earlySettings[@"agentCursor"]):YES;
+  self.agentCursorEnabled=earlyAgentCursor || nextDemoMode;
   if(demoChanged && self.onDemoModeChange) {
     self.onDemoModeChange(nextDemoMode);
   }
@@ -855,7 +858,7 @@ static BOOL cuStateUnbranded(NSDictionary *state) {
   BOOL unbranded=cuStateUnbranded(state);
   BOOL brandingChanged=(self.unbrandedEnabled!=unbranded);
   BOOL demoMode=cuStateDemoMode(state);
-  self.agentCursorEnabled=agentCursor && !demoMode;
+  self.agentCursorEnabled=agentCursor || demoMode;
   self.reduceMotionEnabled=reduceMotion;
   self.demoModeEnabled=demoMode;
   if(brandingChanged) {

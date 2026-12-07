@@ -56,19 +56,23 @@ test("settings.mjs normalizes demoMode and couples unbranded, agentCursor, and c
   assert.equal(enabled.demoMode, true);
   assert.equal(effectiveDemoMode(), true);
   assert.equal(effectiveUnbranded(), true);
-  assert.equal(effectiveAgentCursor(), false);
+  assert.equal(effectiveAgentCursor(), true);
   assert.equal(effectiveContainerMode(), "off");
 
+  writeSettings({ agentCursor: false, demoMode: true });
+  assert.equal(effectiveAgentCursor(), true);
+
   process.env.CODEWHALE_CU_UNBRANDED = "0";
-  process.env.CODEWHALE_CU_AGENT_CURSOR = "1";
+  process.env.CODEWHALE_CU_AGENT_CURSOR = "0";
   process.env.CODEWHALE_CU_CONTAINER = "window";
   assert.equal(effectiveUnbranded(), false);
-  assert.equal(effectiveAgentCursor(), true);
+  assert.equal(effectiveAgentCursor(), false);
   assert.equal(effectiveContainerMode(), "window");
 
   delete process.env.CODEWHALE_CU_UNBRANDED;
   delete process.env.CODEWHALE_CU_AGENT_CURSOR;
   delete process.env.CODEWHALE_CU_CONTAINER;
+  writeSettings({ agentCursor: true, demoMode: true });
   process.env.CODEWHALE_CU_DEMO_MODE = "0";
   assert.equal(effectiveDemoMode(), false);
   assert.equal(effectiveUnbranded(), false);
@@ -79,7 +83,7 @@ test("settings.mjs normalizes demoMode and couples unbranded, agentCursor, and c
   process.env.CODEWHALE_CU_DEMO_MODE = "1";
   assert.equal(effectiveDemoMode(), true);
   assert.equal(effectiveUnbranded(), true);
-  assert.equal(effectiveAgentCursor(), false);
+  assert.equal(effectiveAgentCursor(), true);
   assert.equal(effectiveContainerMode(), "off");
 });
 
@@ -232,13 +236,15 @@ test("bridge-server exposes demoMode in status, hello, and ui_live_frame", async
   assert.equal(lf.unbranded, true);
 });
 
-test("darwin backend routes Demo Mode actions through humanized foreground HID and preserves explicit activate:false", async (t) => {
+test("darwin backend keeps Demo Mode in background with a second neutral cursor, humanized background typing/scroll, and Strict-mode isolation", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-demo-darwin-"));
   const fakeHelper = path.join(dir, "fake-helper");
   fs.writeFileSync(fakeHelper, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const keys = [
     "CODEWHALE_CU_STATE_DIR",
     "CODEWHALE_CU_DEMO_MODE",
+    "CODEWHALE_CU_AGENT_CURSOR",
+    "CODEWHALE_CU_REDUCE_MOTION",
     "CODEWHALE_CU_HELPER_BIN",
     "CODEWHALE_CU_AGENT",
     "CODEWHALE_CU_APPROVAL",
@@ -248,6 +254,7 @@ test("darwin backend routes Demo Mode actions through humanized foreground HID a
   for (const k of keys) delete process.env[k];
   process.env.CODEWHALE_CU_STATE_DIR = dir;
   process.env.CODEWHALE_CU_DEMO_MODE = "1";
+  process.env.CODEWHALE_CU_REDUCE_MOTION = "0";
   process.env.CODEWHALE_CU_HELPER_BIN = fakeHelper;
   process.env.CODEWHALE_CU_AGENT = "off";
   process.env.CODEWHALE_CU_APPROVAL = "standard";
@@ -261,6 +268,7 @@ test("darwin backend routes Demo Mode actions through humanized foreground HID a
 
   const calls = [];
   let fieldValue = "old text";
+  let failTypeMode = null;
   const fakeExec = {
     async run(cmd, argv) {
       if (cmd !== fakeHelper) return { code: 0, stdout: "", stderr: "" };
@@ -276,8 +284,23 @@ test("darwin backend routes Demo Mode actions through humanized foreground HID a
       if (tool === "resolve_element") {
         return { code: 0, stdout: JSON.stringify({ found: true, element: { role: "AXTextField", label: "Title", position: { x: 200, y: 150 }, size: { w: 200, h: 30 } } }), stderr: "" };
       }
-      if (tool === "hid_pointer") {
-        return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: args.demo_mode ? "hid-demo" : "hid-fallback", demo_mode: Boolean(args.demo_mode), pointer_moved: true }), stderr: "" };
+      if (tool === "bg_pointer") {
+        return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "pid-routed", demo_mode: Boolean(args.demo_mode), pointer_moved: false, window: { id: 77 } }), stderr: "" };
+      }
+      if (tool === "hit_test") {
+        return { code: 0, stdout: JSON.stringify({ action_sent: false, reason: "not_found" }), stderr: "" };
+      }
+      if (tool === "click_element") {
+        return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "a11y", pointer_moved: false }), stderr: "" };
+      }
+      if (tool === "focus_element") {
+        return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "a11y", focused: true }), stderr: "" };
+      }
+      if (tool === "scroll_element") {
+        return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "a11y", pointer_moved: false }), stderr: "" };
+      }
+      if (tool === "bg_key") {
+        return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "pid-routed", keyboard_delivery: "process" }), stderr: "" };
       }
       if (tool === "get_value") {
         return { code: 0, stdout: JSON.stringify({ ok: true, value: fieldValue, role: "AXTextField" }), stderr: "" };
@@ -286,8 +309,14 @@ test("darwin backend routes Demo Mode actions through humanized foreground HID a
         return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "a11y" }), stderr: "" };
       }
       if (tool === "type") {
+        if (failTypeMode === "pre_send_bg_unavailable") {
+          return { code: 1, stdout: "", stderr: "window-routed background keys are unavailable; no input was sent" };
+        }
+        if (failTypeMode === "mid_stream_timeout") {
+          return { code: 1, stdout: "", stderr: "", timedOut: true, spawned: true };
+        }
         fieldValue = args.text;
-        return { code: 0, stdout: JSON.stringify({ action_sent: true, chars: args.text.length, strategy: "unicode-events", keyboard_delivery: "foreground-guarded", demo_mode: Boolean(args.demo_mode), verified: true }), stderr: "" };
+        return { code: 0, stdout: JSON.stringify({ action_sent: true, chars: args.text.length, strategy: "unicode-events", keyboard_delivery: args.foreground_input ? "foreground-guarded" : "window-routed", demo_mode: Boolean(args.demo_mode), verified: true }), stderr: "" };
       }
       if (tool === "set_value") {
         return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "a11y", verified: true, after: args.value }), stderr: "" };
@@ -307,74 +336,132 @@ test("darwin backend routes Demo Mode actions through humanized foreground HID a
 
   const darwin = createDarwin({ exec: fakeExec });
   const opened = await darwin.open_application({ name: "Notes" });
-  assert.equal(opened.activate, true);
+  assert.equal(opened.activate, false);
   assert.equal(opened.demo_mode, true);
-  assert.equal(opened.pointer_route, "hid-demo");
-  assert.equal(opened.hidden_apps, 3);
+  assert.equal(opened.shared_pointer, false);
+  assert.equal(opened.pointer_route, "pid-routed");
+  assert.equal(opened.hidden_apps, undefined);
   const openInfoCall = calls.find((c) => c.tool === "app_info");
-  assert.equal(openInfoCall.args.activate, true);
-  assert.equal(openInfoCall.args.demo_clean_stage, true);
-  assert.equal(openInfoCall.args.agent_pointer, undefined);
+  assert.equal(openInfoCall.args.activate, false);
+  assert.equal(openInfoCall.args.demo_clean_stage, undefined);
 
   const elTarget = { type: "element", app_ref: { pid: 4242 }, windowIndex: 0, path: [0, 1], role: "AXButton", label: "New Note", position: { x: 100, y: 80 }, size: { w: 40, h: 20 } };
   const clicked = await darwin.left_click({ target: elTarget });
   assert.equal(clicked.demo_mode, true);
-  assert.equal(clicked.pointer_moved, true);
-  assert.deepEqual(clicked.at, { x: 120, y: 90 });
-  const hidClick = calls.filter((c) => c.tool === "hid_pointer").at(-1);
-  assert.equal(hidClick.args.demo_mode, true);
-  assert.equal(hidClick.args.agent_pointer, undefined);
+  assert.equal(clicked.strategy, "a11y");
+  assert.equal(clicked.pointer_moved, false);
+  const elPressCall = calls.filter((c) => c.tool === "perform_action").at(-1);
+  assert.equal(elPressCall.args.agent_pointer.x, 120);
+  assert.equal(elPressCall.args.agent_pointer.y, 90);
+  assert.equal(elPressCall.args.agent_pointer.demo_mode, true);
+  assert.ok(elPressCall.args.agent_pointer.glide_ms >= 150 && elPressCall.args.agent_pointer.glide_ms <= 460);
+  assert.equal(calls.some((c) => c.tool === "hid_pointer"), false);
+
+  const coordClick = await darwin.left_click({ target: { type: "coordinate", x: 520, y: 310 } });
+  assert.equal(coordClick.demo_mode, true);
+  assert.equal(coordClick.pointer_moved, false);
+  const hitClick = calls.filter((c) => c.tool === "hit_test").at(-1);
+  assert.equal(hitClick.args.agent_pointer.x, 520);
+  assert.equal(hitClick.args.agent_pointer.y, 310);
+  assert.equal(hitClick.args.agent_pointer.demo_mode, true);
+  assert.ok(hitClick.args.agent_pointer.glide_ms >= 150 && hitClick.args.agent_pointer.glide_ms <= 460);
+  const bgClick = calls.filter((c) => c.tool === "bg_pointer").at(-1);
+  assert.equal(bgClick.args.demo_mode, true);
+  assert.equal(bgClick.args.agent_pointer.x, 520);
+  assert.equal(bgClick.args.agent_pointer.y, 310);
+  assert.equal(bgClick.args.agent_pointer.demo_mode, true);
+  assert.equal(bgClick.args.agent_pointer.glide_ms, 0);
+
+  const directBgClick = await darwin.left_click({ target: { type: "coordinate", x: 640, y: 220 }, strategy: "event" });
+  assert.equal(directBgClick.demo_mode, true);
+  assert.equal(directBgClick.pointer_moved, false);
+  const directBgCall = calls.filter((c) => c.tool === "bg_pointer").at(-1);
+  assert.equal(directBgCall.args.agent_pointer.demo_mode, true);
+  assert.ok(directBgCall.args.agent_pointer.glide_ms >= 150 && directBgCall.args.agent_pointer.glide_ms <= 460);
 
   const scrolled = await darwin.scroll({ target: { x: 300, y: 300 }, direction: "down", amount: 4 });
   assert.equal(scrolled.demo_mode, true);
-  const hidScroll = calls.filter((c) => c.tool === "hid_pointer").at(-1);
-  assert.equal(hidScroll.args.demo_mode, true);
-  assert.equal(hidScroll.args.steps.length, 4);
+  assert.equal(scrolled.pointer_moved, false);
+  const bgScroll = calls.filter((c) => c.tool === "bg_pointer").at(-1);
+  assert.equal(bgScroll.args.demo_mode, true);
+  assert.equal(bgScroll.args.steps.length, 4);
+  assert.equal(bgScroll.args.agent_pointer.demo_mode, true);
 
   const typed = await darwin.type({ text: "Hello demo" });
   assert.equal(typed.demo_mode, true);
+  assert.equal(typed.keyboard_delivery, "window-routed");
   const typeCall = calls.filter((c) => c.tool === "type").at(-1);
   assert.equal(typeCall.args.delivery, "events");
-  assert.equal(typeCall.args.foreground_input, true);
+  assert.equal(typeCall.args.foreground_input, false);
   assert.equal(typeCall.args.demo_mode, true);
 
   fieldValue = "existing";
   const textTarget = { type: "element", app_ref: { pid: 4242 }, windowIndex: 0, path: [0, 2], role: "AXTextField", label: "Title" };
   const replaced = await darwin.set_value({ target: textTarget, value: "Fresh title" });
   assert.equal(replaced.demo_mode, true);
+  assert.equal(replaced.pointer_moved, false);
+  assert.equal(replaced.strategy, "window-routed");
   assert.equal(replaced.verified, true);
   assert.equal(replaced.after, "Fresh title");
+  const fieldClick = calls.filter((c) => c.tool === "click_element").at(-1);
+  assert.equal(fieldClick.args.agent_pointer.x, 300);
+  assert.equal(fieldClick.args.agent_pointer.y, 165);
+  assert.equal(fieldClick.args.agent_pointer.demo_mode, true);
   assert.ok(calls.some((c) => c.tool === "select_text"));
   const replaceTypeCall = calls.filter((c) => c.tool === "type").at(-1);
   assert.equal(replaceTypeCall.args.text, "Fresh title");
+  assert.equal(replaceTypeCall.args.foreground_input, false);
   assert.equal(replaceTypeCall.args.demo_mode, true);
+
+  failTypeMode = "pre_send_bg_unavailable";
+  const fallbackReplaced = await darwin.set_value({ target: textTarget, value: "Fallback title" });
+  assert.equal(fallbackReplaced.strategy, "a11y");
+  assert.equal(fallbackReplaced.after, "Fallback title");
+  failTypeMode = "mid_stream_timeout";
+  const setValCountBefore = calls.filter((c) => c.tool === "set_value").length;
+  await assert.rejects(() => darwin.set_value({ target: textTarget, value: "No replay" }), /input may already have been sent/);
+  assert.equal(calls.filter((c) => c.tool === "set_value").length, setValCountBefore);
+  failTypeMode = null;
 
   const sliderTarget = { type: "element", app_ref: { pid: 4242 }, windowIndex: 0, path: [0, 3], role: "AXSlider", label: "Volume" };
   const sliderRes = await darwin.set_value({ target: sliderTarget, value: 50 });
   assert.equal(sliderRes.strategy, "a11y");
+  assert.equal(sliderRes.demo_mode, true);
+
+  const focused = await darwin.focus({ target: elTarget });
+  assert.equal(focused.demo_mode, true);
+  const focusCall = calls.filter((c) => c.tool === "focus_element").at(-1);
+  assert.equal(focusCall.args.agent_pointer.x, 120);
+  assert.equal(focusCall.args.agent_pointer.y, 90);
+  assert.equal(focusCall.args.agent_pointer.demo_mode, true);
 
   const keyRes = await darwin.key({ text: "Return" });
   assert.equal(keyRes.demo_mode, true);
-  assert.ok(calls.some((c) => c.lease && c.tool === "key_event" && c.args.foreground_input === true));
+  assert.equal(keyRes.keyboard_delivery, "process");
+  assert.ok(calls.some((c) => c.tool === "bg_key" && c.args.foreground_input === false));
+  assert.equal(calls.some((c) => c.tool === "hid_pointer"), false);
 
   const foreignScrollTarget = { type: "element", app_ref: { pid: 9999 }, windowIndex: 0, path: [0, 1], role: "AXScrollArea", position: { x: 200, y: 200 }, size: { w: 100, h: 100 } };
   await assert.rejects(() => darwin.scroll({ target: foreignScrollTarget, direction: "down", amount: 2 }), /does not belong to the bound application/);
 
-  const bgOpened = await darwin.open_application({ name: "Notes", activate: false });
-  assert.equal(bgOpened.activate, false);
-  assert.equal(bgOpened.demo_mode, undefined);
-  const bgClick = await darwin.left_click({ target: elTarget });
-  assert.equal(bgClick.strategy, "a11y");
-  assert.equal(bgClick.pointer_moved, false);
+  process.env.CODEWHALE_CU_DEMO_CLEAN_STAGE = "1";
+  const staged = await darwin.open_application({ name: "Notes", activate: true });
+  assert.equal(staged.activate, true);
+  assert.equal(staged.hidden_apps, 3);
+  delete process.env.CODEWHALE_CU_DEMO_CLEAN_STAGE;
 
   process.env.CODEWHALE_CU_APPROVAL = "strict";
   const strictOpened = await darwin.open_application({ name: "Notes" });
   assert.equal(strictOpened.activate, false);
-  assert.equal(strictOpened.demo_mode, undefined);
+  assert.equal(strictOpened.demo_mode, true);
   await darwin.type({ text: "bg strict" });
   const strictTypeCall = calls.filter((c) => c.tool === "type").at(-1);
   assert.equal(strictTypeCall.args.foreground_input, false);
   assert.equal(strictTypeCall.args.demo_mode, undefined);
+  const strictScrollTarget = { type: "element", app_ref: { pid: 4242 }, windowIndex: 0, path: [0, 4], role: "AXScrollArea", position: { x: 200, y: 200 }, size: { w: 100, h: 100 } };
+  await darwin.scroll({ target: strictScrollTarget, direction: "down", amount: 2 });
+  const strictScrollCall = calls.filter((c) => c.tool === "scroll_element").at(-1);
+  assert.equal(strictScrollCall.args.agent_pointer.demo_mode, true);
 });
 
 test("macOS native Demo Mode planners (Bezier glide, trackpad scroll, typing cadence, screen-recorder allowlist) and UI contracts", { skip: process.platform !== "darwin", timeout: 60_000 }, (t) => {
@@ -384,12 +471,18 @@ test("macOS native Demo Mode planners (Bezier glide, trackpad scroll, typing cad
 
   assert.match(controlPanel, /cuInitialDemoModeSetting/);
   assert.match(controlPanel, /cuStateDemoMode/);
-  assert.match(controlPanel, /Demo mode \(human cursor, typing & clean screen\)/);
+  assert.match(controlPanel, /Demo mode \(neutral 2nd cursor, human typing & clean screen\)/);
   assert.match(controlPanel, /sessionCount==0 \|\| self\.demoModeEnabled/);
+  assert.match(controlPanel, /self\.agentCursorEnabled=agentCursor \|\| demoMode;/);
   assert.match(controlPanel, /\[self sendSettingPatch:@\{@"demoMode":@\(!cur\)\}\]/);
   assert.match(controlPanel, /onDemoModeChange/);
-  assert.match(launcher, /self\.controls\.demoModeEnabled/);
-  assert.match(winLauncher, /Demo mode \(human cursor, typing & clean screen\)/);
+  assert.match(launcher, /\[NSCursor arrowCursor\]/);
+  assert.match(launcher, /NSWindowSharingReadOnly/);
+  assert.match(launcher, /startCursorGlideTo:/);
+  assert.match(launcher, /tickCursorGlide:/);
+  assert.match(launcher, /self\.cursorView\.demoMode/);
+  assert.match(winLauncher, /Demo mode \(neutral 2nd cursor, human typing & clean screen\)/);
+  assert.match(winLauncher, /SetCaptureExclusion/);
   assert.match(winLauncher, /state\.DemoMode/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-demo-native-"));

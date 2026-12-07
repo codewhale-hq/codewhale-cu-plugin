@@ -1138,8 +1138,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       }
       if (consentRefusal) return { ok: false, platform: process.platform, tool, error: consentRefusal };
       throwIfAborted();
-      const demoImplicitActivate = tool === "open_application" && rawArgs.activate === undefined && !isStrict() && effectiveDemoMode();
-      if (tool === "kill_app" || tool === "set_window_frame" || (tool === "open_application" && (rawArgs.activate === true || demoImplicitActivate))) {
+      if (tool === "kill_app" || tool === "set_window_frame" || (tool === "open_application" && rawArgs.activate === true)) {
         const targetRef = tool === "set_window_frame"
           ? (rawArgs.app_ref ?? session.targetRef ?? session.target)
           : { pid: rawArgs.pid, bundle_id: rawArgs.bundle_id, name: rawArgs.name };

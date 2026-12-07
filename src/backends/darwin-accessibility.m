@@ -709,6 +709,10 @@ static NSSet *cuDragWindows(pid_t pid) {
     [ids addObject:w[(__bridge NSString *)kCGWindowNumber]];
   return ids;
 }
+static uint64_t cuDemoSeed(void);
+static double cuDemoRandRange(uint64_t *rng, double lo, double hi);
+static void cuDemoSleepMs(double ms);
+static NSArray<NSDictionary *> *cuDemoPlanScroll(int totalDxPx, int totalDyPx, uint64_t *rng);
 static NSDictionary *cuBgPointer(NSRunningApplication *inputApp, NSDictionary *args) {
   if(!cuResolveBgPointer())
     @throw [NSException exceptionWithName:@"bg_dispatch_unavailable" reason:@"window-routed background pointer is unavailable: SLPSPostEventRecordTo/CGEventSetWindowLocation not resolvable via SkyLight; no input was sent" userInfo:nil];
@@ -745,16 +749,50 @@ static NSDictionary *cuBgPointer(NSRunningApplication *inputApp, NSDictionary *a
   NSString *why = nil;
   if(!cuBgLeaseBegin(inputApp, winNum, NO, args, &lease, &why))
     @throw [NSException exceptionWithName:@"bg_dispatch_unavailable" reason:why userInfo:nil];
+  BOOL demoMode = [args[@"demo_mode"] boolValue];
+  uint64_t demoRng = cuDemoSeed();
   BOOL menuLeaseHeld = NO;
   @try {
     if(args[@"observed_window"]) cuObservedWindow(args[@"observed_window"],inputApp.processIdentifier,anchor,&winNum,&frame);
     BOOL primed = NO;
-    for(NSDictionary *step in steps) {
+    for(NSUInteger idx = 0; idx < steps.count; idx++) {
+      NSDictionary *step = steps[idx];
       cuCheckCancelled();
       CGRect current; pid_t owner=0;
       if(!cuWindowInfoForNumber(winNum,&current,&owner) || owner!=inputApp.processIdentifier || !CGRectEqualToRect(current,frame))
         @throw [NSException exceptionWithName:@"stale" reason:@"pointer window moved, closed or changed ownership during the gesture; observe before retrying" userInfo:nil];
+      BOOL didDemoSleep = NO;
       if([step[@"scroll"] isKindOfClass:NSArray.class]) {
+        if(demoMode) {
+          int totalDxPx = 0, totalDyPx = 0;
+          CGPoint sp = CGPointMake([step[@"x"] doubleValue], [step[@"y"] doubleValue]);
+          NSUInteger endIdx = idx;
+          while(endIdx < steps.count && [steps[endIdx][@"scroll"] isKindOfClass:NSArray.class]) {
+            double sx = [steps[endIdx][@"x"] doubleValue], sy = [steps[endIdx][@"y"] doubleValue];
+            if(endIdx > idx && hypot(sx - sp.x, sy - sp.y) > 4.0) break;
+            NSArray *sd = steps[endIdx][@"scroll"];
+            if(sd.count >= 2) {
+              totalDxPx += [sd[0] intValue] * 40;
+              totalDyPx += [sd[1] intValue] * 40;
+            }
+            endIdx += 1;
+          }
+          idx = endIdx - 1;
+          NSArray<NSDictionary *> *scrollFrames = cuDemoPlanScroll(totalDxPx, totalDyPx, &demoRng);
+          for(NSDictionary *sf in scrollFrames) {
+            cuCheckCancelled();
+            if(!cuWindowInfoForNumber(winNum,&current,&owner) || owner!=inputApp.processIdentifier || !CGRectEqualToRect(current,frame))
+              @throw [NSException exceptionWithName:@"stale" reason:@"pointer window moved, closed or changed ownership during the gesture; observe before retrying" userInfo:nil];
+            CGEventRef wheel = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, [sf[@"dy"] intValue], [sf[@"dx"] intValue]);
+            CGEventSetIntegerValueField(wheel, kCGScrollWheelEventIsContinuous, 1);
+            CGEventSetLocation(wheel, sp);
+            cuPostEventRecord(&lease, wheel, 3);
+            CFRelease(wheel);
+            double wms = [sf[@"wait_ms"] doubleValue];
+            if(wms > 0.0) cuDemoSleepMs(wms);
+          }
+          continue;
+        }
         NSArray *d = step[@"scroll"];
         // Pixel units: Chromium ignores line-unit wheel events entirely
         // (measured). One notch ≈ one line ≈ 40 px.
@@ -766,20 +804,32 @@ static NSDictionary *cuBgPointer(NSRunningApplication *inputApp, NSDictionary *a
         CGPoint p = CGPointMake([step[@"x"] doubleValue], [step[@"y"] doubleValue]);
         int type = [step[@"type"] intValue], button = [step[@"button"] intValue];
         BOOL press = type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
+        BOOL releaseEv = type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp || type == kCGEventOtherMouseUp;
         if(press && !primed) { cuPostPointerPrimer(&lease, p); primed = YES; }
         CGEventRef e = CGEventCreateMouseEvent(NULL, (CGEventType)type, p, (CGMouseButton)button);
         CGEventSetIntegerValueField(e, kCGMouseEventClickState, [step[@"clickState"] longLongValue]);
-        BOOL pressed = type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown
-                    || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged;
+        BOOL pressed = press || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged;
         CGEventSetDoubleValueField(e, 2, pressed ? 1.0 : 0.0);
         CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, button);
         if(press) { heldType=type; heldButton=button; }
         heldPoint=p;
         cuPostEventRecord(&lease, e, type == kCGEventMouseMoved ? 2 : 3);
-        if(type==kCGEventLeftMouseUp || type==kCGEventRightMouseUp || type==kCGEventOtherMouseUp) heldType=0;
+        if(releaseEv) heldType=0;
         CFRelease(e);
+        if(demoMode) {
+          NSDictionary *nextStep = (idx + 1 < steps.count) ? steps[idx + 1] : nil;
+          int nextType = nextStep && nextStep[@"scroll"] == nil ? [nextStep[@"type"] intValue] : -1;
+          if(press) {
+            cuDemoSleepMs(cuDemoRandRange(&demoRng, 55.0, 90.0));
+            didDemoSleep = YES;
+          } else if(releaseEv) {
+            BOOL nextDown = (nextType==kCGEventLeftMouseDown || nextType==kCGEventRightMouseDown || nextType==kCGEventOtherMouseDown);
+            cuDemoSleepMs(nextDown ? cuDemoRandRange(&demoRng, 65.0, 100.0) : cuDemoRandRange(&demoRng, 25.0, 45.0));
+            didDemoSleep = YES;
+          }
+        }
       }
-      usleep((useconds_t)MAX(1,MIN(250,[step[@"delayMs"] intValue] ?: 20)) * 1000);
+      if(!didDemoSleep) usleep((useconds_t)MAX(1,MIN(250,[step[@"delayMs"] intValue] ?: 20)) * 1000);
       if(dragging && ![cuDragWindows(inputApp.processIdentifier) isSubsetOfSet:dragBefore]) {
         cuWindowChord(&lease,53,0);
         @throw [NSException exceptionWithName:@"drag_session_detected" reason:@"drag_session_detected: the gesture started a native drag session, which follows the hardware cursor. It was cancelled and released; the requested drop is not confirmed. Observe before using a menu or keyboard alternative; do not replay this drag." userInfo:nil];
@@ -829,6 +879,7 @@ static NSDictionary *cuBgPointer(NSRunningApplication *inputApp, NSDictionary *a
   NSMutableDictionary *receipt = [@{@"action_sent":@YES, @"strategy":@"pid-routed", @"pointer_moved":@NO,
            @"front_lease":@NO, @"window":@{@"id":@(lease.postWin)}} mutableCopy];
   if(lease.postPid != lease.targetPid) receipt[@"window_owner_pid"] = @(lease.postPid);
+  if(demoMode) receipt[@"demo_mode"] = @YES;
   if(yieldMs > 0) receipt[@"yield_ms"] = @(round(yieldMs));
   if(menuLeaseHeld) { receipt[@"menu_lease_held"] = @YES; receipt[@"menu_holds_key_focus"] = @YES; }
   return receipt;
@@ -2320,8 +2371,10 @@ static NSDictionary *cuHidPointer(NSRunningApplication *inputApp, NSDictionary *
             double sx = [steps[endIdx][@"x"] doubleValue], sy = [steps[endIdx][@"y"] doubleValue];
             if(endIdx > idx && hypot(sx - p.x, sy - p.y) > 4.0) break;
             NSArray *sd = steps[endIdx][@"scroll"];
-            totalDxPx += [sd[0] intValue] * 40;
-            totalDyPx += [sd[1] intValue] * 40;
+            if(sd.count >= 2) {
+              totalDxPx += [sd[0] intValue] * 40;
+              totalDyPx += [sd[1] intValue] * 40;
+            }
             endIdx += 1;
           }
           idx = endIdx - 1;
@@ -3036,12 +3089,15 @@ static id execute(NSDictionary *p) {
         covered=cuPointCovered(onScreen,ap,targetPid,ownPids);
       }
       NSMutableDictionary *cursorInfo=[@{@"x":agentPointer[@"x"],@"y":agentPointer[@"y"],@"click":@([agentPointer[@"click"] boolValue] && (!covered || inContainer)),@"covered":@(covered),@"in_container":@(inContainer),@"pid":@(targetPid),@"glide_ms":@(glide)} mutableCopy];
-      for(NSString *extraKey in @[@"clicks",@"kind",@"from_x",@"from_y",@"scroll_dx",@"scroll_dy"]) {
+      for(NSString *extraKey in @[@"clicks",@"kind",@"from_x",@"from_y",@"scroll_dx",@"scroll_dy",@"demo_mode"]) {
         id extraVal=agentPointer[extraKey];
         if([extraVal isKindOfClass:NSNumber.class] || [extraVal isKindOfClass:NSString.class]) cursorInfo[extraKey]=extraVal;
       }
       [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.agent-cursor" object:nil userInfo:cursorInfo deliverImmediately:YES];
-      if(!inContainer && glide>0) usleep((useconds_t)(glide*1000));
+      if(!inContainer && glide>0) {
+        if([agentPointer[@"demo_mode"] boolValue]) cuDemoSleepMs(glide);
+        else usleep((useconds_t)(glide*1000));
+      }
     }
   }
   if(mutates) { cuCheckCancelled(); cuLockInput(); }

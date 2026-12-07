@@ -158,16 +158,31 @@ static void cuDrawCursor(CGFloat x, CGFloat y, NSColor *fill, NSString *label) {
 
 // The agent's own on-screen pointer. It is a small click-through window that
 // glides to wherever the agent acts; the user's hardware cursor never moves.
-// Screen capture excludes it (sharingType none), so the agent's screenshots
-// show the app, not its own cursor.
+// Screen capture excludes it (sharingType none) by default so the agent's
+// screenshots show the app; Demo Mode uses NSWindowSharingReadOnly so screen
+// recorders capture the neutral second cursor.
 static const CGFloat kCUAgentCursorBox=96;
 @interface CUAgentCursorView : NSView
 @property(assign) BOOL unbranded;
+@property(assign) BOOL demoMode;
 @end
 @implementation CUAgentCursorView
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirty {
   CGFloat c=kCUAgentCursorBox/2;
+  if(self.demoMode) {
+    NSCursor *sys=[NSCursor arrowCursor];
+    NSImage *img=sys.image;
+    if(img && img.size.width>0 && img.size.height>0) {
+      NSPoint hs=sys.hotSpot;
+      NSSize sz=img.size;
+      CGFloat scale=(sz.width>36 || sz.height>36)?(36.0/MAX(sz.width,sz.height)):1.0;
+      [img drawInRect:NSMakeRect(c-hs.x*scale,c-hs.y*scale,sz.width*scale,sz.height*scale) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
+      return;
+    }
+    cuDrawNeutralAgentGlyph(c,c);
+    return;
+  }
   if(self.unbranded) {
     cuDrawNeutralAgentGlyph(c,c);
     return;
@@ -177,6 +192,7 @@ static const CGFloat kCUAgentCursorBox=96;
   if(icon) [icon drawInRect:NSMakeRect(c+17,c+21,16,16) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
 }
 - (void)pulse {
+  if(self.demoMode) return;
   CGFloat c=kCUAgentCursorBox/2, r=18;
   CAShapeLayer *ring=[CAShapeLayer layer];
   ring.bounds=CGRectMake(0,0,2*r,2*r); ring.position=CGPointMake(c,c);
@@ -273,6 +289,16 @@ static NSRect cuPreviewFrame(NSRect screen) {
 @property(retain) CUAgentCursorPanel *cursorPanel;
 @property(retain) CUAgentCursorView *cursorView;
 @property(retain) NSTimer *cursorIdle;
+@property(retain) NSTimer *cursorGlideTimer;
+@property(assign) NSPoint cursorGlideStart;
+@property(assign) NSPoint cursorGlideC1;
+@property(assign) NSPoint cursorGlideC2;
+@property(assign) NSPoint cursorGlideEnd;
+@property(assign) double cursorGlideT0;
+@property(assign) double cursorGlideDuration;
+@property(assign) CGFloat cursorGlideStartAlpha;
+@property(assign) CGFloat cursorGlideEndAlpha;
+@property(assign) uint64_t cursorGlideSeq;
 @property(retain) CUPreviewView *previewView;
 @property(retain) NSTimer *previewTimer;
 @property(copy) NSString *previewOwner;
@@ -303,13 +329,22 @@ static NSRect cuPreviewFrame(NSRect screen) {
     }
   };
   self.controls.onDemoModeChange=^(BOOL demoMode) {
+    if(weakSelf.cursorView) {
+      weakSelf.cursorView.demoMode=demoMode;
+      if(demoMode) weakSelf.cursorView.unbranded=YES;
+      [weakSelf.cursorView setNeedsDisplay:YES];
+    }
+    if(weakSelf.cursorPanel) {
+      weakSelf.cursorPanel.sharingType=demoMode?NSWindowSharingReadOnly:NSWindowSharingNone;
+    }
     if(demoMode) {
-      [weakSelf hideAgentCursor:nil];
       [weakSelf.previewTimer invalidate]; weakSelf.previewTimer=nil;
       [weakSelf.previewPanel orderOut:nil];
       weakSelf.previewOwner=nil;
       weakSelf.controls.previewItem.enabled=NO;
       weakSelf.controls.previewItem.hidden=YES;
+    } else if(weakSelf.controls && !weakSelf.controls.agentCursorEnabled) {
+      [weakSelf hideAgentCursor:nil];
     }
   };
   [self.controls start];
@@ -412,10 +447,61 @@ static NSRect cuPreviewFrame(NSRect screen) {
 // userInfo: {x, y} in global top-left screen points (the space every action
 // target uses), click:bool, glide_ms; or {hide:true}. An idle cursor fades
 // so a session that died without hiding it does not leave one behind.
+- (void)stopCursorGlide {
+  [self.cursorGlideTimer invalidate];
+  self.cursorGlideTimer=nil;
+}
+- (void)tickCursorGlide:(NSTimer *)timer {
+  CUAgentCursorPanel *w=self.cursorPanel;
+  if(!w) { [self stopCursorGlide]; return; }
+  double elapsed=CACurrentMediaTime()-self.cursorGlideT0;
+  double u=(self.cursorGlideDuration>0.0)?MIN(1.0,MAX(0.0,elapsed/self.cursorGlideDuration)):1.0;
+  double s=u*u*u*(10.0-15.0*u+6.0*u*u);
+  double om=1.0-s;
+  double px=om*om*om*self.cursorGlideStart.x+3.0*om*om*s*self.cursorGlideC1.x+3.0*om*s*s*self.cursorGlideC2.x+s*s*s*self.cursorGlideEnd.x;
+  double py=om*om*om*self.cursorGlideStart.y+3.0*om*om*s*self.cursorGlideC1.y+3.0*om*s*s*self.cursorGlideC2.y+s*s*s*self.cursorGlideEnd.y;
+  [w setFrameOrigin:NSMakePoint(round(px),round(py))];
+  w.alphaValue=self.cursorGlideStartAlpha+(self.cursorGlideEndAlpha-self.cursorGlideStartAlpha)*u;
+  if(u>=1.0) {
+    [w setFrameOrigin:self.cursorGlideEnd];
+    w.alphaValue=self.cursorGlideEndAlpha;
+    [self stopCursorGlide];
+  }
+}
+- (void)startCursorGlideTo:(NSPoint)dest duration:(double)duration alpha:(CGFloat)endAlpha {
+  CUAgentCursorPanel *w=self.cursorPanel;
+  if(!w) return;
+  [self stopCursorGlide];
+  CGFloat curAlpha=w.alphaValue;
+  [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){ ctx.duration=0; [[w animator] setAlphaValue:curAlpha]; } completionHandler:nil];
+  NSPoint p0=w.frame.origin;
+  double dx=dest.x-p0.x, dy=dest.y-p0.y;
+  double dist=hypot(dx,dy);
+  if(dist<2.0 || duration<=0.01) {
+    [w setFrameOrigin:dest];
+    w.alphaValue=endAlpha;
+    return;
+  }
+  double nx=-dy/dist, ny=dx/dist;
+  self.cursorGlideSeq=self.cursorGlideSeq+1;
+  double phase=sin((double)self.cursorGlideSeq*2.399963+p0.x*0.013+dest.y*0.019);
+  double sign=(phase>=0.0)?1.0:-1.0;
+  double bow=sign*MIN(36.0,dist*(0.045+0.035*fabs(phase)));
+  self.cursorGlideStart=p0;
+  self.cursorGlideEnd=dest;
+  self.cursorGlideC1=NSMakePoint(p0.x+dx*0.30+nx*bow*0.85,p0.y+dy*0.30+ny*bow*0.85);
+  self.cursorGlideC2=NSMakePoint(p0.x+dx*0.72+nx*bow*0.45,p0.y+dy*0.72+ny*bow*0.45);
+  self.cursorGlideT0=CACurrentMediaTime();
+  self.cursorGlideDuration=duration;
+  self.cursorGlideStartAlpha=w.alphaValue;
+  self.cursorGlideEndAlpha=endAlpha;
+  self.cursorGlideTimer=[NSTimer timerWithTimeInterval:0.011 target:self selector:@selector(tickCursorGlide:) userInfo:nil repeats:YES];
+  [[NSRunLoop mainRunLoop] addTimer:self.cursorGlideTimer forMode:NSRunLoopCommonModes];
+}
 - (void)updateAgentCursor:(NSNotification *)notification {
   NSDictionary *data=[notification.userInfo isKindOfClass:NSDictionary.class]?notification.userInfo:nil;
   if(!data) return;
-  if(self.controls && (!self.controls.agentCursorEnabled || self.controls.demoModeEnabled)) {
+  if(self.controls && !self.controls.agentCursorEnabled && !cuNumberBool(data[@"demo_mode"])) {
     if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.controls.containerPreview updateAgentCursor:@{@"hide":@YES}];
     [self hideAgentCursor:nil];
     return;
@@ -428,37 +514,54 @@ static NSRect cuPreviewFrame(NSRect screen) {
   if(![data[@"x"] isKindOfClass:NSNumber.class] || ![data[@"y"] isKindOfClass:NSNumber.class]) return;
   double x=[data[@"x"] doubleValue], y=[data[@"y"] doubleValue];
   if(!isfinite(x) || !isfinite(y) || !NSScreen.screens.count) return;
-  BOOL unbranded=self.controls?self.controls.unbrandedEnabled:cuInitialUnbrandedSetting();
+  BOOL demoMode=(self.controls && self.controls.demoModeEnabled) || cuNumberBool(data[@"demo_mode"]);
+  BOOL unbranded=(self.controls?self.controls.unbrandedEnabled:cuInitialUnbrandedSetting()) || demoMode;
+  NSWindowSharingType desiredSharing=demoMode?NSWindowSharingReadOnly:NSWindowSharingNone;
   if(!self.cursorPanel) {
     CGFloat b=kCUAgentCursorBox;
     self.cursorPanel=[[[CUAgentCursorPanel alloc] initWithContentRect:NSMakeRect(0,0,b,b) styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO] autorelease];
     CUAgentCursorPanel *w=self.cursorPanel;
     w.releasedWhenClosed=NO; w.hidesOnDeactivate=NO; w.opaque=NO; w.hasShadow=NO;
     w.backgroundColor=[NSColor clearColor]; w.ignoresMouseEvents=YES; w.level=NSScreenSaverWindowLevel;
-    w.sharingType=NSWindowSharingNone; w.title=unbranded?@"Agent cursor":@"Codewhale agent cursor";
+    w.sharingType=desiredSharing; w.title=unbranded?@"Agent cursor":@"Codewhale agent cursor";
     w.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorStationary|NSWindowCollectionBehaviorIgnoresCycle|NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.cursorView=[[[CUAgentCursorView alloc] initWithFrame:NSMakeRect(0,0,b,b)] autorelease];
     self.cursorView.unbranded=unbranded;
+    self.cursorView.demoMode=demoMode;
     self.cursorView.wantsLayer=YES; w.contentView=self.cursorView;
   } else {
     NSString *nextTitle=unbranded?@"Agent cursor":@"Codewhale agent cursor";
     if(![self.cursorPanel.title isEqualToString:nextTitle]) self.cursorPanel.title=nextTitle;
-    if(self.cursorView.unbranded!=unbranded) {
+    if(self.cursorPanel.sharingType!=desiredSharing) self.cursorPanel.sharingType=desiredSharing;
+    if(self.cursorView.unbranded!=unbranded || self.cursorView.demoMode!=demoMode) {
       self.cursorView.unbranded=unbranded;
+      self.cursorView.demoMode=demoMode;
       [self.cursorView setNeedsDisplay:YES];
     }
   }
+  [self stopCursorGlide];
   CUAgentCursorPanel *w=self.cursorPanel;
   CGFloat b=kCUAgentCursorBox, top=NSMaxY(NSScreen.screens.firstObject.frame);
   NSRect target=NSMakeRect(round(x-b/2),round(top-y-b/2),b,b);
   BOOL reduceMotion=NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || (self.controls && self.controls.reduceMotionEnabled);
-  BOOL click=cuNumberBool(data[@"click"]) && !reduceMotion;
+  BOOL click=cuNumberBool(data[@"click"]) && !reduceMotion && !demoMode;
   CGFloat shown=cuNumberBool(data[@"covered"])?0.35:1;
   double glide=reduceMotion?0.0:MIN(MAX(cuNumberDouble(data[@"glide_ms"],0),0),600)/1000.0;
   [self.cursorIdle invalidate];
-  self.cursorIdle=[NSTimer scheduledTimerWithTimeInterval:8 target:self selector:@selector(hideAgentCursor:) userInfo:nil repeats:NO];
+  self.cursorIdle=[NSTimer scheduledTimerWithTimeInterval:demoMode?15:8 target:self selector:@selector(hideAgentCursor:) userInfo:nil repeats:NO];
   CUAgentCursorView *view=self.cursorView;
   if(!w.isVisible || w.alphaValue<0.05) {
+    BOOL hasFrom=[data[@"from_x"] isKindOfClass:NSNumber.class] && [data[@"from_y"] isKindOfClass:NSNumber.class];
+    if(demoMode && !reduceMotion && glide>0.01 && hasFrom) {
+      double fx=[data[@"from_x"] doubleValue], fy=[data[@"from_y"] doubleValue];
+      if(isfinite(fx) && isfinite(fy)) {
+        [w setFrame:NSMakeRect(round(fx-b/2),round(top-fy-b/2),b,b) display:NO];
+        w.alphaValue=shown;
+        [w orderFrontRegardless];
+        [self startCursorGlideTo:target.origin duration:glide alpha:shown];
+        return;
+      }
+    }
     [w setFrame:target display:NO];
     if(reduceMotion) {
       w.alphaValue=shown;
@@ -475,12 +578,17 @@ static NSRect cuPreviewFrame(NSRect screen) {
     w.alphaValue=shown;
     return;
   }
+  if(demoMode && glide>0.01) {
+    [self startCursorGlideTo:target.origin duration:glide alpha:shown];
+    return;
+  }
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx){
     ctx.duration=glide; ctx.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
     [[w animator] setFrame:target display:NO]; [[w animator] setAlphaValue:shown];
   } completionHandler:^{ if(click) [view pulse]; }];
 }
 - (void)hideAgentCursor:(NSTimer *)timer {
+  [self stopCursorGlide];
   if(!timer) [self.cursorIdle invalidate];
   self.cursorIdle=nil;
   CUAgentCursorPanel *w=self.cursorPanel;
@@ -489,6 +597,7 @@ static NSRect cuPreviewFrame(NSRect screen) {
                       completionHandler:^{ if(!self.cursorIdle && w.alphaValue<0.05) [w orderOut:nil]; }];
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+  [self stopCursorGlide];
   if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.controls.containerPreview invalidate];
   if(child<=0) return NSTerminateNow;
   int status=0;
@@ -530,6 +639,8 @@ static NSRect cuPreviewFrame(NSRect screen) {
   [_terminateTimer release];
   [_cursorIdle invalidate];
   [_cursorIdle release];
+  [_cursorGlideTimer invalidate];
+  [_cursorGlideTimer release];
   [_previewTimer invalidate];
   [_previewTimer release];
   [_previewPanel release];

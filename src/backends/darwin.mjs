@@ -277,13 +277,13 @@ function agentCursorMeta(tool, args) {
 export function create({ exec }) {
   const runL = (cmd, args, opts) => exec.run(cmd, args, opts);
   const ownerId = crypto.randomUUID();
-  const state = { activeDisplay: 1, lastRaster: null, rasters: new Map(), inputApp: null, foregroundInput: false, explicitBackground: false, priorFrontApp: null, previewEnabled: false, pointer: null, pointerMeta: null, pointerSeq: 0, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
+  const state = { activeDisplay: 1, lastRaster: null, rasters: new Map(), inputApp: null, foregroundInput: false, priorFrontApp: null, previewEnabled: false, pointer: null, pointerMeta: null, pointerSeq: 0, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
   let lastDemoActionAt = 0;
-  const demoActive = () => effectiveDemoMode() && !state.explicitBackground && (!isStrict() || state.foregroundInput) && consent.foregroundDecision("local").state !== "denied";
+  const demoActive = () => effectiveDemoMode();
+  const demoHumanize = () => effectiveDemoMode() && (!isStrict() || state.foregroundInput);
   const demoCleanStageEnabled = () => {
     const raw = String(process.env.CODEWHALE_CU_DEMO_CLEAN_STAGE ?? "").trim().toLowerCase();
-    if (raw === "0" || raw === "false") return false;
-    return demoActive();
+    return demoActive() && (raw === "1" || raw === "true");
   };
   async function demoBeat() {
     if (!demoActive()) return;
@@ -1037,8 +1037,7 @@ export function create({ exec }) {
       throw Object.assign(new ExecError("Update the Computer Use helper before background typing; this helper may borrow keyboard focus."), { code: "app_upgrade_required" });
     }
     const t = safeArgs?.target;
-    let point = null;
-    if (t && Number.isFinite(t.x) && Number.isFinite(t.y)) point = { x: t.x, y: t.y };
+    let point = pointFromElementLike(t);
     if (tool === "hit_test" && safeArgs.perform && Number.isFinite(safeArgs.x) && Number.isFinite(safeArgs.y)) point = { x: safeArgs.x, y: safeArgs.y };
     if (tool === "bg_pointer" || tool === "hid_pointer") {
       const last = [...(safeArgs.steps ?? [])].reverse().find((s) => Number.isFinite(s?.x) && Number.isFinite(s?.y));
@@ -1056,11 +1055,26 @@ export function create({ exec }) {
         const last = state.agentCursorAt;
         const same = last && last.x === point.x && last.y === point.y;
         const parkedNow = state.container?.parked === true;
+        const demo = demoActive();
         if (!same || cursorMeta.click || cursorMeta.kind === "drag" || cursorMeta.kind === "scroll" || Date.now() - last.at > 500) {
+          let glideMs = 0;
+          if (!same && !parkedNow && !effectiveReduceMotion()) {
+            if (demo) {
+              const dist = last
+                ? Math.hypot(point.x - last.x, point.y - last.y)
+                : (Number.isFinite(cursorMeta.from_x) && Number.isFinite(cursorMeta.from_y)
+                  ? Math.hypot(point.x - cursorMeta.from_x, point.y - cursorMeta.from_y)
+                  : 240);
+              glideMs = Math.round(Math.min(460, Math.max(150, 120 + 115 * Math.log2(1 + dist / 35))));
+            } else {
+              glideMs = AGENT_CURSOR_GLIDE_MS;
+            }
+          }
           agentPointer = {
             ...point,
             click: cursorMeta.click,
-            glide_ms: same || parkedNow || effectiveReduceMotion() ? 0 : AGENT_CURSOR_GLIDE_MS,
+            glide_ms: glideMs,
+            ...(demo ? { demo_mode: true } : {}),
             ...(caps?.container === 1 ? {
               ...(cursorMeta.clicks ? { clicks: cursorMeta.clicks } : {}),
               ...(cursorMeta.kind ? { kind: cursorMeta.kind } : {}),
@@ -1105,7 +1119,7 @@ export function create({ exec }) {
       };
       const rpcTimeoutMs = opts.demo_mode && tool === "type"
         ? Math.min(120_000, Math.max(25_000, String(safeArgs?.text ?? "").length * 140 + 10_000))
-        : opts.demo_mode && tool === "hid_pointer"
+        : opts.demo_mode && (tool === "bg_pointer" || tool === "hid_pointer")
           ? 45_000
           : 20_000;
       if (link?.nativeRpc) {
@@ -1291,8 +1305,8 @@ export function create({ exec }) {
     if (targetsVirtual) {
       throw Object.assign(new ExecError("HID pointer input cannot target virtual display coordinates; unpark the window first."), { code: "background_focus_required" });
     }
-    const useDemo = Boolean(extra.demo_mode || demoActive());
-    const wantActivate = Boolean(extra.activate || (useDemo && state.inputApp));
+    const useDemo = Boolean(extra.demo_mode || demoHumanize());
+    const wantActivate = Boolean(extra.activate);
     if (wantActivate && state.inputApp) {
       await native("app_info", { app_ref: state.inputApp, activate: true });
     }
@@ -1310,13 +1324,6 @@ export function create({ exec }) {
   }
 
   async function windowPointer(steps, extra = {}, binding = {}, rawTarget = null) {
-    if (demoActive()) {
-      assertUnboundAllowed();
-      await demoBeat();
-      const res = await hidPointer(steps, { activate: Boolean(state.inputApp), demo_mode: true });
-      noteDemoActionDone();
-      return res;
-    }
     requireFocusControl();
     let autoBound = null;
     if (!state.inputApp) {
@@ -1379,8 +1386,12 @@ export function create({ exec }) {
           }
         }
       }
-      const r = await native("bg_pointer", { steps, ...extra, ...binding });
+      const useDemo = demoHumanize();
+      if (useDemo) await demoBeat();
+      const r = await native("bg_pointer", { steps, ...extra, ...binding }, useDemo ? { demo_mode: true } : {});
+      if (useDemo) noteDemoActionDone();
       return { action_sent: true, strategy: r.strategy ?? "pid-routed", input_scope: "application-window", pointer_moved: false,
+               ...(useDemo || demoActive() ? { demo_mode: true } : {}),
                ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}),
                ...(r.drag_session_detected !== undefined ? { drag_session_detected: r.drag_session_detected } : {}),
                ...(typeof r.verified === "boolean" ? { verified: r.verified, verification_required: r.verification_required } : {}),
@@ -1416,13 +1427,6 @@ export function create({ exec }) {
   async function pointerClick(button, x, y, clicks, strategy = "auto", target) {
     assertInScreen(x, y);
     if (!["auto", "a11y", "event", "app"].includes(strategy)) throw new ExecError(`strategy must be auto, a11y, app or event (got ${JSON.stringify(strategy)})`);
-    if (demoActive() && strategy !== "a11y") {
-      assertUnboundAllowed();
-      await demoBeat();
-      const r = await hidPointer(clickSteps(button, x, y, clicks), { activate: Boolean(state.inputApp), demo_mode: true });
-      noteDemoActionDone();
-      return { ...r, at: { x, y }, button, clicks };
-    }
     let autoBound = null;
     if (!state.inputApp && !canForegroundFallback()) {
       autoBound = await autoBindPoint(x, y, target);
@@ -1434,6 +1438,7 @@ export function create({ exec }) {
         if (button === "right") await requireBackgroundActions();
         let hit = null;
         try {
+          if (demoActive()) await demoBeat();
           hit = await native("hit_test", { x, y, perform: true, ...binding, ...(button === "right" ? { operation: "context" } : {}) });
         } catch (error) {
           if (strategy !== "a11y" && canForegroundFallback() && isRecoverableBackgroundError(error)) {
@@ -1441,7 +1446,9 @@ export function create({ exec }) {
           } else throw error;
         }
         if (hit?.action_sent) {
+          if (demoActive()) noteDemoActionDone();
           return { action_sent: true, strategy: "a11y", action: hit.action, pointer_moved: false, at: { x, y }, button, clicks,
+                   ...(demoActive() ? { demo_mode: true } : {}),
                    ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}),
                    element: { role: hit.element?.role ?? null, label: hit.element?.label ?? null },
                    ...(Number.isFinite(hit.yield_ms) ? { yield_ms: hit.yield_ms } : {}),
@@ -1764,7 +1771,6 @@ export function create({ exec }) {
 
   async function closeSession() {
     state.priorFrontApp = null;
-    state.explicitBackground = false;
     await retirePreview(true).catch(() => {});
     await detachContainer().catch(() => {});
     await browser.close().catch(() => {});
@@ -1827,17 +1833,14 @@ export function create({ exec }) {
 
   async function listWindows({ app_ref } = {}) { return native("list_windows", { app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref }); }
 
-  async function openApplication({ name, bundle_id: bid, pid, url: urlArg, activate } = {}) {
+  async function openApplication({ name, bundle_id: bid, pid, url: urlArg, activate = false } = {}) {
     await checkAgentSharingRevoked();
     syncContainerGeneration();
     if (!name && !bid && !pid) throw new ExecError("open_application needs name, bundle_id or pid");
-    const explicitBg = activate === false;
-    const demoDefaultActivate = effectiveDemoMode() && !explicitBg && !isStrict() && consent.foregroundDecision("local").state !== "denied";
-    const shouldActivate = activate !== undefined ? Boolean(activate) : demoDefaultActivate;
+    const shouldActivate = Boolean(activate);
     const prevContainer = state.container;
     const prevAgentGen = containerAgentGen;
     state.foregroundInput = false;
-    state.explicitBackground = explicitBg;
     state.inputApp = null;
     state.priorFrontApp = null;
     state.heldDrag = null;
@@ -1951,7 +1954,7 @@ export function create({ exec }) {
         updatePreview(true).catch(() => {});
       }
       noteDemoActionDone();
-      return { launched, ...(firstWindow !== undefined ? { first_window: firstWindow } : {}), activate: shouldActivate, keyboard_delivery: shouldActivate ? "foreground-guarded" : "process", input_scope: shouldActivate ? "shared-desktop" : "application", shared_pointer: demoActive(), pointer_route: demoActive() ? "hid-demo" : "pid-routed", ...(demoActive() ? { demo_mode: true } : {}), ...(Number.isInteger(p?.hidden_apps) && p.hidden_apps > 0 ? { hidden_apps: p.hidden_apps } : {}), isolated_desktop: container?.parked === true, ...(container ? { container } : {}), url: urlArg ?? null, resolved: p?.found ? { name: p.name, pid: p.pid, bundle_id: p.bundle_id, frontmost: p.frontmost } : null,
+      return { launched, ...(firstWindow !== undefined ? { first_window: firstWindow } : {}), activate: shouldActivate, keyboard_delivery: shouldActivate ? "foreground-guarded" : "process", input_scope: shouldActivate ? "shared-desktop" : "application", shared_pointer: false, pointer_route: "pid-routed", ...(demoActive() ? { demo_mode: true } : {}), ...(Number.isInteger(p?.hidden_apps) && p.hidden_apps > 0 ? { hidden_apps: p.hidden_apps } : {}), isolated_desktop: container?.parked === true, ...(container ? { container } : {}), url: urlArg ?? null, resolved: p?.found ? { name: p.name, pid: p.pid, bundle_id: p.bundle_id, frontmost: p.frontmost } : null,
         ...(Number.isFinite(p?.yield_ms) && p.yield_ms > 0 ? { yield_ms: p.yield_ms } : {}) };
     } catch (error) {
       if (state.container) await withSignal(null, () => detachContainer()).catch(() => {});
@@ -2161,22 +2164,20 @@ export function create({ exec }) {
       try {
         if (!state.inputApp) autoBound = await autoBindElement(target);
         assertBoundElement(target);
-        if (demoActive() && strategy !== "a11y") {
-          const pt = await demoPointForElement(target);
-          if (pt) {
-            await demoBeat();
-            const r = await hidPointer(clickSteps("left", pt.x, pt.y, 1), { activate: Boolean(state.inputApp), demo_mode: true });
-            noteDemoActionDone();
-            return { ...r, at: pt, button: "left", clicks: 1, element: { role: target.role, label: target.label ?? null }, verified: false, verification_required: "observation",
-              ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
-          }
-        }
         if ((await native("input_capabilities"))?.element_identity !== 1) throw new ExecError("native helper needs an update for element identity validation");
         const semantic = ["AXTextField", "AXTextArea", "AXComboBox", "AXRow", "AXCell", "AXMenuItem"].includes(target.role);
         if (semantic) await requireBackgroundActions();
-        const receipt = await native(semantic ? "click_element" : "perform_action", { target, action: "AXPress" });
+        let cursorTarget = target;
+        if (demoActive()) {
+          const pt = await demoPointForElement(target);
+          if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
+          await demoBeat();
+        }
+        const receipt = await native(semantic ? "click_element" : "perform_action", { target: cursorTarget, action: "AXPress" });
         if (!receipt?.action_sent) throw new ExecError("element press was not acknowledged");
+        if (demoActive()) noteDemoActionDone();
         return { ...receipt, action: receipt.action ?? "AXPress", strategy: "a11y", pointer_moved: false,
+          ...(demoActive() ? { demo_mode: true } : {}),
           element: { role: target.role, label: target.label ?? null }, verified: receipt.verified ?? false, verification_required: "observation",
           ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
       } catch (error) {
@@ -2202,19 +2203,16 @@ export function create({ exec }) {
       const autoBound = !state.inputApp ? await autoBindElement(target) : null;
       try {
         assertBoundElement(target);
+        await requireBackgroundActions();
+        let cursorTarget = target;
         if (demoActive()) {
           const pt = await demoPointForElement(target);
-          if (pt) {
-            await demoBeat();
-            const r = await hidPointer(clickSteps("right", pt.x, pt.y, 1), { activate: Boolean(state.inputApp), demo_mode: true });
-            noteDemoActionDone();
-            return { ...r, at: pt, button: "right", clicks: 1, element: { role: target.role, label: target.label ?? null },
-              ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
-          }
+          if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
+          await demoBeat();
         }
-        await requireBackgroundActions();
-        const res = await native("click_element", { target, context: true });
-        return autoBound ? { ...res, auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : res;
+        const res = await native("click_element", { target: cursorTarget, context: true });
+        if (demoActive()) noteDemoActionDone();
+        return { ...res, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
       } catch (error) {
         if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
         throw error;
@@ -2263,16 +2261,10 @@ export function create({ exec }) {
         { type: MOUSE.left.down, x: from.x, y: from.y, button: 0, clickState: 1, delayMs: 60 },
       ];
       let last = from;
-      if (demoActive()) {
-        for (const p of [...held.path, loc]) {
-          steps.push({ type: MOUSE.left.dragged, x: p.x, y: p.y, button: 0, clickState: 1, delayMs: 30 });
-        }
-      } else {
-        for (const p of [...held.path, loc]) {
-          const n = Math.max(1, Math.min(12, Math.ceil(Math.hypot(p.x - last.x, p.y - last.y) / 20)));
-          for (let i = 1; i <= n; i++) steps.push({ type: MOUSE.left.dragged, x: last.x + ((p.x - last.x) * i) / n, y: last.y + ((p.y - last.y) * i) / n, button: 0, clickState: 1, delayMs: 30 });
-          last = p;
-        }
+      for (const p of [...held.path, loc]) {
+        const n = Math.max(1, Math.min(12, Math.ceil(Math.hypot(p.x - last.x, p.y - last.y) / 20)));
+        for (let i = 1; i <= n; i++) steps.push({ type: MOUSE.left.dragged, x: last.x + ((p.x - last.x) * i) / n, y: last.y + ((p.y - last.y) * i) / n, button: 0, clickState: 1, delayMs: 30 });
+        last = p;
       }
       steps.push({ type: MOUSE.left.up, x: loc.x, y: loc.y, button: 0, clickState: 1, delayMs: 80 });
       const r = await windowPointer(steps, {}, held.binding);
@@ -2293,46 +2285,45 @@ export function create({ exec }) {
       return { ...(await windowPointer(steps, {}, pointerBinding(from), from)), from, to };
     },
     scroll: async ({ target, direction = "down", amount = 5 } = {}) => {
-      if (demoActive()) {
-        let autoBound = null;
-        try {
-          if (target?.type === "element") {
-            if (!state.inputApp) autoBound = await autoBindElement(target);
-            assertBoundElement(target);
-          }
-          const pt = target?.type === "element" ? await demoPointForElement(target) : (Number.isFinite(target?.x) && Number.isFinite(target?.y) ? { x: target.x, y: target.y } : null);
-          if (pt) {
-            assertInScreen(pt.x, pt.y);
-            assertUnboundAllowed();
-            const dx = direction === "left" ? amount : direction === "right" ? -amount : 0;
-            const dy = direction === "up" ? amount : direction === "down" ? -amount : 0;
-            const notches = Math.max(1, Math.min(100, Math.round(amount)));
-            const steps = [];
-            for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: pt.x, y: pt.y, delayMs: 15 });
-            await demoBeat();
-            const res = await hidPointer(steps, { activate: Boolean(state.inputApp), demo_mode: true });
-            noteDemoActionDone();
-            return { ...res, ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, verified: false, verification_required: "observation" };
-          }
-        } catch (error) {
-          if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
-          throw error;
-        }
-      }
-      assertInScreen(target?.x, target?.y);
+      if (target?.type !== "element") assertInScreen(target?.x, target?.y);
       let autoBound = null;
-      if (!state.inputApp && target.type === "element") {
+      if (!state.inputApp && target?.type === "element") {
         autoBound = await autoBindElement(target);
       } else if (!state.inputApp && !canForegroundFallback()) {
         autoBound = await autoBindPoint(target.x, target.y, target);
       }
       try {
+        if (demoHumanize()) {
+          if (target?.type === "element") assertBoundElement(target);
+          const pt = target?.type === "element" ? await demoPointForElement(target) : (Number.isFinite(target?.x) && Number.isFinite(target?.y) ? { x: target.x, y: target.y } : null);
+          if (pt) {
+            assertInScreen(pt.x, pt.y);
+            const dx = direction === "left" ? amount : direction === "right" ? -amount : 0;
+            const dy = direction === "up" ? amount : direction === "down" ? -amount : 0;
+            const notches = Math.max(1, Math.min(100, Math.round(amount)));
+            const steps = [];
+            for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: pt.x, y: pt.y, delayMs: 15 });
+            try {
+              const res = await windowPointer(steps, {}, pointerBinding(target), target);
+              return { ...res, ...(autoBound && !res.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, verified: false, verification_required: "observation" };
+            } catch (scrollErr) {
+              if (target?.type === "element" && !scrollErr?.inputMayHaveBeenSent && !NON_FALLBACK_ELEMENT_CODES.has(scrollErr?.code) && isRecoverableBackgroundError(scrollErr)) {
+                await requireBackgroundActions();
+                const res = await native("scroll_element", { target: { ...target, x: pt.x, y: pt.y }, direction, amount });
+                noteDemoActionDone();
+                return { ...res, demo_mode: true, ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
+              }
+              throw scrollErr;
+            }
+          }
+        }
         if (!state.foregroundInput && state.inputApp) {
           await requireBackgroundActions();
-          if (target.type === "element") {
+          if (target?.type === "element") {
             assertBoundElement(target);
-            const res = await native("scroll_element", { target, direction, amount });
-            return autoBound ? { ...res, auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : res;
+            const pt = demoActive() ? await demoPointForElement(target) : null;
+            const res = await native("scroll_element", { target: pt ? { ...target, x: pt.x, y: pt.y } : target, direction, amount });
+            return { ...res, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
           }
           let receipt = null;
           try {
@@ -2341,49 +2332,54 @@ export function create({ exec }) {
           } catch (error) {
             if (!(canForegroundFallback() && isRecoverableBackgroundError(error))) throw error;
           }
-          if (receipt?.action_sent) return { ...receipt, ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
+          if (receipt?.action_sent) return { ...receipt, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
           const caps = await native("input_capabilities");
           if (caps?.window_record !== 1 && !(canForegroundFallback() && caps?.hid_pointer === 1)) {
             throw Object.assign(new ExecError(`No background scrollbar at this point (${receipt?.reason ?? "not_found"}); choose an observed scroll area or a separate computer.`), { code: "background_scroll_unavailable" });
           }
         }
+        const pt = target?.type === "element" ? await demoPointForElement(target) : target;
+        assertInScreen(pt?.x, pt?.y);
         const dx = direction === "left" ? amount : direction === "right" ? -amount : 0;
         const dy = direction === "up" ? amount : direction === "down" ? -amount : 0;
         const notches = Math.max(1, Math.min(100, Math.round(amount)));
         const steps = [];
-        for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: target.x, y: target.y, delayMs: 15 });
+        for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: pt.x, y: pt.y, delayMs: 15 });
         const res = await windowPointer(steps, {}, pointerBinding(target));
         return { ...res, ...(autoBound && !res.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, verified: false, verification_required: "observation" };
       } catch (error) {
-        if (autoBound) await withSignal(null, () => rollbackBinding());
+        if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
         throw error;
       }
     },
     type: async ({ text, delivery, target } = {}) => {
       assertUnboundAllowed();
-      const safe = { text, ...(delivery !== undefined ? { delivery } : {}), ...(target !== undefined ? { target } : {}) };
-      if (demoActive()) {
-        await demoBeat();
-        const res = await native("type", { ...safe, delivery: "events" }, {
-          foreground_input: true,
-          activate_if_needed: Boolean(state.inputApp),
-          allow_frontmost: !state.inputApp,
-          demo_mode: true,
-        });
-        noteDemoActionDone();
-        return res;
+      let cursorTarget = target;
+      if (demoActive() && target?.type === "element" && !pointFromElementLike(target)) {
+        const pt = await demoPointForElement(target);
+        if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
       }
-      if (delivery === "events" && !state.foregroundInput && isStrict() && (await native("input_capabilities"))?.window_text_input !== 1) {
+      const useDemo = demoHumanize();
+      const effectiveDelivery = useDemo ? "events" : delivery;
+      const safe = { text, ...(effectiveDelivery !== undefined ? { delivery: effectiveDelivery } : {}), ...(cursorTarget !== undefined ? { target: cursorTarget } : {}) };
+      if (effectiveDelivery === "events" && !state.foregroundInput && isStrict() && (await native("input_capabilities"))?.window_text_input !== 1) {
         throw Object.assign(new ExecError("Update Computer Use before requesting confirmed window-routed text events."), { code: "app_upgrade_required" });
       }
+      const demoOpts = useDemo ? { demo_mode: true } : {};
+      if (useDemo) await demoBeat();
       if (!state.inputApp && canForegroundFallback()) {
-        return native("type", safe, { foreground_input: true, allow_frontmost: true });
+        const res = await native("type", safe, { foreground_input: true, allow_frontmost: true, ...demoOpts });
+        if (useDemo) noteDemoActionDone();
+        return res;
       }
       try {
-        return await native("type", safe);
+        const res = await native("type", safe, demoOpts);
+        if (useDemo) noteDemoActionDone();
+        return res;
       } catch (error) {
         if (!state.foregroundInput && canForegroundFallback() && isRecoverableBackgroundError(error)) {
-          const fallback = await native("type", safe, { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
+          const fallback = await native("type", safe, { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp, ...demoOpts });
+          if (useDemo) noteDemoActionDone();
           return { ...fallback, fallback_from: error.code ?? "background_unavailable" };
         }
         throw error;
@@ -2393,31 +2389,20 @@ export function create({ exec }) {
       assertUnboundAllowed();
       const { flags, code, key } = parseChord(text);
       const n = Math.max(1, Math.min(100, repeat));
-      if (demoActive()) {
-        await demoBeat();
-        let yieldMs = 0;
-        let receipt = {};
-        const keyOpts = { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp };
-        for (let i = 0; i < n; i++) {
-          const dwell = 18 + Math.floor(Math.random() * 18);
-          const press = await withPressedKey(code, flags, () => wait(dwell), keyOpts) ?? {};
-          receipt = press;
-          if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
-          if (i < n - 1) await wait(55 + Math.floor(Math.random() * 35));
-        }
-        noteDemoActionDone();
-        return { ...receipt, action_sent: true, key, code, keyboard_delivery: "foreground-guarded", demo_mode: true, repeat: n, ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
-      }
+      const useDemo = demoHumanize();
+      if (useDemo) await demoBeat();
+      const repeatGap = () => (useDemo ? 55 + Math.floor(Math.random() * 35) : 30);
       if (!state.inputApp && canForegroundFallback()) {
         let yieldMs = 0;
         let receipt = {};
         for (let i = 0; i < n; i++) {
-          const press = await withPressedKey(code, flags, () => {}, { foreground_input: true, allow_frontmost: true }) ?? {};
+          const press = await withPressedKey(code, flags, () => (useDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, allow_frontmost: true }) ?? {};
           receipt = press;
           if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
-          if (i < n - 1) await wait(30);
+          if (i < n - 1) await wait(repeatGap());
         }
-        return { ...receipt, action_sent: true, key, code, keyboard_delivery: "foreground-fallback", repeat: n, ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
+        if (useDemo) noteDemoActionDone();
+        return { ...receipt, action_sent: true, key, code, keyboard_delivery: "foreground-fallback", ...(useDemo ? { demo_mode: true } : {}), repeat: n, ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
       }
       const routed = target != null || (!state.foregroundInput && (flags !== 0 || !isStrict()));
       if (routed) requireFocusControl();
@@ -2441,17 +2426,18 @@ export function create({ exec }) {
             if (!state.foregroundInput && canForegroundFallback() && isRecoverableBackgroundError(error)) {
               usedFallback = true;
               fallbackFrom = error.code ?? "background_unavailable";
-              press = await withPressedKey(code, flags, () => {}, { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
+              press = await withPressedKey(code, flags, () => (useDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
             } else throw error;
           }
         } else {
-          press = await withPressedKey(code, flags, () => {}, usedFallback ? { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp } : {});
+          press = await withPressedKey(code, flags, () => (useDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), usedFallback ? { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp } : {});
         }
         receipt = press ?? {};
         if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
-        if (i < n - 1) await wait(30);
+        if (i < n - 1) await wait(repeatGap());
       }
-      return { ...receipt, action_sent: true, key, code, keyboard_delivery: usedFallback ? "foreground-fallback" : routed ? "process" : state.foregroundInput ? "foreground-guarded" : "process", repeat: n,
+      if (useDemo) noteDemoActionDone();
+      return { ...receipt, action_sent: true, key, code, keyboard_delivery: usedFallback ? "foreground-fallback" : routed ? "process" : state.foregroundInput ? "foreground-guarded" : "process", ...(useDemo ? { demo_mode: true } : {}), repeat: n,
         ...(fallbackFrom ? { fallback_from: fallbackFrom } : {}),
         ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
     },
@@ -2472,29 +2458,35 @@ export function create({ exec }) {
       const autoBound = !state.inputApp ? await autoBindElement(target) : null;
       try {
         assertBoundElement(target);
-        if (demoActive() && typeof value === "string" && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea"].includes(target.role)) {
+        let cursorTarget = target;
+        if (demoActive()) {
           const pt = await demoPointForElement(target);
-          if (pt) {
+          if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
+        }
+        if (demoHumanize() && typeof value === "string" && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea"].includes(target.role)) {
+          try {
             await demoBeat();
-            await hidPointer(clickSteps("left", pt.x, pt.y, 1), { activate: Boolean(state.inputApp), demo_mode: true });
+            await requireBackgroundActions();
+            await native("click_element", { target: cursorTarget });
             const cur = await native("get_value", { target }).catch(() => null);
             const existing = typeof cur?.value === "string" ? cur.value : "";
-            const keyOpts = { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp };
             if (existing.length > 0) {
               try {
                 await native("select_text", { target, text_range: [0, existing.length] });
               } catch (selErr) {
                 if (NON_FALLBACK_ELEMENT_CODES.has(selErr?.code)) throw selErr;
-                await withPressedKey(KEY_CODES.a, MODIFIERS.cmd, () => wait(22), keyOpts);
+                if (state.foregroundInput) await withPressedKey(KEY_CODES.a, MODIFIERS.cmd, () => wait(22));
+                else await native("bg_key", { code: KEY_CODES.a, flags: MODIFIERS.cmd, target });
               }
               await wait(55 + Math.floor(Math.random() * 45));
             }
             if (value.length === 0) {
               if (existing.length > 0) {
-                await withPressedKey(KEY_CODES.backspace, 0, () => wait(20), keyOpts);
+                if (state.foregroundInput) await withPressedKey(KEY_CODES.backspace, 0, () => wait(20));
+                else await native("bg_key", { code: KEY_CODES.backspace, flags: 0, target });
               }
             } else {
-              await native("type", { text: value, delivery: "events" }, { ...keyOpts, demo_mode: true });
+              await native("type", { text: value, delivery: "events", target: cursorTarget }, { demo_mode: true });
             }
             noteDemoActionDone();
             const afterRead = await native("get_value", { target }).catch(() => null);
@@ -2502,18 +2494,23 @@ export function create({ exec }) {
             const verified = after === value;
             return {
               action_sent: true,
-              strategy: "hid-demo",
+              strategy: state.foregroundInput ? "foreground-demo" : "window-routed",
               demo_mode: true,
+              pointer_moved: false,
               role: target.role,
               after,
               verified,
               verification_scope: "control-value",
               ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}),
             };
+          } catch (demoErr) {
+            if (demoErr?.inputMayHaveBeenSent || NON_FALLBACK_ELEMENT_CODES.has(demoErr?.code) || !isRecoverableBackgroundError(demoErr)) {
+              throw demoErr;
+            }
           }
         }
-        const res = await native("set_value", { target, value });
-        return autoBound ? { ...res, auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : res;
+        const res = await native("set_value", { target: cursorTarget, value });
+        return { ...res, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
       } catch (error) {
         if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
         if (!/web area/i.test(error.message)) throw error;
@@ -2526,20 +2523,15 @@ export function create({ exec }) {
       const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
       const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
       if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
+      let cursorTarget = bound;
       if (demoActive()) {
         const pt = await demoPointForElement(bound);
-        if (pt) {
-          const sameAsBound = state.inputApp && bound.app_ref?.pid === state.inputApp.pid;
-          if (!sameAsBound && bound.app_ref) {
-            await native("app_info", { app_ref: bound.app_ref, activate: true });
-          }
-          await demoBeat();
-          const r = await hidPointer(clickSteps("left", pt.x, pt.y, 1), { activate: Boolean(sameAsBound), demo_mode: true });
-          noteDemoActionDone();
-          return { ...r, focused: true };
-        }
+        if (pt) cursorTarget = { ...bound, x: pt.x, y: pt.y };
+        await demoBeat();
       }
-      return native("focus_element", { target: bound });
+      const res = await native("focus_element", { target: cursorTarget });
+      if (demoActive()) noteDemoActionDone();
+      return demoActive() ? { ...res, demo_mode: true } : res;
     },
     get_value: ({ target } = {}) => {
       if (!target || typeof target !== "object") throw new ExecError("get_value needs an element target");

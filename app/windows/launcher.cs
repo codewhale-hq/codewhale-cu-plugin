@@ -150,6 +150,12 @@ namespace CodewhaleComputerUseApp {
       } catch { }
     }
 
+    public static void SetCaptureExclusion(IntPtr hwnd, bool exclude) {
+      try {
+        SetWindowDisplayAffinity(hwnd, exclude ? WDA_EXCLUDEFROMCAPTURE : 0u);
+      } catch { }
+    }
+
     public static bool SystemPrefersReducedMotion() {
       try {
         bool animEnabled = true;
@@ -289,6 +295,7 @@ namespace CodewhaleComputerUseApp {
     private bool rightRipple;
     private bool reduceMotion;
     private bool unbranded;
+    private bool demoMode;
     private bool active;
 
     public AgentCursorOverlayForm() {
@@ -321,9 +328,10 @@ namespace CodewhaleComputerUseApp {
       Native.ExcludeFromCapture(Handle);
     }
 
-    public void ShowCursorEvent(int x, int y, string kind, bool click, int clicks, int glideMs, bool reduce, bool unbrandedMode) {
+    public void ShowCursorEvent(int x, int y, string kind, bool click, int clicks, int glideMs, bool reduce, bool unbrandedMode, bool demo) {
       reduceMotion = reduce || Native.SystemPrefersReducedMotion();
-      unbranded = unbrandedMode;
+      demoMode = demo;
+      unbranded = unbrandedMode || demo;
       DateTime now = DateTime.UtcNow;
       if (!active || reduceMotion || glideMs <= 0) {
         curX = x;
@@ -341,7 +349,7 @@ namespace CodewhaleComputerUseApp {
         glideStart = now;
         glideDurationMs = Math.Min(450, Math.Max(40, glideMs));
       }
-      if (click && !reduceMotion) {
+      if (click && !reduceMotion && !demoMode) {
         hasRipple = true;
         rippleStart = now;
         doubleRipple = clicks >= 2;
@@ -352,7 +360,7 @@ namespace CodewhaleComputerUseApp {
       lastActivity = now;
       active = true;
       if (!IsHandleCreated) CreateHandle();
-      Native.ExcludeFromCapture(Handle);
+      Native.SetCaptureExclusion(Handle, !demoMode);
       if (!Visible) Show();
       RenderFrame(now);
       if (!animTimer.Enabled) animTimer.Start();
@@ -362,6 +370,13 @@ namespace CodewhaleComputerUseApp {
       active = false;
       animTimer.Stop();
       if (Visible) Hide();
+    }
+
+    public void UpdateDisplayMode(bool unbrandedMode, bool demo) {
+      demoMode = demo;
+      unbranded = unbrandedMode || demo;
+      if (IsHandleCreated) Native.SetCaptureExclusion(Handle, !demoMode);
+      if (active && Visible) RenderFrame(DateTime.UtcNow);
     }
 
     protected override void Dispose(bool disposing) {
@@ -378,7 +393,8 @@ namespace CodewhaleComputerUseApp {
       }
       DateTime now = DateTime.UtcNow;
       double idleMs = (now - lastActivity).TotalMilliseconds;
-      if (idleMs > 2400) {
+      double maxIdleMs = demoMode ? 15000.0 : 2400.0;
+      if (idleMs > maxIdleMs) {
         HideImmediately();
         return;
       }
@@ -394,7 +410,8 @@ namespace CodewhaleComputerUseApp {
 
     private void RenderFrame(DateTime now) {
       double idleMs = (now - lastActivity).TotalMilliseconds;
-      double alphaScale = idleMs <= 1600 ? 1.0 : Math.Max(0.0, 1.0 - (idleMs - 1600.0) / 800.0);
+      double fadeStartMs = demoMode ? 14200.0 : 1600.0;
+      double alphaScale = idleMs <= fadeStartMs ? 1.0 : Math.Max(0.0, 1.0 - (idleMs - fadeStartMs) / 800.0);
       byte masterAlpha = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(255 * alphaScale)));
       if (masterAlpha == 0) return;
 
@@ -1162,7 +1179,7 @@ namespace CodewhaleComputerUseApp {
         });
       };
 
-      demoModeCheck = MakeCheck("Demo mode (human cursor, typing & clean screen)", 272);
+      demoModeCheck = MakeCheck("Demo mode (neutral 2nd cursor, human typing & clean screen)", 272);
       demoModeCheck.CheckedChanged += delegate {
         if (suppressControlEvents) return;
         this.sendCommand(new Dictionary<string, object> {
@@ -1495,7 +1512,7 @@ namespace CodewhaleComputerUseApp {
       autoPreviewMenuItem.Click += delegate { SetSetting("autoShowPreview", !state.AutoShowPreview); };
       unbrandedMenuItem = new ToolStripMenuItem("Unbranded mode (hide branding)");
       unbrandedMenuItem.Click += delegate { SetSetting("unbranded", !state.Unbranded); };
-      demoModeMenuItem = new ToolStripMenuItem("Demo mode (human cursor, typing & clean screen)");
+      demoModeMenuItem = new ToolStripMenuItem("Demo mode (neutral 2nd cursor, human typing & clean screen)");
       demoModeMenuItem.Click += delegate { SetSetting("demoMode", !state.DemoMode); };
 
       quickSettings.DropDownItems.Add(modeWindowItem);
@@ -1905,7 +1922,7 @@ namespace CodewhaleComputerUseApp {
     }
 
     private void HandleCursorMessage(Dictionary<string, object> c) {
-      if (!state.AgentCursor || state.DemoMode) {
+      if (!state.AgentCursor && !state.DemoMode) {
         cursorOverlay.HideImmediately();
         return;
       }
@@ -1916,7 +1933,7 @@ namespace CodewhaleComputerUseApp {
       int clicks = ReadInt(c, "clicks", click ? 1 : 0);
       int glideMs = ReadInt(c, "glide_ms", 180);
       bool reduce = ReadBool(c, "reduce_motion", false) || state.ReduceMotion;
-      cursorOverlay.ShowCursorEvent(x, y, kind, click, clicks, glideMs, reduce, state.Unbranded);
+      cursorOverlay.ShowCursorEvent(x, y, kind, click, clicks, glideMs, reduce, state.Unbranded, state.DemoMode);
       floatingPreview.UpdateCursor(x, y);
     }
 
@@ -1940,7 +1957,8 @@ namespace CodewhaleComputerUseApp {
       state.DemoMode = ReadBool(msg, "demoMode", state.DemoMode);
       state.Unbranded = ReadBool(msg, "unbranded", state.Unbranded || state.DemoMode);
 
-      if (!state.AgentCursor || state.DemoMode) cursorOverlay.HideImmediately();
+      if (!state.AgentCursor && !state.DemoMode) cursorOverlay.HideImmediately();
+      else cursorOverlay.UpdateDisplayMode(state.Unbranded, state.DemoMode);
 
       state.Sessions.Clear();
       object sessObj;
