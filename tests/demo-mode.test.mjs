@@ -20,6 +20,7 @@ import { appRequest, appSessionRequest, hello } from "../src/app-socket.mjs";
 import { createBridgeServer } from "../src/bridge-server.mjs";
 import { createNativePrompt } from "../src/native-prompt.mjs";
 import { create as createDarwin } from "../src/backends/darwin.mjs";
+import { matchesRenderer } from "../src/backends/darwin-chromium.mjs";
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -354,6 +355,8 @@ test("darwin backend keeps Demo Mode in background with a second neutral cursor,
   assert.equal(elPressCall.args.agent_pointer.x, 120);
   assert.equal(elPressCall.args.agent_pointer.y, 90);
   assert.equal(elPressCall.args.agent_pointer.demo_mode, true);
+  assert.ok(Number.isFinite(elPressCall.args.agent_pointer.from_x) && Number.isFinite(elPressCall.args.agent_pointer.from_y), "first Demo Mode action synthesizes smooth entry from_x/from_y");
+  assert.ok(Math.hypot(elPressCall.args.agent_pointer.x - elPressCall.args.agent_pointer.from_x, elPressCall.args.agent_pointer.y - elPressCall.args.agent_pointer.from_y) >= 40);
   assert.ok(elPressCall.args.agent_pointer.glide_ms >= 150 && elPressCall.args.agent_pointer.glide_ms <= 460);
   assert.equal(calls.some((c) => c.tool === "hid_pointer"), false);
 
@@ -481,9 +484,23 @@ test("macOS native Demo Mode planners (Bezier glide, trackpad scroll, typing cad
   assert.match(launcher, /startCursorGlideTo:/);
   assert.match(launcher, /tickCursorGlide:/);
   assert.match(launcher, /self\.cursorView\.demoMode/);
+  assert.match(launcher, /\(!demoMode && cuNumberBool\(data\[@"covered"\]\)\)\?0\.35:1\.0/);
+  assert.match(launcher, /alphaU=\(self\.cursorGlideStartAlpha<0\.05\)/);
   assert.match(winLauncher, /Demo mode \(neutral 2nd cursor, human typing & clean screen\)/);
   assert.match(winLauncher, /SetCaptureExclusion/);
   assert.match(winLauncher, /state\.DemoMode/);
+
+  const axSrc = fs.readFileSync(path.join(ROOT, "src", "backends", "darwin-accessibility.m"), "utf8");
+  const recSrc = fs.readFileSync(path.join(ROOT, "src", "backends", "darwin-recording.h"), "utf8");
+  assert.match(axSrc, /BOOL isFront = cuFrontmostIsPid\(a\.processIdentifier\);/);
+  assert.match(axSrc, /if\(!inContainer && !demoMode\)/);
+  assert.match(axSrc, /cuEmitAgentPointer\(args, nil, args\)/);
+  assert.match(axSrc, /context\[@"web_chain"\]=chain/);
+  assert.match(axSrc, /element_stale: element moved since observation/);
+  assert.match(recSrc, /initWithDisplay:display includingApplications:keepApps exceptingWindows:exceptWins/);
+  assert.match(recSrc, /AVVideoColorPrimaries_ITU_R_709_2/);
+  assert.match(recSrc, /CGDisplayModeGetPixelWidth/);
+  assert.match(recSrc, /\\"unobstructed\\":%s/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-demo-native-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -553,4 +570,209 @@ test("macOS native Demo Mode planners (Bezier glide, trackpad scroll, typing cad
   ]) {
     assert.equal(ask({ kind: "keep_visible", bundle_id, name }).keep, expected, `keep_visible mismatch for ${bundle_id}`);
   }
+});
+
+test("matchesRenderer supports embedded Electron webview side panels while keeping strict identity and geometry guards", () => {
+  const ctx = {
+    window: { id: 10, x: 200, y: 100, w: 1000, h: 1000 },
+    web: { x: 648, y: 180, w: 552, h: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract" },
+  };
+  assert.equal(matchesRenderer(ctx, { x: 0, y: 0, w: 552, h: 854, iw: 552, ih: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract", hidden: false }, "webview"), true);
+  assert.equal(matchesRenderer(ctx, { x: 200, y: 100, w: 1000, h: 1000, iw: 552, ih: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract", hidden: false }, "webview"), true);
+  assert.equal(matchesRenderer(ctx, { x: 648, y: 180, w: 552, h: 854, iw: 552, ih: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract", hidden: false }, "page"), true);
+  assert.equal(matchesRenderer(ctx, { x: 0, y: 0, w: 552, h: 854, iw: 552, ih: 854, title: "Other Page", url: "http://127.0.0.1:4173/contract", hidden: false }, "webview"), false);
+  assert.equal(matchesRenderer(ctx, { x: 0, y: 0, w: 552, h: 854, iw: 552, ih: 854, title: "Contract Review", url: "http://127.0.0.1:4173/other", hidden: false }, "webview"), false);
+  assert.equal(matchesRenderer(ctx, { x: 0, y: 0, w: 552, h: 854, iw: 552, ih: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract", hidden: true }, "webview"), false);
+  assert.equal(matchesRenderer(ctx, { x: 0, y: 0, w: 552, h: 854, iw: 900, ih: 300, title: "Contract Review", url: "http://127.0.0.1:4173/contract", hidden: false }, "webview"), false);
+  assert.equal(matchesRenderer(ctx, { x: NaN, y: 0, w: 552, h: 854, iw: 552, ih: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract", hidden: false }, "webview"), false);
+  assert.equal(matchesRenderer(ctx, { x: 0, y: 0, w: 0, h: 0, iw: 552, ih: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract", hidden: false }, "page"), false);
+  assert.equal(matchesRenderer(ctx, { x: 648, y: 180, w: 276, h: 427, iw: 276, ih: 427, title: "Contract Review", url: "http://127.0.0.1:4173/contract", hidden: false }, "page"), false);
+  const topCtx = {
+    window: { id: 11, x: 100, y: 50, w: 1200, h: 800 },
+    web: { x: 100, y: 120, w: 1200, h: 730, title: "App", url: "https://example.com" },
+  };
+  assert.equal(matchesRenderer(topCtx, { x: 100, y: 50, w: 1200, h: 800, iw: 1200, ih: 730, title: "App", url: "https://example.com/", hidden: false }, "page"), true);
+});
+
+test("Demo Mode synchronizes second neutral cursor with Chromium/Electron webview hover and click CDP events and falls back cleanly without debug port", async (t) => {
+  const http = await import("node:http");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-demo-cdp-"));
+  const fakeHelper = path.join(dir, "fake-helper");
+  fs.writeFileSync(fakeHelper, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const keys = ["CODEWHALE_CU_STATE_DIR", "CODEWHALE_CU_DEMO_MODE", "CODEWHALE_CU_REDUCE_MOTION", "CODEWHALE_CU_HELPER_BIN", "CODEWHALE_CU_APPROVAL", "CODEWHALE_CU_AGENT_CURSOR", "CODEWHALE_CU_AGENT"];
+  const savedEnv = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const savedWs = globalThis.WebSocket;
+  for (const k of keys) delete process.env[k];
+  process.env.CODEWHALE_CU_STATE_DIR = dir;
+  process.env.CODEWHALE_CU_DEMO_MODE = "1";
+  process.env.CODEWHALE_CU_REDUCE_MOTION = "0";
+  process.env.CODEWHALE_CU_HELPER_BIN = fakeHelper;
+  process.env.CODEWHALE_CU_APPROVAL = "standard";
+
+  const mouseEvents = [];
+  let serverPort = 0;
+  let debugPortEnabled = true;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify([
+        { type: "page", id: "shell", title: "OpenClaw", url: "app://openclaw", webSocketDebuggerUrl: `ws://127.0.0.1:${serverPort}/devtools/page/shell` },
+        { type: "webview", id: "wv1", title: "Contract Review", url: "http://127.0.0.1:4173/contract", webSocketDebuggerUrl: `ws://127.0.0.1:${serverPort}/devtools/page/wv1` },
+      ]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  serverPort = server.address().port;
+
+  const eventLog = [];
+  globalThis.WebSocket = class MockCdpWs {
+    constructor(href) {
+      this.href = href;
+      this.listeners = {};
+      queueMicrotask(() => this.emit("open", {}));
+    }
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+    emit(type, ev) { for (const fn of this.listeners[type] ?? []) fn(ev); }
+    close() { queueMicrotask(() => this.emit("close", {})); }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      const isWebview = this.href.endsWith("/wv1");
+      let result = {};
+      if (msg.method === "Page.getFrameTree") result = { frameTree: { frame: { id: isWebview ? "F_WV" : "F_SHELL", loaderId: "L1" } } };
+      else if (msg.method === "Page.createIsolatedWorld") result = { executionContextId: isWebview ? 2 : 1 };
+      else if (msg.method === "Runtime.evaluate") {
+        const val = isWebview
+          ? { x: 0, y: 0, w: 552, h: 854, iw: 552, ih: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract", hidden: false }
+          : { x: 200, y: 100, w: 1000, h: 1000, iw: 1000, ih: 1000, title: "OpenClaw", url: "app://openclaw", hidden: false };
+        result = { result: { value: JSON.stringify(val) } };
+      } else if (msg.method === "Input.dispatchMouseEvent") {
+        mouseEvents.push({ at: Date.now(), ...msg.params });
+        eventLog.push(`cdp:${msg.params.type}:${Math.round(msg.params.x)},${Math.round(msg.params.y)}`);
+      }
+      queueMicrotask(() => this.emit("message", { data: JSON.stringify({ id: msg.id, result }) }));
+    }
+  };
+
+  t.after(async () => {
+    fakeLink.alive = false;
+    globalThis.WebSocket = savedWs;
+    await new Promise((resolve) => server.close(resolve));
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const cursorCalls = [];
+  const axCalls = [];
+  const fakeLink = {
+    alive: true,
+    nativeRpc: false,
+    container: false,
+    close() {},
+    async request(method) {
+      if (method === "hello") return { ok: true, agent: 1 };
+      if (method === "arm" || method === "intent") return { ok: true, action: 1 };
+      if (method === "settle") return { ok: true };
+      return { ok: true };
+    },
+  };
+  const webCtx = {
+    chromium: true,
+    pid: 7777,
+    window: { id: 99, x: 200, y: 100, w: 1000, h: 1000 },
+    web: { x: 648, y: 180, w: 552, h: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract" },
+  };
+  const fakeExec = {
+    startAgent: () => fakeLink,
+    async run(cmd, argv) {
+      if (cmd === "/bin/ps") {
+        return { code: 0, stdout: debugPortEnabled ? `/Applications/OpenClaw.app/Contents/MacOS/OpenClaw --remote-debugging-port=${serverPort}\n` : `/Applications/OpenClaw.app/Contents/MacOS/OpenClaw\n`, stderr: "" };
+      }
+      if (cmd === "/usr/sbin/lsof") {
+        return { code: 0, stdout: debugPortEnabled ? `p7777\nn127.0.0.1:${serverPort}\n` : "", stderr: "" };
+      }
+      if (cmd !== fakeHelper) return { code: 0, stdout: "", stderr: "" };
+      const req = JSON.parse(argv[0]);
+      const { tool, args } = req;
+      if (tool === "input_capabilities") {
+        return { code: 0, stdout: JSON.stringify({ agent: 1, pid_input: 1, agent_cursor: 1, input_lease: 1, element_identity: 1, background_actions: 1, background_focus_guard: 1, window_record: 1, pointer_context: 1, pointer_owner_validation: 1, container: 1 }), stderr: "" };
+      }
+      if (tool === "app_info") {
+        return { code: 0, stdout: JSON.stringify({ found: true, name: "OpenClaw", pid: 7777, bundle_id: "ai.openclaw.app", frontmost: false }), stderr: "" };
+      }
+      if (tool === "pointer_context") {
+        return { code: 0, stdout: JSON.stringify(webCtx), stderr: "" };
+      }
+      if (tool === "agent_cursor") {
+        cursorCalls.push(args);
+        eventLog.push(`cursor:${Math.round(args.x)},${Math.round(args.y)}`);
+        return { code: 0, stdout: JSON.stringify({ shown: true, glide_ms: args.glide_ms ?? 0 }), stderr: "" };
+      }
+      if (tool === "perform_action") {
+        axCalls.push(args);
+        return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "a11y" }), stderr: "" };
+      }
+      return { code: 0, stdout: JSON.stringify({ action_sent: true }), stderr: "" };
+    },
+    async runInputLease() {
+      return {
+        receipt: webCtx,
+        async send() { return { validated: true }; },
+        async release() {},
+      };
+    },
+  };
+
+  const darwin = createDarwin({ exec: fakeExec });
+  await darwin.open_application({ name: "OpenClaw" });
+
+  const hover = await darwin.mouse_move({ target: { x: 848, y: 380 } });
+  assert.equal(hover.strategy, "chromium-cdp");
+  assert.equal(hover.demo_mode, true);
+  assert.equal(hover.pointer_moved, false);
+  assert.equal(cursorCalls.length, 1);
+  assert.equal(cursorCalls[0].demo_mode, true);
+  assert.ok(Number.isFinite(cursorCalls[0].from_x) && Number.isFinite(cursorCalls[0].from_y));
+  assert.deepEqual(eventLog.slice(0, 2), ["cursor:848,380", "cdp:mouseMoved:200,200"]);
+
+  mouseEvents.length = 0;
+  const el = { type: "element", app_ref: { pid: 7777 }, windowIndex: 0, path: [0, 1], role: "AXButton", label: "Accept change", position: { x: 878, y: 400 }, size: { w: 40, h: 40 } };
+  const cdpClick = await darwin.left_click({ target: el });
+  assert.equal(cdpClick.strategy, "chromium-cdp");
+  assert.equal(cdpClick.demo_mode, true);
+  assert.equal(cdpClick.pointer_moved, false);
+  assert.equal(cursorCalls.length, 2);
+  assert.deepEqual(mouseEvents.map((e) => e.type), ["mouseMoved", "mousePressed", "mouseReleased"]);
+  assert.equal(mouseEvents[1].x, 250);
+  assert.equal(mouseEvents[1].y, 240);
+  assert.ok(mouseEvents[2].at - mouseEvents[1].at >= 45, "Demo Mode CDP click should dwell visibly before mouseReleased");
+
+  debugPortEnabled = false;
+  const axFallback = await darwin.left_click({ target: el });
+  assert.equal(axFallback.strategy, "a11y");
+  assert.equal(axFallback.demo_mode, true);
+  assert.equal(axCalls.length, 1);
+
+  debugPortEnabled = true;
+  webCtx.web = { x: 700, y: 220, w: 300, h: 200, title: "Inner Iframe", url: "https://embed.example/frame" };
+  webCtx.web_chain = [
+    webCtx.web,
+    { x: 648, y: 180, w: 552, h: 854, title: "Contract Review", url: "http://127.0.0.1:4173/contract" },
+  ];
+  mouseEvents.length = 0;
+  const iframeHover = await darwin.mouse_move({ target: { x: 848, y: 380 } });
+  assert.equal(iframeHover.strategy, "chromium-cdp");
+  assert.equal(mouseEvents[0].x, 200);
+  assert.equal(mouseEvents[0].y, 200);
+
+  fakeLink.alive = false;
+  process.env.CODEWHALE_CU_AGENT = "off";
+  const directAxClick = await darwin.left_click({ target: el });
+  assert.equal(directAxClick.strategy, "a11y");
+  assert.equal(axCalls.length, 2);
 });

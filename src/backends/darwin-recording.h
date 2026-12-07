@@ -56,9 +56,11 @@ static id cuRecord(NSDictionary *args) {
   NSString *file=args[@"file"];
   if(![file isKindOfClass:NSString.class] || ![file isAbsolutePath] || [[NSFileManager defaultManager] fileExistsAtPath:file])
     @throw [NSException exceptionWithName:@"recording" reason:@"recording needs a new absolute output path" userInfo:nil];
+  pid_t targetPid=[args[@"targetPid"] isKindOfClass:NSNumber.class]?[args[@"targetPid"] intValue]:0;
+  BOOL onScreenOnly=(targetPid<=0);
   __block SCShareableContent *content; __block NSError *error;
   dispatch_semaphore_t sem=dispatch_semaphore_create(0);
-  [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *c,NSError *e){ content=c;error=e;dispatch_semaphore_signal(sem); }];
+  [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:onScreenOnly completionHandler:^(SCShareableContent *c,NSError *e){ content=c;error=e;dispatch_semaphore_signal(sem); }];
   cuWait(sem,15,YES);
   if(error) @throw [NSException exceptionWithName:@"recording" reason:error.localizedDescription userInfo:nil];
   SCDisplay *display=nil;
@@ -75,20 +77,84 @@ static id cuRecord(NSDictionary *args) {
     if(CGRectIsNull(crop)||CGRectIsEmpty(crop)||crop.size.width<2||crop.size.height<2)
       @throw [NSException exceptionWithName:@"recording" reason:@"recording region must intersect the selected display" userInfo:nil];
   }
+  double rawFps=[args[@"fps"] isKindOfClass:NSNumber.class]?[args[@"fps"] doubleValue]:30.0;
+  if(!isfinite(rawFps)) rawFps=30.0;
+  int fps=(int)llround(fmin(60.0,fmax(1.0,rawFps)));
+  double nativeScale=1.0;
+  CGDisplayModeRef dmode=CGDisplayCopyDisplayMode(display.displayID);
+  if(dmode) {
+    size_t pw=CGDisplayModeGetPixelWidth(dmode);
+    if(bounds.size.width>0 && pw>0) nativeScale=(double)pw/bounds.size.width;
+    CGDisplayModeRelease(dmode);
+  }
+  if(!isfinite(nativeScale) || nativeScale<1.0) nativeScale=1.0;
+  double reqScale=[args[@"scale"] isKindOfClass:NSNumber.class]?[args[@"scale"] doubleValue]:1.0;
+  double scale=(isfinite(reqScale) && reqScale>=1.0)?MIN(reqScale,MAX(nativeScale,1.0)):1.0;
+  double maxEdge=fmax(crop.size.width*scale,crop.size.height*scale);
+  if(maxEdge>4096.0 && maxEdge>0.0) scale*=4096.0/maxEdge;
   SCStreamConfiguration *config=[SCStreamConfiguration new];
   config.sourceRect=crop;
-  // Even dimensions for H.264. Keep point-sized output to bound encoder cost.
-  config.width=MAX(2,((size_t)crop.size.width/2)*2);config.height=MAX(2,((size_t)crop.size.height/2)*2);
-  config.minimumFrameInterval=CMTimeMake(1,30);config.showsCursor=NO;config.capturesAudio=NO;
+  // Even dimensions for H.264, scaled by requested pixel scale up to native display density and 4096px encoder limit.
+  size_t outW=MAX((size_t)2,(((size_t)llround(crop.size.width*scale))/2)*2);
+  size_t outH=MAX((size_t)2,(((size_t)llround(crop.size.height*scale))/2)*2);
+  config.width=outW;config.height=outH;
+  config.minimumFrameInterval=CMTimeMake(1,fps);
+  config.queueDepth=(fps>=45)?6:4;
+  config.pixelFormat=kCVPixelFormatType_32BGRA;
+  config.showsCursor=NO;config.capturesAudio=NO;
   CURecorder *rec=[CURecorder new];
   rec.writer=[[AVAssetWriter alloc] initWithURL:[NSURL fileURLWithPath:file] fileType:AVFileTypeQuickTimeMovie error:&error];
   if(!rec.writer) @throw [NSException exceptionWithName:@"recording" reason:error.localizedDescription userInfo:nil];
-  rec.input=[AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:@{AVVideoCodecKey:AVVideoCodecTypeH264,AVVideoWidthKey:@(config.width),AVVideoHeightKey:@(config.height)}];
+  double pixelsPerSec=(double)outW*(double)outH*(double)fps;
+  NSInteger bitrate=(NSInteger)MIN(50000000.0,MAX(6000000.0,pixelsPerSec*0.22));
+  NSDictionary *compression=@{
+    AVVideoAverageBitRateKey:@(bitrate),
+    AVVideoExpectedSourceFrameRateKey:@(fps),
+    AVVideoMaxKeyFrameIntervalKey:@(fps*2),
+    AVVideoProfileLevelKey:AVVideoProfileLevelH264HighAutoLevel,
+    AVVideoAllowFrameReorderingKey:@NO,
+  };
+  NSDictionary *colorProps=@{
+    AVVideoColorPrimariesKey:AVVideoColorPrimaries_ITU_R_709_2,
+    AVVideoTransferFunctionKey:AVVideoTransferFunction_ITU_R_709_2,
+    AVVideoYCbCrMatrixKey:AVVideoYCbCrMatrix_ITU_R_709_2,
+  };
+  rec.input=[AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:@{
+    AVVideoCodecKey:AVVideoCodecTypeH264,
+    AVVideoWidthKey:@(outW),
+    AVVideoHeightKey:@(outH),
+    AVVideoCompressionPropertiesKey:compression,
+    AVVideoColorPropertiesKey:colorProps,
+  }];
   rec.input.expectsMediaDataInRealTime=YES;
   if(![rec.writer canAddInput:rec.input]) @throw [NSException exceptionWithName:@"recording" reason:@"video encoder unavailable" userInfo:nil];
   [rec.writer addInput:rec.input];
   dispatch_queue_t queue=dispatch_queue_create("net.codewhale.recording",DISPATCH_QUEUE_SERIAL);
-  SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+  BOOL includeAgentCursor=[args[@"includeAgentCursor"] boolValue];
+  SCContentFilter *filter=nil;
+  BOOL unobstructed=NO;
+  if(targetPid>0) {
+    SCRunningApplication *targetApp=nil, *cuApp=nil;
+    for(SCRunningApplication *a in content.applications) {
+      if(a.processID==targetPid) targetApp=a;
+      if(includeAgentCursor && [a.bundleIdentifier isEqualToString:@"net.codewhale.computer-use"]) cuApp=a;
+    }
+    if(targetApp) {
+      NSMutableArray<SCRunningApplication *> *keepApps=[NSMutableArray arrayWithObject:targetApp];
+      NSMutableArray<SCWindow *> *exceptWins=[NSMutableArray array];
+      if(cuApp && cuApp.processID!=targetPid) {
+        [keepApps addObject:cuApp];
+        for(SCWindow *w in content.windows) {
+          if(w.owningApplication.processID!=cuApp.processID) continue;
+          BOOL isCursor=(w.windowLayer==NSScreenSaverWindowLevel) || [w.title isEqualToString:@"Agent cursor"] || [w.title isEqualToString:@"Codewhale agent cursor"];
+          if(!isCursor) [exceptWins addObject:w];
+        }
+      }
+      filter=[[SCContentFilter alloc] initWithDisplay:display includingApplications:keepApps exceptingWindows:exceptWins];
+      unobstructed=YES;
+    }
+  }
+  if(!filter) filter=[[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
   SCStream *stream=[[SCStream alloc] initWithFilter:filter configuration:config delegate:rec];
   if(![stream addStreamOutput:rec type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error])
     @throw [NSException exceptionWithName:@"recording" reason:error.localizedDescription userInfo:nil];
@@ -96,7 +162,7 @@ static id cuRecord(NSDictionary *args) {
     @throw [NSException exceptionWithName:@"cancelled" reason:@"recording owner closed before capture started" userInfo:nil];
   [stream startCaptureWithCompletionHandler:^(NSError *e){error=e;dispatch_semaphore_signal(sem);}];cuWait(sem,15,YES);
   if(error) @throw [NSException exceptionWithName:@"recording" reason:error.localizedDescription userInfo:nil];
-  puts("{\"ready\":true}");fflush(stdout);
+  printf("{\"ready\":true,\"width\":%zu,\"height\":%zu,\"fps\":%d,\"scale\":%.2f,\"unobstructed\":%s}\n",outW,outH,fps,scale,unobstructed?"true":"false");fflush(stdout);
   double duration=[args[@"durationSec"] doubleValue];
   NSDate *deadline=duration>0?[NSDate dateWithTimeIntervalSinceNow:duration]:nil;
   while(!cuStopRecording && !cuRecordingOwnerClosed() && (!deadline || deadline.timeIntervalSinceNow>0))

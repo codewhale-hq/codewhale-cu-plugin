@@ -105,6 +105,7 @@ static NSString *cuConsentNeutralize(NSString *text, BOOL unbranded) {
     self.panel=[[[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,460,300) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO] autorelease];
     self.panel.releasedWhenClosed=NO; self.panel.delegate=self; self.panel.hidesOnDeactivate=NO;
     self.panel.level=NSFloatingWindowLevel; self.panel.title=@"Computer Use";
+    self.panel.sharingType=NSWindowSharingNone;
     self.panel.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace|NSWindowCollectionBehaviorFullScreenAuxiliary;
   }
   for(NSView *old in [[self.panel.contentView.subviews copy] autorelease]) [old removeFromSuperview];

@@ -39,7 +39,7 @@ async function pages(endpoint) {
     }
   } finally { await reader.cancel().catch(() => {}); }
   const list = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  return Array.isArray(list) ? list.filter(p => p.type === "page").slice(0, 32) : [];
+  return Array.isArray(list) ? list.filter(p => p.type === "page" || p.type === "webview").slice(0, 48) : [];
 }
 
 async function geometry(channel, live = false) {
@@ -60,19 +60,57 @@ async function geometry(channel, live = false) {
   return { ...JSON.parse(reply.result.value), loader: world.loader, frameId: world.frameId };
 }
 
-function matches(context, value) {
-  const w = context.window, web = context.web;
-  return value && web && !value.hidden && value.iw > 0 && value.ih > 0 &&
-    ["x", "y", "w", "h"].every(k => Number.isFinite(value[k]) && Math.abs(value[k] - w[k]) <= 2) &&
-    (web.title || web.url) && (!web.title || web.title === value.title) && (!web.url || web.url === value.url);
+function urlsMatch(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  try {
+    return new URL(a).href === new URL(b).href;
+  } catch {
+    return false;
+  }
 }
 
-export async function chromiumPointer(context, steps, { run, validate }) {
-  if (!context.web) throw refused("this point is outside an accessible web surface in the bound window");
+export function matchesRenderer(context, value, targetType = "page") {
+  const w = context.window, web = context.web;
+  if (!value || !web || value.hidden || !(value.iw > 0) || !(value.ih > 0)) return false;
+  if (!Number.isFinite(value.x) || !Number.isFinite(value.y) || !Number.isFinite(value.w) || !Number.isFinite(value.h)) return false;
+  if (!(web.title || web.url)) return false;
+  if (web.title && web.title !== value.title) return false;
+  if (web.url && !urlsMatch(web.url, value.url)) return false;
+  const exactWindow = ["x", "y", "w", "h"].every(k => Math.abs(value[k] - w[k]) <= 2);
+  if (exactWindow) return true;
+  const isWebview = targetType === "webview";
+  const embedded = isWebview || web.w < w.w - 4 || web.h < w.h - 4;
+  if (!embedded) return false;
+  const sx = web.w / value.iw;
+  const sy = web.h / value.ih;
+  if (!Number.isFinite(sx) || !Number.isFinite(sy) || sx < 0.25 || sx > 4 || Math.abs(sx - sy) > 0.08) return false;
+  const zeroSizeGuest = isWebview && value.w === 0 && value.h === 0;
+  if (!zeroSizeGuest) {
+    if (!(value.w > 0 && value.h > 0)) return false;
+    const sizeMatches = (Math.abs(value.w - w.w) <= 4 && Math.abs(value.h - w.h) <= 4)
+      || (Math.abs(value.w - web.w) <= 4 && Math.abs(value.h - web.h) <= 4)
+      || (isWebview && Math.abs(value.w - value.iw) <= 4 && Math.abs(value.h - value.ih) <= 4);
+    if (!sizeMatches) return false;
+  }
+  const zeroOriginGuest = isWebview && value.x === 0 && value.y === 0;
+  const originMatches = zeroOriginGuest
+    || (Math.abs(value.x - w.x) <= 4 && Math.abs(value.y - w.y) <= 4)
+    || (Math.abs(value.x - web.x) <= 4 && Math.abs(value.y - web.y) <= 4);
+  if (!originMatches) return false;
+  return true;
+}
+
+export async function chromiumPointer(context, steps, { run, validate, demoMode = false, onReady = null }) {
+  const webChain = Array.isArray(context.web_chain) && context.web_chain.length
+    ? context.web_chain
+    : (context.web ? [context.web] : []);
+  if (!webChain.length) throw refused("this point is outside an accessible web surface in the bound window");
   const connections = [];
   let chosen, removeListener, held = false, intercepted = false, dropped = false, completed = false, inputSent = false, last;
   const navigationListeners = [];
   try {
+    const probed = [];
     for (const endpoint of await endpoints(context.pid, run)) {
       let targets;
       try { targets = await pages(endpoint); } catch (error) { throwIfAborted(); continue; }
@@ -87,10 +125,7 @@ export async function chromiumPointer(context, steps, { run, validate }) {
           channel = makeChannel(await defaultConnect(url.href, { timeoutMs: 2000 }));
           connections.push(channel);
           const value = await geometry(channel);
-          if (matches(context, value)) {
-            if (chosen) throw refused("more than one visible renderer matches the exact window");
-            chosen = { channel, value };
-          }
+          if (value) probed.push({ channel, value, targetType: target.type });
         } catch (error) {
           if (error.code === "chromium_pointer_unavailable") throw error;
           throwIfAborted();
@@ -98,8 +133,18 @@ export async function chromiumPointer(context, steps, { run, validate }) {
         }
       }
     }
+    for (const candidateWeb of webChain) {
+      const candidateCtx = { ...context, web: candidateWeb };
+      const hits = probed.filter(p => matchesRenderer(candidateCtx, p.value, p.targetType));
+      if (hits.length > 1) throw refused("more than one visible renderer matches the exact window");
+      if (hits.length === 1) {
+        chosen = { ...hits[0], web: candidateWeb };
+        break;
+      }
+    }
     if (!chosen) throw refused("no visible renderer matches the bound window geometry, title and URL");
-    const { channel, value } = chosen;
+    const { channel, value, targetType } = chosen;
+    const activeContext = { ...context, web: chosen.web };
     let invalidated = false;
     navigationListeners.push(
       channel.on("Page.frameNavigated", ({ params }) => { if (params?.frame?.id === value.frameId && params.frame.loaderId !== value.loader) invalidated = true; }),
@@ -110,12 +155,13 @@ export async function chromiumPointer(context, steps, { run, validate }) {
       channel.on("Runtime.executionContextDestroyed", ({ params }) => { if (params?.executionContextId === worlds.get(channel)?.contextId) invalidated = true; }),
     );
     await Promise.all([channel.send("Page.enable"), channel.send("Runtime.enable")]);
-    const scale = context.web.w / value.iw;
+    const scale = activeContext.web.w / value.iw;
     if (!Number.isFinite(scale) || scale < .1 || scale > 8) throw refused("the renderer scale could not be confirmed");
-    const points = steps.map(step => ({ x: (step.x - context.web.x) / scale, y: (step.y - context.web.y) / scale }));
+    const points = steps.map(step => ({ x: (step.x - activeContext.web.x) / scale, y: (step.y - activeContext.web.y) / scale }));
     if (points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y) || p.x < 0 || p.y < 0 || p.x >= value.iw || p.y >= value.ih)) throw refused("the gesture leaves this renderer viewport");
     const fresh = await geometry(channel);
-    if (invalidated || !matches(context, fresh) || fresh.iw !== value.iw || fresh.ih !== value.ih || fresh.loader !== value.loader) throw refused("the renderer changed before input");
+    if (invalidated || !matchesRenderer(activeContext, fresh, targetType) || fresh.iw !== value.iw || fresh.ih !== value.ih || fresh.loader !== value.loader) throw refused("the renderer changed before input");
+    if (onReady) await onReady();
     const drag = steps.some(s => [6, 7, 27].includes(s.type));
     let dragData = null;
     if (drag) removeListener = channel.on("Input.dragIntercepted", message => { dragData = message.params.data; });
@@ -124,7 +170,7 @@ export async function chromiumPointer(context, steps, { run, validate }) {
       throwIfAborted();
       await validate();
       const current = invalidated ? null : await geometry(channel, true);
-      if (invalidated || !matches(context, current) || current.iw !== value.iw || current.ih !== value.ih) throw new ExecError("The renderer navigated, resized, became hidden, opened a dialog or lost its isolated context; observe before retrying");
+      if (invalidated || !matchesRenderer(activeContext, current, targetType) || current.iw !== value.iw || current.ih !== value.ih) throw new ExecError("The renderer navigated, resized, became hidden, opened a dialog or lost its isolated context; observe before retrying");
       const step = steps[i], point = points[i];
       const down = [1, 3, 25].includes(step.type), up = [2, 4, 26].includes(step.type);
       const button = step.button === 1 ? "right" : step.button === 2 ? "middle" : "left";
@@ -143,10 +189,12 @@ export async function chromiumPointer(context, steps, { run, validate }) {
           dropped = true;
         }
       }
+      const clickCount = down || up ? (Number(step.clickState) || 1) : 0;
       await channel.send("Input.dispatchMouseEvent", { type: down ? "mousePressed" : up ? "mouseReleased" : "mouseMoved", ...point,
-        button: down || up || held ? button : "none", buttons: up ? 0 : held ? mask : 0, clickCount: down || up ? 1 : 0, pointerType: "mouse" });
+        button: down || up || held ? button : "none", buttons: up ? 0 : held ? mask : 0, clickCount, pointerType: "mouse" });
       if (up) held = false;
-      await wait(Math.max(1, Math.min(250, step.delayMs ?? 20)));
+      if (demoMode && down) await wait(55 + Math.floor(Math.random() * 35));
+      else await wait(Math.max(1, Math.min(250, step.delayMs ?? 20)));
     }
     completed = true;
     return { action_sent: true, strategy: "chromium-cdp", input_scope: "application-window", pointer_moved: false, front_lease: false,

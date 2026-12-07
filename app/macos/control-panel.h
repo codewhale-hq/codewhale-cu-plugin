@@ -479,6 +479,7 @@ static BOOL cuStateUnbranded(NSDictionary *state) {
 - (void)buildWindow {
   self.window=[[[CUControlWindow alloc] initWithContentRect:NSMakeRect(0,0,480,260) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO] autorelease];
   self.window.title=@"Computer Use"; self.window.releasedWhenClosed=NO; self.window.delegate=self;
+  self.window.sharingType=self.demoModeEnabled?NSWindowSharingNone:NSWindowSharingReadOnly;
   self.window.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace;
   NSImageView *icon=[NSImageView imageViewWithImage:[self panelHeaderImageForUnbranded:self.unbrandedEnabled]];
   self.headerIconView=icon;
@@ -816,6 +817,7 @@ static BOOL cuStateUnbranded(NSDictionary *state) {
   BOOL nextDemoMode=cuStateDemoMode(state);
   BOOL demoChanged=(self.demoModeEnabled!=nextDemoMode);
   self.demoModeEnabled=nextDemoMode;
+  if(self.window) self.window.sharingType=nextDemoMode?NSWindowSharingNone:NSWindowSharingReadOnly;
   BOOL nextUnbranded=cuStateUnbranded(state);
   self.consent.unbranded=nextUnbranded;
   [self.consent handle:state[@"consent"]];

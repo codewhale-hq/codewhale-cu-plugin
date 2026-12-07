@@ -108,19 +108,36 @@ test('app_ref recording crops to the window rect on its hosting display', {skip:
     const req = JSON.parse(args[0]);
     requests.push(req.tool);
     if (req.tool === 'input_capabilities') return {code:0,stdout:JSON.stringify({record_owner_pipe:1}),stderr:''};
-    if (req.tool === 'window_info') return {code:0,stdout:JSON.stringify({window_id:77,name:'FakeWin',points:{x:100,y:50,w:800,h:600}}),stderr:''};
+    if (req.tool === 'window_info') return {code:0,stdout:JSON.stringify({window_id:77,pid:4242,name:'FakeWin',points:{x:100,y:50,w:800,h:600}}),stderr:''};
     assert.equal(req.tool, 'displays');
-    return { code: 0, stdout: JSON.stringify([{index:1,id:1,points:{x:0,y:0,w:2880,h:1620}},{index:2,id:2,points:{x:2880,y:0,w:1920,h:1080}}]), stderr: '' };
+    return { code: 0, stdout: JSON.stringify([{index:1,id:1,scale:2,points:{x:0,y:0,w:2880,h:1620}},{index:2,id:2,scale:1,points:{x:2880,y:0,w:1920,h:1080}}]), stderr: '' };
   } } });
-  const rec = await b.recordingStart({ app_ref: { name: 'FakeApp' } });
+  const prevDemo = process.env.CODEWHALE_CU_DEMO_MODE;
+  const prevCursor = process.env.CODEWHALE_CU_AGENT_CURSOR;
+  process.env.CODEWHALE_CU_DEMO_MODE = '1';
+  delete process.env.CODEWHALE_CU_AGENT_CURSOR;
+  t.after(() => {
+    if (prevDemo === undefined) delete process.env.CODEWHALE_CU_DEMO_MODE; else process.env.CODEWHALE_CU_DEMO_MODE = prevDemo;
+    if (prevCursor === undefined) delete process.env.CODEWHALE_CU_AGENT_CURSOR; else process.env.CODEWHALE_CU_AGENT_CURSOR = prevCursor;
+  });
+  const rec = await b.recordingStart({ app_ref: { name: 'FakeApp' }, fps: 60 });
   t.after(() => b.closeSession().catch(() => {}));
   assert.equal(rec.window.name, 'FakeWin');
   assert.equal(rec.display, 1, 'window center selects the hosting display');
+  assert.equal(rec.fps, 60);
+  assert.equal(rec.scale, 2);
+  assert.equal(rec.unobstructed, true);
   const sent = JSON.parse(fs.readFileSync(path.join(root, 'last-request.json'), 'utf8'));
   assert.equal(sent.tool, 'record');
   assert.deepEqual(sent.args.region, [100, 50, 800, 600]);
   assert.equal(sent.args.displayID, 1);
+  assert.equal(sent.args.fps, 60);
+  assert.equal(sent.args.scale, 2);
+  assert.equal(sent.args.targetPid, 4242);
+  assert.equal(sent.args.includeAgentCursor, true);
   await assert.rejects(b.recordingStart({ app_ref: { name: 'FakeApp' }, region: [0, 0, 10, 10] }), /not both/);
+  await assert.rejects(b.recordingStart({ fps: 90 }), /fps must be/);
+  await assert.rejects(b.recordingStart({ scale: 3 }), /scale must be/);
 });
 
 test('recording_list returns jpeg screenshots alongside recordings', {skip:process.platform==='win32'}, async t => {

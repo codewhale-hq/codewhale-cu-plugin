@@ -461,7 +461,8 @@ static NSRect cuPreviewFrame(NSRect screen) {
   double px=om*om*om*self.cursorGlideStart.x+3.0*om*om*s*self.cursorGlideC1.x+3.0*om*s*s*self.cursorGlideC2.x+s*s*s*self.cursorGlideEnd.x;
   double py=om*om*om*self.cursorGlideStart.y+3.0*om*om*s*self.cursorGlideC1.y+3.0*om*s*s*self.cursorGlideC2.y+s*s*s*self.cursorGlideEnd.y;
   [w setFrameOrigin:NSMakePoint(round(px),round(py))];
-  w.alphaValue=self.cursorGlideStartAlpha+(self.cursorGlideEndAlpha-self.cursorGlideStartAlpha)*u;
+  double alphaU=(self.cursorGlideStartAlpha<0.05)?MIN(1.0,u/0.35):u;
+  w.alphaValue=self.cursorGlideStartAlpha+(self.cursorGlideEndAlpha-self.cursorGlideStartAlpha)*alphaU;
   if(u>=1.0) {
     [w setFrameOrigin:self.cursorGlideEnd];
     w.alphaValue=self.cursorGlideEndAlpha;
@@ -545,18 +546,19 @@ static NSRect cuPreviewFrame(NSRect screen) {
   NSRect target=NSMakeRect(round(x-b/2),round(top-y-b/2),b,b);
   BOOL reduceMotion=NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || (self.controls && self.controls.reduceMotionEnabled);
   BOOL click=cuNumberBool(data[@"click"]) && !reduceMotion && !demoMode;
-  CGFloat shown=cuNumberBool(data[@"covered"])?0.35:1;
+  CGFloat shown=(!demoMode && cuNumberBool(data[@"covered"]))?0.35:1.0;
   double glide=reduceMotion?0.0:MIN(MAX(cuNumberDouble(data[@"glide_ms"],0),0),600)/1000.0;
   [self.cursorIdle invalidate];
   self.cursorIdle=[NSTimer scheduledTimerWithTimeInterval:demoMode?15:8 target:self selector:@selector(hideAgentCursor:) userInfo:nil repeats:NO];
   CUAgentCursorView *view=self.cursorView;
   if(!w.isVisible || w.alphaValue<0.05) {
-    BOOL hasFrom=[data[@"from_x"] isKindOfClass:NSNumber.class] && [data[@"from_y"] isKindOfClass:NSNumber.class];
-    if(demoMode && !reduceMotion && glide>0.01 && hasFrom) {
-      double fx=[data[@"from_x"] doubleValue], fy=[data[@"from_y"] doubleValue];
+    if(demoMode && !reduceMotion && glide>0.01) {
+      BOOL hasFrom=[data[@"from_x"] isKindOfClass:NSNumber.class] && [data[@"from_y"] isKindOfClass:NSNumber.class];
+      double fx=hasFrom?[data[@"from_x"] doubleValue]:(x+145.0);
+      double fy=hasFrom?[data[@"from_y"] doubleValue]:(y+95.0);
       if(isfinite(fx) && isfinite(fy)) {
         [w setFrame:NSMakeRect(round(fx-b/2),round(top-fy-b/2),b,b) display:NO];
-        w.alphaValue=shown;
+        w.alphaValue=0.0;
         [w orderFrontRegardless];
         [self startCursorGlideTo:target.origin duration:glide alpha:shown];
         return;

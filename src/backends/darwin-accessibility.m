@@ -622,6 +622,9 @@ static NSDictionary *cuPointerContext(NSRunningApplication *inputApp, NSDictiona
     id el=cuResolvePathTarget(inputApp.processIdentifier,args[@"target"]);
     if(!el) @throw [NSException exceptionWithName:@"stale" reason:@"element is no longer available; observe again" userInfo:nil];
     cuValidateElementIdentity((__bridge AXUIElementRef)el,args[@"target"]);
+    CGRect elFrame=CGRectZero;
+    if(!cuFrame((__bridge AXUIElementRef)el,&elFrame) || !CGRectContainsPoint(CGRectInset(elFrame,-2.0,-2.0),anchor))
+      @throw [NSException exceptionWithName:@"stale" reason:@"element_stale: element moved since observation; observe again" userInfo:nil];
     found=cuElementWindow(el,inputApp.processIdentifier,&winNum,nil,nil) && cuWindowInfoForNumber(winNum,&frame,nil) && CGRectContainsPoint(frame,anchor);
   } else found=cuWindowAtPointForPid(inputApp.processIdentifier,anchor,&winNum,&frame);
   if(!found) @throw [NSException exceptionWithName:@"window" reason:@"no window of the bound application covers the start point; no input was sent" userInfo:nil];
@@ -665,15 +668,45 @@ static NSDictionary *cuPointerContext(NSRunningApplication *inputApp, NSDictiona
       if(sheets.count && [context[@"chromium"] boolValue])
         @throw [NSException exceptionWithName:@"modal" reason:@"window blocked by modal sheet; observe and handle the dialog first" userInfo:nil];
       NSMutableArray *queue=[NSMutableArray arrayWithObject:w];
-      for(NSUInteger i=0;i<queue.count && i<1600;i++) {
+      NSMutableArray<NSNumber *> *parentWeb=[NSMutableArray arrayWithObject:@(-1)];
+      NSMutableArray *webNodes=[NSMutableArray array];
+      NSMutableArray<NSDictionary *> *webDicts=[NSMutableArray array];
+      NSMutableArray<NSNumber *> *webParents=[NSMutableArray array];
+      NSInteger bestWebIdx=-1;
+      for(NSUInteger i=0;i<queue.count && i<4000;i++) {
         AXUIElementRef node=(__bridge AXUIElementRef)queue[i];
+        NSInteger curParent=parentWeb[i].integerValue;
         CGRect b;
-        if([attr(node,@"AXRole") isEqual:@"AXWebArea"] && cuFrame(node,&b) && CGRectContainsPoint(b,anchor)) {
-          if(context[@"web"]) @throw [NSException exceptionWithName:@"window" reason:@"multiple web surfaces cover this point; the target is ambiguous" userInfo:nil];
-          if(elements) elements[@"web"]=(__bridge id)node;
+        BOOL hasFrame=cuFrame(node,&b);
+        if(hasFrame && b.size.width>0 && b.size.height>0 && !CGRectContainsPoint(CGRectInset(b,-2.0,-2.0),anchor)) continue;
+        NSInteger childParent=curParent;
+        if([attr(node,@"AXRole") isEqual:@"AXWebArea"] && hasFrame && CGRectContainsPoint(b,anchor)) {
+          if(bestWebIdx>=0 && curParent!=bestWebIdx) {
+            @throw [NSException exceptionWithName:@"window" reason:@"multiple web surfaces cover this point; the target is ambiguous" userInfo:nil];
+          }
           id url=attr(node,@"AXURL");
-          context[@"web"]=@{@"x":@(b.origin.x),@"y":@(b.origin.y),@"w":@(b.size.width),@"h":@(b.size.height),@"title":attr(node,@"AXTitle")?:@"",@"url":[url isKindOfClass:NSURL.class]?[url absoluteString]:([url isKindOfClass:NSString.class]?url:@"")};
-        } else if(queue.count<1600) [queue addObjectsFromArray:attr(node,@"AXChildren")?:@[]];
+          NSDictionary *wd=@{@"x":@(b.origin.x),@"y":@(b.origin.y),@"w":@(b.size.width),@"h":@(b.size.height),@"title":attr(node,@"AXTitle")?:@"",@"url":[url isKindOfClass:NSURL.class]?[url absoluteString]:([url isKindOfClass:NSString.class]?url:@"")};
+          NSInteger idx=(NSInteger)webDicts.count;
+          [webNodes addObject:(__bridge id)node];
+          [webDicts addObject:wd];
+          [webParents addObject:@(curParent)];
+          bestWebIdx=idx;
+          childParent=idx;
+        }
+        if(queue.count<4000) {
+          for(id kid in attr(node,@"AXChildren")?:@[]) {
+            if(queue.count>=4000) break;
+            [queue addObject:kid];
+            [parentWeb addObject:@(childParent)];
+          }
+        }
+      }
+      if(bestWebIdx>=0) {
+        if(elements) elements[@"web"]=webNodes[bestWebIdx];
+        context[@"web"]=webDicts[bestWebIdx];
+        NSMutableArray *chain=[NSMutableArray array];
+        for(NSInteger wi=bestWebIdx; wi>=0; wi=webParents[wi].integerValue) [chain addObject:webDicts[wi]];
+        if(chain.count>1) context[@"web_chain"]=chain;
       }
     }
   } @finally { CFRelease(ax); }
@@ -2505,6 +2538,35 @@ static BOOL cuPointCovered(NSArray *windows, CGPoint p, pid_t target, NSArray *o
   return NO;
 }
 
+static NSDictionary *cuEmitAgentPointer(NSDictionary *agentPointer, NSRunningApplication *inputApp, NSDictionary *args) {
+  if(!AXIsProcessTrusted() || ![agentPointer isKindOfClass:NSDictionary.class]
+     || ![agentPointer[@"x"] isKindOfClass:NSNumber.class] || ![agentPointer[@"y"] isKindOfClass:NSNumber.class]) return @{@"shown":@NO};
+  NSArray *cuApps=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"net.codewhale.computer-use"];
+  if(!cuApps.count) return @{@"shown":@NO};
+  CGPoint ap=CGPointMake([agentPointer[@"x"] doubleValue],[agentPointer[@"y"] doubleValue]);
+  BOOL inContainer=cuContainerContainsPoint(ap);
+  BOOL demoMode=[agentPointer[@"demo_mode"] boolValue];
+  pid_t targetPid=inputApp ? inputApp.processIdentifier : resolve(args[@"input_app_ref"]).processIdentifier;
+  double glide=inContainer ? 0 : MIN(MAX([agentPointer[@"glide_ms"] doubleValue],0),600);
+  BOOL covered=NO;
+  if(!inContainer && !demoMode) {
+    NSArray *ownPids=[cuApps valueForKey:@"processIdentifier"];
+    NSArray *onScreen=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+    covered=cuPointCovered(onScreen,ap,targetPid,ownPids);
+  }
+  NSMutableDictionary *cursorInfo=[@{@"x":agentPointer[@"x"],@"y":agentPointer[@"y"],@"click":@([agentPointer[@"click"] boolValue] && (!covered || inContainer)),@"covered":@(covered),@"in_container":@(inContainer),@"pid":@(targetPid),@"glide_ms":@(glide)} mutableCopy];
+  for(NSString *extraKey in @[@"clicks",@"kind",@"from_x",@"from_y",@"scroll_dx",@"scroll_dy",@"demo_mode"]) {
+    id extraVal=agentPointer[extraKey];
+    if([extraVal isKindOfClass:NSNumber.class] || [extraVal isKindOfClass:NSString.class]) cursorInfo[extraKey]=extraVal;
+  }
+  [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.agent-cursor" object:nil userInfo:cursorInfo deliverImmediately:YES];
+  if(!inContainer && glide>0) {
+    if(demoMode) cuDemoSleepMs(glide);
+    else usleep((useconds_t)(glide*1000));
+  }
+  return @{@"shown":@YES,@"glide_ms":@(glide),@"covered":@(covered)};
+}
+
 static id execute(NSDictionary *p) {
   NSString *tool=p[@"tool"]; NSDictionary *args=p[@"args"]?:@{};
   if([@[@"pointer_sequence",@"release_input"] containsObject:tool])
@@ -2512,6 +2574,9 @@ static id execute(NSDictionary *p) {
   if([@[@"bg_key",@"bg_pointer",@"hid_pointer"] containsObject:tool]) cuRequireLease(args);
   cuOwnerPipe=[args[@"owner_pipe"] boolValue];
   if([tool isEqual:@"agent_cursor"]) {
+    if(![args[@"hide"] boolValue] && [args[@"x"] isKindOfClass:NSNumber.class] && [args[@"y"] isKindOfClass:NSNumber.class]) {
+      return cuEmitAgentPointer(args, nil, args);
+    }
     [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.agent-cursor" object:nil userInfo:@{@"hide":@YES} deliverImmediately:YES];
     return @{@"hidden":@YES};
   }
@@ -2875,17 +2940,15 @@ static id execute(NSDictionary *p) {
     if([args[@"activate"] boolValue] && !axActivate(a.processIdentifier)) [a activateWithOptions:0];
     if([args[@"activate"] boolValue]) for(int i=0;i<120;i++) {
       cuCheckCancelled();
-      // NSWorkspace only refreshes its frontmost view through run-loop
-      // notifications; a one-shot helper that never services them reads a
-      // stale answer for seconds and misreports a working activation.
+      if(cuFrontmostIsPid(a.processIdentifier)) break;
       [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.025]];
-      if(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier==a.processIdentifier) break;
     }
     NSInteger hiddenApps = 0;
     if([args[@"activate"] boolValue] && [args[@"demo_clean_stage"] boolValue]) {
       hiddenApps = cuDemoHideOtherApps(a.processIdentifier);
     }
-    NSMutableDictionary *info=[@{@"found":@YES,@"name":a.localizedName?:@"",@"pid":@(a.processIdentifier),@"bundle_id":a.bundleIdentifier?:@"",@"frontmost":@(a.active)} mutableCopy];
+    BOOL isFront = cuFrontmostIsPid(a.processIdentifier);
+    NSMutableDictionary *info=[@{@"found":@YES,@"name":a.localizedName?:@"",@"pid":@(a.processIdentifier),@"bundle_id":a.bundleIdentifier?:@"",@"frontmost":@(isFront)} mutableCopy];
     if(hiddenApps > 0) info[@"hidden_apps"] = @(hiddenApps);
     if(yieldMs>0) info[@"yield_ms"]=@(round(yieldMs));
     return info;
@@ -3075,30 +3138,8 @@ static id execute(NSDictionary *p) {
   // The agent's pointer is drawn by the app (launcher.c), never the user's
   // cursor: glide it to the action's point, then act once it has arrived.
   NSDictionary *agentPointer=args[@"agent_pointer"];
-  if(AXIsProcessTrusted() && [agentPointer isKindOfClass:NSDictionary.class] && [agentPointer[@"x"] isKindOfClass:NSNumber.class] && [agentPointer[@"y"] isKindOfClass:NSNumber.class]) {
-    NSArray *cuApps=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"net.codewhale.computer-use"];
-    if(cuApps.count) {
-      CGPoint ap=CGPointMake([agentPointer[@"x"] doubleValue],[agentPointer[@"y"] doubleValue]);
-      BOOL inContainer=cuContainerContainsPoint(ap);
-      pid_t targetPid=inputApp ? inputApp.processIdentifier : resolve(args[@"input_app_ref"]).processIdentifier;
-      double glide=inContainer ? 0 : MIN(MAX([agentPointer[@"glide_ms"] doubleValue],0),600);
-      BOOL covered=NO;
-      if(!inContainer) {
-        NSArray *ownPids=[cuApps valueForKey:@"processIdentifier"];
-        NSArray *onScreen=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
-        covered=cuPointCovered(onScreen,ap,targetPid,ownPids);
-      }
-      NSMutableDictionary *cursorInfo=[@{@"x":agentPointer[@"x"],@"y":agentPointer[@"y"],@"click":@([agentPointer[@"click"] boolValue] && (!covered || inContainer)),@"covered":@(covered),@"in_container":@(inContainer),@"pid":@(targetPid),@"glide_ms":@(glide)} mutableCopy];
-      for(NSString *extraKey in @[@"clicks",@"kind",@"from_x",@"from_y",@"scroll_dx",@"scroll_dy",@"demo_mode"]) {
-        id extraVal=agentPointer[extraKey];
-        if([extraVal isKindOfClass:NSNumber.class] || [extraVal isKindOfClass:NSString.class]) cursorInfo[extraKey]=extraVal;
-      }
-      [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.agent-cursor" object:nil userInfo:cursorInfo deliverImmediately:YES];
-      if(!inContainer && glide>0) {
-        if([agentPointer[@"demo_mode"] boolValue]) cuDemoSleepMs(glide);
-        else usleep((useconds_t)(glide*1000));
-      }
-    }
+  if([agentPointer isKindOfClass:NSDictionary.class]) {
+    cuEmitAgentPointer(agentPointer, inputApp, args);
   }
   if(mutates) { cuCheckCancelled(); cuLockInput(); }
   if(!AXIsProcessTrusted()) @throw [NSException exceptionWithName:@"permission" reason:@"Accessibility permission is missing for Codewhale Computer Use (or the direct host)." userInfo:nil];

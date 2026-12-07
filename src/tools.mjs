@@ -576,8 +576,8 @@ export const TOOLS = [
   },
   // ---- recording ----
   {
-    name: "recording", description: "Screen recordings: start | stop | status | list (macOS ScreenCaptureKit; stop/status require id).",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["start", "stop", "status", "list"] }, id: { type: "string" }, display: { type: "integer" }, fps: { type: "number" }, region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4 }, app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false }, window_id: { type: "integer" }, durationSec: { type: "number" }, intervalMs: { type: "integer" }, computer: computerParam }, additionalProperties: false },
+    name: "recording", description: "Screen recording: start|stop|status|list.",
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["start", "stop", "status", "list"] }, id: { type: "string" }, display: { type: "integer" }, fps: { type: "number" }, scale: { type: "number" }, region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4 }, app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false }, window_id: { type: "integer" }, durationSec: { type: "number" }, intervalMs: { type: "integer" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "recording_start",
@@ -586,7 +586,8 @@ export const TOOLS = [
       type: "object",
       properties: {
         display: { type: ["integer", "string"] },
-        fps: { type: "integer", minimum: 1, maximum: 60, description: "Linux/Windows/harmony-series only" },
+        fps: { type: "integer", minimum: 1, maximum: 60, description: "Frames per second (1-60, default 30)" },
+        scale: { type: "number", minimum: 1, maximum: 2, description: "macOS pixel scale (1 or 2; Demo Mode defaults to native Retina display scale)" },
         region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x, y, w, h] in screen points" },
         app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false, description: "macOS only: record the rect this app's window occupies at start. Omission follows the app selected by open_application." },
         window_id: { type: "integer", description: "macOS only: zero-based window index within the app; requires or implies app_ref." },

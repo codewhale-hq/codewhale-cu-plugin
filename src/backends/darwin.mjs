@@ -277,7 +277,7 @@ function agentCursorMeta(tool, args) {
 export function create({ exec }) {
   const runL = (cmd, args, opts) => exec.run(cmd, args, opts);
   const ownerId = crypto.randomUUID();
-  const state = { activeDisplay: 1, lastRaster: null, rasters: new Map(), inputApp: null, foregroundInput: false, priorFrontApp: null, previewEnabled: false, pointer: null, pointerMeta: null, pointerSeq: 0, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
+  const state = { activeDisplay: 1, lastRaster: null, rasters: new Map(), inputApp: null, foregroundInput: false, priorFrontApp: null, previewEnabled: false, pointer: null, pointerMeta: null, pointerSeq: 0, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0", lastWindowBounds: null, nonChromiumPids: new Set() };
   let lastDemoActionAt = 0;
   const demoActive = () => effectiveDemoMode();
   const demoHumanize = () => effectiveDemoMode() && (!isStrict() || state.foregroundInput);
@@ -285,6 +285,40 @@ export function create({ exec }) {
     const raw = String(process.env.CODEWHALE_CU_DEMO_CLEAN_STAGE ?? "").trim().toLowerCase();
     return demoActive() && (raw === "1" || raw === "true");
   };
+  function rememberWindowBounds(rect) {
+    if (!rect || typeof rect !== "object") return;
+    const x = rect.x ?? rect.position?.x;
+    const y = rect.y ?? rect.position?.y;
+    const w = rect.w ?? rect.size?.w;
+    const h = rect.h ?? rect.size?.h;
+    if (Number.isFinite(x) && Number.isFinite(y) && w > 40 && h > 40) {
+      state.lastWindowBounds = { x, y, w, h };
+    }
+  }
+  function demoEntryOrigin(point) {
+    const wb = state.lastWindowBounds;
+    if (wb) {
+      const pad = 16;
+      const minX = wb.x + pad;
+      const maxX = Math.max(minX, wb.x + wb.w - pad);
+      const minY = wb.y + pad;
+      const maxY = Math.max(minY, wb.y + wb.h - pad);
+      const anchorX = point.x < wb.x + wb.w * 0.65 ? wb.x + wb.w * 0.78 : wb.x + wb.w * 0.25;
+      const anchorY = point.y < wb.y + wb.h * 0.65 ? wb.y + wb.h * 0.78 : wb.y + wb.h * 0.28;
+      let vx = anchorX - point.x;
+      let vy = anchorY - point.y;
+      const len = Math.hypot(vx, vy);
+      const step = Math.min(210, Math.max(140, len > 1 ? len * 0.55 : 165));
+      if (len < 1) { vx = 145; vy = 95; }
+      else { vx = (vx / len) * step; vy = (vy / len) * step; }
+      const ex = Math.min(maxX, Math.max(minX, point.x + vx));
+      const ey = Math.min(maxY, Math.max(minY, point.y + vy));
+      if (Math.hypot(ex - point.x, ey - point.y) >= 40) {
+        return { x: Math.round(ex), y: Math.round(ey) };
+      }
+    }
+    return { x: Math.round(point.x + 145), y: Math.round(point.y + 95) };
+  }
   async function demoBeat() {
     if (!demoActive()) return;
     const elapsed = Date.now() - lastDemoActionAt;
@@ -1025,17 +1059,7 @@ export function create({ exec }) {
     return rest;
   }
 
-  let nativeCapabilities;
-  async function native(tool, args = {}, opts = {}) {
-    assertSharingActive(tool);
-    const safeArgs = stripInternalArgs(args);
-    assertNotPrompt(safeArgs?.app_ref, safeArgs?.target?.app_ref, safeArgs?.from_target?.app_ref, safeArgs?.to?.app_ref, tool === "kill_app" ? safeArgs : null, state.inputApp);
-    assertBoundNotDenied(tool, safeArgs);
-    if (["bg_pointer", "hid_pointer", "bg_key"].includes(tool)) requireFocusControl();
-    const effectiveForeground = opts.foreground_input === true || state.foregroundInput;
-    if (tool === "type" && !effectiveForeground && isStrict() && (await native("input_capabilities"))?.background_focus_guard !== 1) {
-      throw Object.assign(new ExecError("Update the Computer Use helper before background typing; this helper may borrow keyboard focus."), { code: "app_upgrade_required" });
-    }
+  async function buildAgentPointer(tool, safeArgs) {
     const t = safeArgs?.target;
     let point = pointFromElementLike(t);
     if (tool === "hit_test" && safeArgs.perform && Number.isFinite(safeArgs.x) && Number.isFinite(safeArgs.y)) point = { x: safeArgs.x, y: safeArgs.y };
@@ -1053,17 +1077,25 @@ export function create({ exec }) {
       const caps = await native("input_capabilities");
       if (caps?.agent_cursor === 1) {
         const last = state.agentCursorAt;
-        const same = last && last.x === point.x && last.y === point.y;
-        const parkedNow = state.container?.parked === true;
         const demo = demoActive();
+        const waking = !last || (demo && Date.now() - last.at >= 14_000);
+        const same = !waking && last && last.x === point.x && last.y === point.y;
+        const parkedNow = state.container?.parked === true;
         if (!same || cursorMeta.click || cursorMeta.kind === "drag" || cursorMeta.kind === "scroll" || Date.now() - last.at > 500) {
+          let fromX = Number.isFinite(cursorMeta.from_x) ? cursorMeta.from_x : undefined;
+          let fromY = Number.isFinite(cursorMeta.from_y) ? cursorMeta.from_y : undefined;
+          if (demo && waking && fromX === undefined && fromY === undefined) {
+            const entry = demoEntryOrigin(point);
+            fromX = entry.x;
+            fromY = entry.y;
+          }
           let glideMs = 0;
           if (!same && !parkedNow && !effectiveReduceMotion()) {
             if (demo) {
-              const dist = last
+              const dist = !waking && last
                 ? Math.hypot(point.x - last.x, point.y - last.y)
-                : (Number.isFinite(cursorMeta.from_x) && Number.isFinite(cursorMeta.from_y)
-                  ? Math.hypot(point.x - cursorMeta.from_x, point.y - cursorMeta.from_y)
+                : (Number.isFinite(fromX) && Number.isFinite(fromY)
+                  ? Math.hypot(point.x - fromX, point.y - fromY)
                   : 240);
               glideMs = Math.round(Math.min(460, Math.max(150, 120 + 115 * Math.log2(1 + dist / 35))));
             } else {
@@ -1075,10 +1107,11 @@ export function create({ exec }) {
             click: cursorMeta.click,
             glide_ms: glideMs,
             ...(demo ? { demo_mode: true } : {}),
+            ...(demo && Number.isFinite(fromX) && Number.isFinite(fromY) ? { from_x: fromX, from_y: fromY } : {}),
             ...(caps?.container === 1 ? {
               ...(cursorMeta.clicks ? { clicks: cursorMeta.clicks } : {}),
               ...(cursorMeta.kind ? { kind: cursorMeta.kind } : {}),
-              ...(Number.isFinite(cursorMeta.from_x) && Number.isFinite(cursorMeta.from_y) ? { from_x: cursorMeta.from_x, from_y: cursorMeta.from_y } : {}),
+              ...(Number.isFinite(fromX) && Number.isFinite(fromY) ? { from_x: fromX, from_y: fromY } : {}),
               ...(Number.isFinite(cursorMeta.scroll_dx) ? { scroll_dx: cursorMeta.scroll_dx } : {}),
               ...(Number.isFinite(cursorMeta.scroll_dy) ? { scroll_dy: cursorMeta.scroll_dy } : {}),
             } : {}),
@@ -1087,6 +1120,21 @@ export function create({ exec }) {
         state.agentCursorAt = { ...point, at: Date.now() };
       }
     }
+    return agentPointer;
+  }
+
+  let nativeCapabilities;
+  async function native(tool, args = {}, opts = {}) {
+    assertSharingActive(tool);
+    const safeArgs = stripInternalArgs(args);
+    assertNotPrompt(safeArgs?.app_ref, safeArgs?.target?.app_ref, safeArgs?.from_target?.app_ref, safeArgs?.to?.app_ref, tool === "kill_app" ? safeArgs : null, state.inputApp);
+    assertBoundNotDenied(tool, safeArgs);
+    if (["bg_pointer", "hid_pointer", "bg_key"].includes(tool)) requireFocusControl();
+    const effectiveForeground = opts.foreground_input === true || state.foregroundInput;
+    if (tool === "type" && !effectiveForeground && isStrict() && (await native("input_capabilities"))?.background_focus_guard !== 1) {
+      throw Object.assign(new ExecError("Update the Computer Use helper before background typing; this helper may borrow keyboard focus."), { code: "app_upgrade_required" });
+    }
+    const agentPointer = await buildAgentPointer(tool, safeArgs);
     if (safeArgs.observed_window && (await native("input_capabilities"))?.observed_window_input !== 1) throw Object.assign(new ExecError("Update Computer Use before acting on a captured window; this helper cannot preserve its identity"), { code: "app_upgrade_required" });
     const helper = await nativeHelper();
     let capabilityKey;
@@ -1153,7 +1201,15 @@ export function create({ exec }) {
     }
     const result = tryJson(r.stdout, null);
     if (capabilityKey && result) nativeCapabilities = { key: capabilityKey, value: { ...result } };
-    if (tool === "get_app_state" || tool === "window_info") assertNotPrompt(result);
+    if (tool === "get_app_state" || tool === "window_info") {
+      assertNotPrompt(result);
+      if (tool === "window_info") rememberWindowBounds(result?.points);
+      if (tool === "get_app_state") {
+        const winEl = Array.isArray(result?.elements) ? result.elements.find((e) => e?.role === "AXWindow" && e?.position && e?.size) : null;
+        rememberWindowBounds(result?.window?.frame ?? result?.windows?.[0] ?? winEl);
+      }
+    }
+    if (tool === "list_windows") rememberWindowBounds(result?.windows?.[0]);
     if (state.previewEnabled && state.inputApp && ["type", "key_event", "bg_pointer", "hid_pointer", "bg_key", "set_value", "select_text", "perform_action", "hit_test", "click_element", "scroll_element", "focus_element"].includes(tool)) {
       previewActiveAt = Date.now();
       try { await updatePreview(!previewVisible); } catch (error) { result.preview_error = error.message; }
@@ -1323,6 +1379,77 @@ export function create({ exec }) {
     }
   }
 
+  async function runChromiumPointer(steps, binding, caps, { autoBound = null } = {}) {
+    const link = await agent();
+    if (!link) throw Object.assign(new ExecError("Chromium pointer control needs the resident native guard; update the helper and plugin together."), { code: "app_upgrade_required" });
+    const armed = await link.request(state.foregroundInput ? "intent" : "arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds });
+    if (!armed?.ok) throw new ExecError("The resident guard could not prepare the Chromium gesture");
+    let lease;
+    try {
+      lease = await nativeLease("bg_pointer", { steps, ...binding, prepare_only: true });
+      const prepared = lease.receipt;
+      rememberWindowBounds(prepared?.window);
+      const expected = JSON.stringify({ window: prepared.window, web: prepared.web });
+      const observed_window = { pid: prepared.pid, id: prepared.window.id, frame: { x: prepared.window.x, y: prepared.window.y, w: prepared.window.w, h: prepared.window.h } };
+      const useDemo = demoHumanize();
+      const res = await chromiumPointer(prepared, steps, {
+        run: runL,
+        demoMode: useDemo,
+        onReady: async () => {
+          if (useDemo) await demoBeat();
+          const ap = await buildAgentPointer("bg_pointer", { steps });
+          if (ap) await native("agent_cursor", ap, ap.demo_mode ? { demo_mode: true } : {}).catch(() => {});
+        },
+        validate: async () => {
+          if (caps.pointer_owner_validation === 1) {
+            const checked = await lease.send({ validate: true });
+            if (checked.validated !== true) throw Object.assign(new ExecError(checked.error ?? "The native pointer owner refused further input"), { code: nativeErrorCode(checked.error) ?? "element_stale" });
+            return;
+          }
+          const current = await native("pointer_context", { steps, observed_window });
+          if (JSON.stringify({ window: current.window, web: current.web }) !== expected) throw new ExecError("The bound web window changed during the gesture; observe before retrying");
+        },
+      });
+      if (useDemo) noteDemoActionDone();
+      return { ...res, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
+    } finally {
+      try { await lease?.release(); }
+      finally {
+        if (!state.foregroundInput) {
+          const settled = await link.request("settle", { action: armed.action, report_ms: settleMs }, settleMs + 2000);
+          callChanges.getStore()?.push(windowChanges(armed, settled));
+        }
+      }
+    }
+  }
+
+  async function tryChromiumDemoClick(button, x, y, clicks, binding, autoBound = null) {
+    if (!demoHumanize() || !state.inputApp?.pid || state.nonChromiumPids.has(state.inputApp.pid)) return null;
+    const caps = await native("input_capabilities");
+    if (caps?.pointer_context !== 1 || caps?.window_record !== 1 || caps?.input_lease !== 1 || !exec.runInputLease) return null;
+    if (!(await agent())) return null;
+    const steps = clickSteps(button, x, y, clicks);
+    let context;
+    try {
+      context = await native("pointer_context", { steps, ...binding });
+    } catch (err) {
+      if (err?.code === "cancelled" || err?.code === "sharing_stopped" || err?.code === "screen_locked" || err?.code === "app_denied" || err?.code === "element_stale") throw err;
+      return null;
+    }
+    if (!context?.chromium) {
+      state.nonChromiumPids.add(state.inputApp.pid);
+      return null;
+    }
+    if (!context?.web) return null;
+    try {
+      const res = await runChromiumPointer(steps, binding, caps, { autoBound });
+      return { ...res, at: { x, y }, button, clicks };
+    } catch (err) {
+      if (!err?.inputMayHaveBeenSent && err?.code === "chromium_pointer_unavailable") return null;
+      throw err;
+    }
+  }
+
   async function windowPointer(steps, extra = {}, binding = {}, rawTarget = null) {
     requireFocusControl();
     let autoBound = null;
@@ -1355,38 +1482,18 @@ export function create({ exec }) {
       if (caps.pointer_context === 1 && (steps.every(s => s.type === MOUSE_MOVED) || steps.some(s => [6, 7, 27].includes(s.type)))) {
         const context = await native("pointer_context", { steps, ...binding });
         if (context.chromium) {
-          const link = await agent();
-          if (!link) throw Object.assign(new ExecError("Chromium pointer control needs the resident native guard; update the helper and plugin together."), { code: "app_upgrade_required" });
-          const armed = await link.request(state.foregroundInput ? "intent" : "arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds });
-          if (!armed?.ok) throw new ExecError("The resident guard could not prepare the Chromium gesture");
-          let lease;
-          try {
-            lease = await nativeLease("bg_pointer", { steps, ...binding, prepare_only: true });
-            const prepared = lease.receipt;
-            const expected = JSON.stringify({ window: prepared.window, web: prepared.web });
-            const observed_window = { pid: prepared.pid, id: prepared.window.id, frame: { x: prepared.window.x, y: prepared.window.y, w: prepared.window.w, h: prepared.window.h } };
-            const res = await chromiumPointer(prepared, steps, { run: runL, validate: async () => {
-              if (caps.pointer_owner_validation === 1) {
-                const checked = await lease.send({ validate: true });
-                if (checked.validated !== true) throw Object.assign(new ExecError(checked.error ?? "The native pointer owner refused further input"), { code: nativeErrorCode(checked.error) ?? "element_stale" });
-                return;
-              }
-              const current = await native("pointer_context", { steps, observed_window });
-              if (JSON.stringify({ window: current.window, web: current.web }) !== expected) throw new ExecError("The bound web window changed during the gesture; observe before retrying");
-            } });
-            return { ...res, ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
-          } finally {
-            try { await lease?.release(); }
-            finally {
-              if (!state.foregroundInput) {
-                const settled = await link.request("settle", { action: armed.action, report_ms: settleMs }, settleMs + 2000);
-                callChanges.getStore()?.push(windowChanges(armed, settled));
-              }
-            }
-          }
+          return await runChromiumPointer(steps, binding, caps, { autoBound });
+        } else if (state.inputApp?.pid) {
+          state.nonChromiumPids.add(state.inputApp.pid);
         }
       }
       const useDemo = demoHumanize();
+      if (useDemo && state.foregroundInput && canForegroundFallback() && process.env.CODEWHALE_CU_DEMO_HOVER_HID === "1" && steps.every(s => s.type === MOUSE_MOVED) && caps?.hid_pointer === 1) {
+        await demoBeat();
+        const res = await hidPointer(steps, { activate: false, demo_mode: true });
+        noteDemoActionDone();
+        return res;
+      }
       if (useDemo) await demoBeat();
       const r = await native("bg_pointer", { steps, ...extra, ...binding }, useDemo ? { demo_mode: true } : {});
       if (useDemo) noteDemoActionDone();
@@ -1433,6 +1540,10 @@ export function create({ exec }) {
     }
     try {
       const binding = pointerBinding(target);
+      if (strategy === "auto" && state.inputApp) {
+        const cdpClick = await tryChromiumDemoClick(button, x, y, clicks, binding, autoBound);
+        if (cdpClick) return cdpClick;
+      }
       let a11yReason = null;
       if (state.inputApp && strategy !== "event" && ["left", "right"].includes(button) && clicks === 1) {
         if (button === "right") await requireBackgroundActions();
@@ -1680,7 +1791,7 @@ export function create({ exec }) {
     } finally { clearTimeout(timer); }
   }
 
-  async function recordingStart({ display, durationSec, region, app_ref, window_id } = {}) {
+  async function recordingStart({ display, durationSec, region, app_ref, window_id, fps, scale } = {}) {
     await checkAgentSharingRevoked();
     const dir = recordingsDir();
     fs.mkdirSync(dir, { recursive: true });
@@ -1693,8 +1804,9 @@ export function create({ exec }) {
     // it does not track later moves or resizes.
     if (app_ref === undefined && display === undefined && region === undefined) app_ref = state.inputApp ?? undefined;
     let window = null;
+    let resolvedRef = null;
     if (app_ref !== undefined || window_id != null) {
-      const resolvedRef = app_ref === undefined ? state.inputApp ?? undefined : app_ref;
+      resolvedRef = app_ref === undefined ? state.inputApp ?? undefined : app_ref;
       const prefWid = window_id == null ? preferredWindowIdFor(resolvedRef) : undefined;
       window = await native("window_info", { app_ref: resolvedRef, window_id, ...(prefWid ? { preferred_window_id: prefWid } : {}) });
       if (!window?.points || !(window.points.w > 0) || !(window.points.h > 0)) throw new ExecError("the selected application has no capturable window — call list_windows");
@@ -1710,14 +1822,33 @@ export function create({ exec }) {
     const selected = displays.find(d => d.index === disp);
     if (!selected) throw new ExecError("choose one available display for recording");
     if (durationSec != null && (!Number.isFinite(durationSec) || durationSec <= 0)) throw new ExecError("durationSec must be positive");
+    const effectiveFps = fps == null ? 30 : Math.round(Number(fps));
+    if (!Number.isFinite(effectiveFps) || effectiveFps < 1 || effectiveFps > 60) throw new ExecError("fps must be a number between 1 and 60");
+    if (scale != null && (!Number.isFinite(Number(scale)) || Number(scale) < 1 || Number(scale) > 2)) throw new ExecError("scale must be a number between 1 and 2");
+    const effectiveScale = scale != null
+      ? Number(scale)
+      : effectiveDemoMode()
+        ? Math.max(1, Math.min(2, Number(selected?.scale) || 2))
+        : 1;
+    const targetPid = window ? (window.pid ?? resolvedRef?.pid ?? null) : null;
     const capabilities = await native("input_capabilities");
     if (capabilities?.record_owner_pipe !== 1) throw new ExecError("native screen recorder cannot own its client lifetime; update Computer Use before recording");
     const helper = await nativeHelper();
     throwIfAborted();
-    const child = spawn(helper, [JSON.stringify({ tool: "record", args: { file, displayID: selected.id, region, durationSec, owner_pipe: true } })], { stdio: ["pipe", "pipe", "pipe"] });
+    const recordArgs = {
+      file,
+      displayID: selected.id,
+      region,
+      durationSec,
+      fps: effectiveFps,
+      scale: effectiveScale,
+      ...(Number.isInteger(targetPid) && targetPid > 0 ? { targetPid, includeAgentCursor: effectiveDemoMode() && effectiveAgentCursor() } : {}),
+      owner_pipe: true,
+    };
+    const child = spawn(helper, [JSON.stringify({ tool: "record", args: recordArgs })], { stdio: ["pipe", "pipe", "pipe"] });
     child.stdin.on("error", () => {});
     const startedAt = new Date().toISOString();
-    let stderr = "", output = "", ready = false;
+    let stderr = "", output = "", ready = false, readyInfo = {};
     const completion = new Promise(resolve => {
       child.once("error", error => resolve({ code: -1, error: error.message }));
       child.once("close", code => resolve({ code, error: stderr.trim() }));
@@ -1738,13 +1869,22 @@ export function create({ exec }) {
           let i;
           while ((i = output.indexOf("\n")) >= 0) {
             const line = output.slice(0, i); output = output.slice(i + 1);
-            try { if (JSON.parse(line).ready) { ready = true; resolve(); } } catch {}
+            try {
+              const parsed = JSON.parse(line);
+              if (parsed.ready) { ready = true; readyInfo = parsed; resolve(); }
+            } catch {}
           }
         });
         completion.then(result => { if (!ready) reject(new ExecError(result.error || "screen recorder exited before capture started")); });
       });
       throwIfAborted();
-      return { id, pid: child.pid, file, display: disp, durationSec: durationSec ?? null, region: region ?? null, fps: 30, mode: "ScreenCaptureKit", startedAt,
+      const outFps = Number.isFinite(readyInfo.fps) ? readyInfo.fps : effectiveFps;
+      const outScale = Number.isFinite(readyInfo.scale) ? readyInfo.scale : effectiveScale;
+      const unobstructed = typeof readyInfo.unobstructed === "boolean" ? readyInfo.unobstructed : (Number.isInteger(targetPid) && targetPid > 0);
+      return { id, pid: child.pid, file, display: disp, durationSec: durationSec ?? null, region: region ?? null, fps: outFps, scale: outScale,
+        ...(Number.isFinite(readyInfo.width) && Number.isFinite(readyInfo.height) ? { pixels: { w: readyInfo.width, h: readyInfo.height } } : {}),
+        ...(unobstructed ? { unobstructed: true } : {}),
+        mode: "ScreenCaptureKit", startedAt,
         ...(window ? { window: { id: window.window_id ?? null, name: window.name ?? null }, note: "Recording the window's rect as it was at start; it does not track moves or resizes." } : {}) };
     } catch (error) {
       requestRecordingStop(recording);
@@ -1771,6 +1911,8 @@ export function create({ exec }) {
 
   async function closeSession() {
     state.priorFrontApp = null;
+    state.lastWindowBounds = null;
+    state.nonChromiumPids.clear();
     await retirePreview(true).catch(() => {});
     await detachContainer().catch(() => {});
     await browser.close().catch(() => {});
@@ -1844,6 +1986,8 @@ export function create({ exec }) {
     state.inputApp = null;
     state.priorFrontApp = null;
     state.heldDrag = null;
+    state.lastWindowBounds = null;
+    state.nonChromiumPids.clear();
     const cleanStage = shouldActivate && demoCleanStageEnabled();
     const find = {};
     if (pid) find.pid = pid; else if (bid) find.bundle_id = bid; else find.name = String(name).replace(/\.app$/, "");
@@ -2168,11 +2312,18 @@ export function create({ exec }) {
         const semantic = ["AXTextField", "AXTextArea", "AXComboBox", "AXRow", "AXCell", "AXMenuItem"].includes(target.role);
         if (semantic) await requireBackgroundActions();
         let cursorTarget = target;
+        let resolvedPt = null;
         if (demoActive()) {
-          const pt = await demoPointForElement(target);
-          if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
-          await demoBeat();
+          resolvedPt = await demoPointForElement(target);
+          if (resolvedPt) cursorTarget = { ...target, x: resolvedPt.x, y: resolvedPt.y };
         }
+        if (strategy === "auto" && resolvedPt && target.role !== "AXMenuItem") {
+          const cdpClick = await tryChromiumDemoClick("left", resolvedPt.x, resolvedPt.y, 1, pointerBinding(target), autoBound);
+          if (cdpClick) {
+            return { ...cdpClick, element: { role: target.role, label: target.label ?? null } };
+          }
+        }
+        if (demoActive()) await demoBeat();
         const receipt = await native(semantic ? "click_element" : "perform_action", { target: cursorTarget, action: "AXPress" });
         if (!receipt?.action_sent) throw new ExecError("element press was not acknowledged");
         if (demoActive()) noteDemoActionDone();
