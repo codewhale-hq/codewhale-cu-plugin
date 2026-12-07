@@ -194,10 +194,10 @@ test("nested zooms crop the bound parent file and issue a child identity and geo
   assert.equal(first.parent_raster_id, shot.raster_id);
   assert.notEqual(first.raster_id, shot.raster_id);
   assert.equal(calls().filter(c => c.method === "zoom").at(-1).args.source, shot.file);
-  const before = calls().filter(c => c.method === "zoom").length;
-  const stale = await tool("zoom", { region: [0, 0, 10, 10], raster_id: shot.raster_id });
-  assert.equal(stale.error.code, "raster_stale");
-  assert.equal(calls().filter(c => c.method === "zoom").length, before);
+  const sibling = await tool("zoom", { region: [0, 0, 10, 10], raster_id: shot.raster_id });
+  assert.equal(sibling.ok, true);
+  assert.equal(sibling.parent_raster_id, shot.raster_id);
+  assert.equal(calls().filter(c => c.method === "zoom").at(-1).args.source, shot.file);
   const child = await tool("zoom", { region: [20, 10, 30, 20], raster_id: first.raster_id });
   assert.equal(child.ok, true);
   assert.equal(child.parent_raster_id, first.raster_id);
@@ -207,6 +207,12 @@ test("nested zooms crop the bound parent file and issue a child identity and geo
   const target = calls().filter(c => c.method === "left_click").at(-1).args.target;
   assert.deepEqual({ x: target.x, y: target.y }, { x: 135, y: 69 });
   assert.equal((await tool("left_click", { target: { type: "coordinate", x: 30, y: 0, raster_id: child.raster_id } })).error.code, "target_outside_raster");
+  const nextShot = await tool("screenshot", { region: [100, 50, 200, 100] });
+  assert.equal(nextShot.ok, true);
+  const before = calls().filter(c => c.method === "zoom").length;
+  const stale = await tool("zoom", { region: [0, 0, 10, 10], raster_id: shot.raster_id });
+  assert.equal(stale.error.code, "raster_stale");
+  assert.equal(calls().filter(c => c.method === "zoom").length, before);
 });
 
 test("binding an app retires earlier captures before another coordinate action", async () => {

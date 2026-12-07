@@ -1,6 +1,6 @@
 {
   "name": "codewhale-computer-use",
-  "version": "0.17.3",
+  "version": "0.17.4",
   "description": "Let Codewhale see and operate your apps.",
   "license": "MIT",
   "skills": "./skills/",

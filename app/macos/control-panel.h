@@ -209,7 +209,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 - (NSColor *)statusDotColorWithR:(uint8_t)r g:(uint8_t)g b:(uint8_t)b {
   return [NSColor colorWithSRGBRed:(CGFloat)r/255.0 green:(CGFloat)g/255.0 blue:(CGFloat)b/255.0 alpha:1.0];
 }
-- (void)updateStatusBarWithMode:(NSString *)mode ready:(BOOL)ready pending:(BOOL)pending setupRequired:(BOOL)setupRequired waiting:(BOOL)waiting running:(BOOL)running foreground:(BOOL)foreground activeAppName:(NSString *)activeAppName sessionCount:(NSUInteger)sessionCount showLabel:(BOOL)showLabel {
+- (void)updateStatusBarWithMode:(NSString *)mode ready:(BOOL)ready pending:(BOOL)pending setupRequired:(BOOL)setupRequired waiting:(BOOL)waiting running:(BOOL)running foreground:(BOOL)foreground observing:(BOOL)observing activeAppName:(NSString *)activeAppName sessionCount:(NSUInteger)sessionCount showLabel:(BOOL)showLabel {
   NSStatusBarButton *btn=self.item.button;
   if(!btn) return;
   if(ready && !pending && !setupRequired && !waiting && sessionCount==0) {
@@ -237,9 +237,11 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
     shortText=@"Stopped";
   } else {
     if(foreground) dotColor=[self statusDotColorWithR:0xF5 g:0xA6 b:0x23];
+    else if(observing) dotColor=[self statusDotColorWithR:0x5B g:0xB8 b:0xF5];
     else if(running) dotColor=[self statusDotColorWithR:0x69 g:0xDA b:0xE4];
     else dotColor=[self statusDotColorWithR:0x6A g:0xD0 b:0xB0];
-    shortText=[self shortMenuLabel:(activeAppName.length?activeAppName:@"Active") limit:14];
+    if(observing) shortText=activeAppName.length?[NSString stringWithFormat:@"Viewing %@",[self shortMenuLabel:activeAppName limit:12]]:@"Observing";
+    else shortText=[self shortMenuLabel:(activeAppName.length?activeAppName:@"Active") limit:14];
   }
   NSMutableAttributedString *attr=[[[NSMutableAttributedString alloc] init] autorelease];
   NSAttributedString *dot=[[[NSAttributedString alloc] initWithString:@" ●" attributes:@{
@@ -706,32 +708,35 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.reduceMotionCheck.enabled=cuControlFD>=0;
   self.autoPreviewCheck.enabled=cuControlFD>=0;
   NSArray *sessions=[state[@"sessions"] isKindOfClass:NSArray.class]?state[@"sessions"]:@[];
-  BOOL foreground=NO, running=NO; NSMutableArray *lines=[NSMutableArray array];
+  BOOL foreground=NO, running=NO, anyControl=NO, primaryObservedOnly=NO; NSMutableArray *lines=[NSMutableArray array];
   NSString *primaryAppName=nil, *primarySessionId=nil, *primaryModeLabel=nil;
   NSInteger bestScore=-1;
   for(NSDictionary *session in sessions) {
     if(![session isKindOfClass:NSDictionary.class]) continue;
     NSDictionary *target=[session[@"target"] isKindOfClass:NSDictionary.class]?session[@"target"]:nil;
     BOOL shared=[session[@"mode"] isEqual:@"foreground"]; foreground|=shared;
+    BOOL obsOnly=[session[@"mode"] isEqual:@"observing"] || cuNumberBool(target[@"observedOnly"]);
+    if(!obsOnly) anyControl=YES;
     BOOL sessRunning=[session[@"action"] isKindOfClass:NSString.class]; running|=sessRunning;
     BOOL parked=cuNumberBool(target[@"parked"]);
     NSString *targetName=[target[@"name"] isKindOfClass:NSString.class]?target[@"name"]:@"Application";
-    NSString *modeLabel=shared?@"Foreground":parked?@"Virtual container":@"Background";
+    NSString *modeLabel=obsOnly?@"Observing":shared?@"Foreground":parked?@"Virtual container":@"Background";
     if(lines.count<4) [lines addObject:[NSString stringWithFormat:@"%@ · %@",targetName,modeLabel]];
     NSString *sid=[session[@"sessionId"] isKindOfClass:NSString.class]?session[@"sessionId"]:nil;
     if(sid.length && target!=nil) {
-      NSInteger score=(sessRunning?4:0)+(parked?2:0)+(shared?1:0);
+      NSInteger score=(obsOnly?0:8)+(sessRunning?4:0)+(parked?2:0)+(shared?1:0);
       if(score>bestScore) {
         bestScore=score;
         primarySessionId=sid;
         primaryAppName=targetName;
         primaryModeLabel=modeLabel;
+        primaryObservedOnly=obsOnly;
       }
     }
   }
   if(sessions.count>4) [lines addObject:[NSString stringWithFormat:@"And %lu more sessions",(unsigned long)sessions.count-4]];
-  self.activeSessionId=primarySessionId;
-  BOOL hasFocusTarget=primarySessionId.length>0 && ready && !pending;
+  self.activeSessionId=primaryObservedOnly?nil:primarySessionId;
+  BOOL hasFocusTarget=!primaryObservedOnly && primarySessionId.length>0 && ready && !pending;
   NSString *focusTitle=primaryAppName.length?[NSString stringWithFormat:@"Focus %@",[self shortMenuLabel:primaryAppName limit:22]]:@"Focus active app";
   self.focusAppItem.title=focusTitle;
   self.focusAppItem.hidden=!hasFocusTarget;
@@ -739,8 +744,9 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.focusButton.title=focusTitle;
   self.focusButton.hidden=!hasFocusTarget;
   self.focusButton.enabled=hasFocusTarget;
+  BOOL observingOnly=sessions.count>0 && !anyControl;
   BOOL setupRequired=!ax || !sc, waiting=[state[@"consent"] isKindOfClass:NSDictionary.class];
-  self.activity.stringValue=setupRequired?@"Finish setting up this Mac":pending?@"Stopping computer use…":!ready?([mode isEqual:@"paused"]?@"Computer use is paused":@"Computer use is stopped"):waiting?@"Waiting for your approval":running?@"Working in your apps":sessions.count?@"Connected to your apps":@"Ready";
+  self.activity.stringValue=setupRequired?@"Finish setting up this Mac":pending?@"Stopping computer use…":!ready?([mode isEqual:@"paused"]?@"Computer use is paused":@"Computer use is stopped"):waiting?@"Waiting for your approval":observingOnly?@"Observing your screen":running?@"Working in your apps":sessions.count?@"Connected to your apps":@"Ready";
   self.targets.stringValue=setupRequired?@"Allow the missing Mac permissions below, then return to your task.":waiting?@"Review the Computer Use request. Only allow it if you asked your agent to do this.":lines.count?[lines componentsJoinedByString:@"\n"]:!ready?@"Your agent cannot use this Mac. Resume when you are ready.":@"Ask your agent to work in an app. You can modify mode or stop computer use from the menu bar.";
   self.targets.textColor=foreground?NSColor.systemOrangeColor:NSColor.secondaryLabelColor;
   NSString *modeSummary=[cmode isEqual:@"virtual"]?@"Virtual container":([cmode isEqual:@"off"]?@"Direct":@"Background window");
@@ -748,9 +754,10 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   else if(pending) self.statusHeaderItem.title=@"Stopping computer use…";
   else if(!ready) self.statusHeaderItem.title=[mode isEqual:@"paused"]?@"Paused":@"Stopped";
   else if(waiting) self.statusHeaderItem.title=@"Approval needed";
+  else if(observingOnly && primaryAppName.length) self.statusHeaderItem.title=[NSString stringWithFormat:@"Observing %@",[self shortMenuLabel:primaryAppName limit:18]];
   else if(primaryAppName.length) self.statusHeaderItem.title=[NSString stringWithFormat:@"%@ %@ · %@",running?@"Working in":@"Connected to",[self shortMenuLabel:primaryAppName limit:18],primaryModeLabel?:@"Background"];
   else self.statusHeaderItem.title=[NSString stringWithFormat:@"Ready · %@",modeSummary];
-  [self updateStatusBarWithMode:mode ready:ready pending:pending setupRequired:setupRequired waiting:waiting running:running foreground:foreground activeAppName:primaryAppName sessionCount:sessions.count showLabel:showMenuBarLabel];
+  [self updateStatusBarWithMode:mode ready:ready pending:pending setupRequired:setupRequired waiting:waiting running:running foreground:foreground observing:observingOnly activeAppName:primaryAppName sessionCount:sessions.count showLabel:showMenuBarLabel];
   NSString *pauseTitle=ready?@"Pause":@"Resume computer use";
   self.pauseButton.title=pauseTitle; self.pauseItem.title=pauseTitle;
   self.activityButtons.hidden=ready && sessions.count==0 && !pending && !waiting;
@@ -821,7 +828,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
     self.focusButton.hidden=YES; self.focusButton.enabled=NO;
     self.activeSessionId=nil;
     self.statusHeaderItem.title=@"Helper disconnected";
-    [self updateStatusBarWithMode:@"stopped" ready:NO pending:NO setupRequired:NO waiting:NO running:NO foreground:NO activeAppName:nil sessionCount:0 showLabel:YES];
+    [self updateStatusBarWithMode:@"stopped" ready:NO pending:NO setupRequired:NO waiting:NO running:NO foreground:NO observing:NO activeAppName:nil sessionCount:0 showLabel:YES];
     self.activity.stringValue=@"Helper disconnected";
     self.targets.stringValue=@"Quit and reopen Computer Use to reconnect.";
     self.pauseButton.enabled=NO; self.stopButton.enabled=NO; self.checkButton.enabled=NO;

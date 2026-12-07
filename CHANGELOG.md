@@ -1,5 +1,14 @@
 # Release notes
 
+## 0.17.4 — 2026-12-06
+
+- **Exact macOS `zoom` cropping:** Replaced `sips --cropOffset` (whose macOS `0,0` bug silently center-cropped `[0, 0, w, h]` regions) with native CoreGraphics/ImageIO `crop_image` (`CGImageCreateWithImageInRect`), preserving pixel-exact origins across PNG and JPEG captures.
+- **Parallel `zoom` generation cache:** Read-only `zoom` calls now keep their parent and sibling `raster_id`s valid within the same capture generation across MCP and macOS/Windows/Linux backends until superseded by a new screenshot or binding change.
+- **Non-disruptive auto-binding for element refs:** `click`, `right_click`, `scroll`, and `set_value` on element refs from an unbound `get_app_state({ app_ref })` now auto-bind in background (`allowVirtual: false`) on macOS without yanking live windows onto a virtual display.
+- **Read-only observation status cue:** Active read-only inspection (`screenshot`, `list_windows`, `get_app_state`, `zoom`) now surfaces a brief, calm `Observing <App>` status indicator in the macOS menu bar, Control Panel, floating pill, and Windows tray that clears automatically when idle.
+- **Cleaner `get_app_state({ interactive: true })` & subtree expansion:** Pruned unlabeled passive wrapper containers (`AXGroup`/`AXSplitGroup`/`AXGenericElement` exposing only `AXShowMenu`/`AXScrollToVisible`) before traversal truncation, added optional `root_ref` / `parent_ref` subtree expansion, and preserved full actionable paths.
+- **Primary window ordering & schema clarity:** `AXWindows` indexing now stably sorts primary `AXStandardWindow`s ahead of smaller floating/auxiliary panels so `window_id: 0` lands on the main workspace window (with `window_count` hints in `screenshot`), and `screenshot`/`zoom` tool schemas now document the `~/.codewhale-cu/recordings` path requirement.
+
 ## 0.17.3 — 2026-12-06
 
 - Brought Windows (`win32`) up to desktop feature and UX parity with macOS `v0.17.2`:

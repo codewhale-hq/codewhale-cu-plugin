@@ -84,11 +84,12 @@
       if(![candidate isKindOfClass:NSDictionary.class] || ![candidate[@"sessionId"] isKindOfClass:NSString.class] || ![candidate[@"sessionId"] length] || ![candidate[@"target"] isKindOfClass:NSDictionary.class]) continue;
       if(cuNumberBool(candidate[@"target"][@"parked"])) continue;
       pid_t cpid=cuNumberInt(candidate[@"target"][@"pid"]);
-      if(cpid<=0) continue;
+      BOOL obsOnly=[candidate[@"mode"] isEqual:@"observing"] || cuNumberBool(candidate[@"target"][@"observedOnly"]);
+      if(cpid<=0 && !obsOnly) continue;
       BOOL active=[candidate[@"action"] isKindOfClass:NSString.class];
       BOOL current=[candidate[@"sessionId"] isEqual:self.session[@"sessionId"]];
-      BOOL inFront=cpid==front;
-      NSInteger score=(active?4:0)+(inFront?2:0)+(current?1:0);
+      BOOL inFront=cpid>0 && cpid==front;
+      NSInteger score=(obsOnly?0:8)+(active?4:0)+(inFront?2:0)+(current?1:0);
       if(score>priority) { selected=candidate; priority=score; }
     }
   }
@@ -98,9 +99,10 @@
   if(!self.panel) [self buildPanel];
   NSDictionary *starget=[selected[@"target"] isKindOfClass:NSDictionary.class]?selected[@"target"]:nil;
   NSString *name=[starget[@"name"] isKindOfClass:NSString.class]?starget[@"name"]:@"Application";
+  BOOL obsOnly=[selected[@"mode"] isEqual:@"observing"] || cuNumberBool(starget[@"observedOnly"]);
   BOOL pending=cuNumberBool(state[@"cleanupPending"]);
-  NSString *status=pending?@"Releasing input":[state[@"mode"] isEqual:@"paused"]?@"Paused":[selected[@"action"] isKindOfClass:NSString.class]?@"Working":@"Connected";
-  NSString *nextTitle=[state[@"mode"] isEqual:@"paused"]?@"Paused":[status isEqual:@"Working"]?[@"Using " stringByAppendingString:name]:[name stringByAppendingString:@" · Ready"];
+  NSString *status=pending?@"Releasing input":[state[@"mode"] isEqual:@"paused"]?@"Paused":obsOnly?@"Observing":[selected[@"action"] isKindOfClass:NSString.class]?@"Working":@"Connected";
+  NSString *nextTitle=[state[@"mode"] isEqual:@"paused"]?@"Paused":obsOnly?[@"Observing " stringByAppendingString:name]:[status isEqual:@"Working"]?[@"Using " stringByAppendingString:name]:[name stringByAppendingString:@" · Ready"];
   if(![self.button.title isEqualToString:nextTitle]) self.button.title=nextTitle;
   if(self.stopButton.enabled!=!pending) self.stopButton.enabled=!pending;
   NSString *nextA11y=[NSString stringWithFormat:@"Codewhale Computer Use, %@, %@. Open controls",name,status];
@@ -153,7 +155,8 @@
   NSDictionary *target=[self.session[@"target"] isKindOfClass:NSDictionary.class]?self.session[@"target"]:nil;
   if(cuNumberBool(target[@"parked"])) { [self.panel orderOut:nil]; return; }
   pid_t pid=cuNumberInt(target[@"pid"]);
-  NSRunningApplication *running=pid>0?[NSRunningApplication runningApplicationWithProcessIdentifier:pid]:nil;
+  if(pid<=0) { [self showFallback]; return; }
+  NSRunningApplication *running=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
   if(!running || running.terminated) { [self.panel orderOut:nil]; return; }
   if(running.hidden || !AXIsProcessTrusted()) { [self showFallback]; return; }
   self.geoInFlight=YES;

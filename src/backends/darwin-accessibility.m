@@ -70,8 +70,10 @@ static BOOL cuContainerWindowParkedInfo(uint32_t wid, CGDirectDisplayID *outDisp
 static BOOL cuIsWindowParkedForPid(uint32_t wid, pid_t pid);
 static uint32_t cuFirstParkedWindowForPid(pid_t pid);
 static uint32_t cuWindowIdForAX(id w, pid_t pid);
+static NSArray *cuOrderedAXWindows(NSArray *rawWindows, pid_t pid);
 static NSInteger cuResolveWindowIndex(NSArray *axWindows, pid_t pid, id windowIdArg);
 static id cuSelectPrimaryAXWindow(AXUIElementRef appEl, NSArray *wins, pid_t pid, uint32_t preferredWid, NSInteger *outIndex, uint32_t *outWid, CGRect *outFrame);
+static BOOL cuWriteImage(CGImageRef image, NSString *file, BOOL png);
 static void cuContainerPruneDead(void);
 static dispatch_queue_t cuCommandQ;
 static void cuInspectImage(CGImageRef image, uint32_t wid, size_t maxDim, BOOL *outBlank, uint64_t *outHash);
@@ -976,26 +978,60 @@ static void cuValidateElementIdentity(AXUIElementRef el, NSDictionary *target) {
     if(![expected isEqual:actual]) @throw [NSException exceptionWithName:@"stale" reason:[NSString stringWithFormat:@"element changed %@; observe again before acting",key] userInfo:nil];
   }
 }
-static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger depth, NSInteger limit, NSInteger max, BOOL depthIsTruncation, NSMutableArray *out, BOOL *truncated, NSMutableDictionary *refs, NSString *snapshotId) {
+static BOOL cuIsPassiveWrapper(NSDictionary *row, BOOL hasChildren) {
+  static NSSet *wrapperRoles = nil;
+  static NSSet *passiveActions = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    wrapperRoles = [NSSet setWithArray:@[@"AXGroup", @"AXSplitGroup", @"AXGenericElement", @"AXScrollArea", @"AXLayoutArea", @"AXUnknown"]];
+    passiveActions = [NSSet setWithArray:@[@"AXShowMenu", @"AXScrollToVisible"]];
+  });
+  NSString *role = [row[@"role"] isKindOfClass:NSString.class] ? row[@"role"] : @"";
+  if(![wrapperRoles containsObject:role]) return NO;
+  if([row[@"focused"] boolValue]) return NO;
+  for(NSString *k in @[@"label", @"title", @"description"]) {
+    id v = row[k];
+    if([v isKindOfClass:NSString.class] && [[v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] > 0) return NO;
+  }
+  id val = row[@"value"];
+  if(val && val != NSNull.null) {
+    if([val isKindOfClass:NSString.class]) {
+      if([[val stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] > 0) return NO;
+    } else return NO;
+  }
+  if(hasChildren || [row[@"subrole"] isEqual:@"AXEmptyGroup"]) return YES;
+  NSArray *actions = [row[@"actions"] isKindOfClass:NSArray.class] ? row[@"actions"] : nil;
+  for(id act in actions) {
+    if([act isKindOfClass:NSString.class] && ![passiveActions containsObject:act]) return NO;
+  }
+  return YES;
+}
+static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger depth, NSInteger limit, NSInteger max, BOOL depthIsTruncation, BOOL interactiveOnly, NSMutableArray *out, BOOL *truncated, NSMutableDictionary *refs, NSString *snapshotId) {
   // Breadth first keeps a long file listing from hiding its dialog buttons.
   NSMutableArray *queue=[NSMutableArray arrayWithObject:@{@"el":(__bridge id)el,@"path":path,@"depth":@(depth)}];
+  NSUInteger maxVisited = interactiveOnly ? (NSUInteger)max * 8 : (NSUInteger)max;
+  NSUInteger visited = 0;
   for(NSUInteger cursor=0;cursor<queue.count;cursor++) {
-    if(out.count>=max){ *truncated=YES; break; }
+    if(out.count>=max || visited>=maxVisited){ *truncated=YES; break; }
+    visited++;
     NSDictionary *item=queue[cursor];
     AXUIElementRef current=(__bridge AXUIElementRef)item[@"el"];
     NSArray *currentPath=item[@"path"];
     NSInteger currentDepth=[item[@"depth"] integerValue];
-    NSMutableDictionary *row=[info(current,out.count,win,currentPath) mutableCopy];
-    if(refs) {
-      NSString *ref=[NSString stringWithFormat:@"%@:%lu",snapshotId,(unsigned long)out.count];
-      refs[ref]=(__bridge id)current;
-      row[@"native_ref"]=ref;
-    }
-    [out addObject:row];
     NSArray *kids=attr(current,@"AXChildren");
+    NSMutableDictionary *row=[info(current,out.count,win,currentPath) mutableCopy];
+    BOOL skipEmit = interactiveOnly && cuIsPassiveWrapper(row, kids.count > 0);
+    if(!skipEmit) {
+      if(refs) {
+        NSString *ref=[NSString stringWithFormat:@"%@:%lu",snapshotId,(unsigned long)out.count];
+        refs[ref]=(__bridge id)current;
+        row[@"native_ref"]=ref;
+      }
+      [out addObject:row];
+    }
     if(currentDepth>=limit){ if(kids.count && depthIsTruncation) *truncated=YES; continue; }
     for(NSUInteger i=0;i<kids.count;i++) {
-      if(queue.count-cursor>=(NSUInteger)max){ *truncated=YES; break; }
+      if(queue.count-cursor>=maxVisited){ *truncated=YES; break; }
       [queue addObject:@{@"el":kids[i],@"path":[currentPath arrayByAddingObject:@(i)],@"depth":@(currentDepth+1)}];
     }
   }
@@ -1008,25 +1044,21 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
 #endif
   NSString *snapshotId=refs?NSUUID.UUID.UUIDString:nil;
   BOOL full=[args[@"detail"] isEqual:@"full"];
-  // Web content nests deep: a browser form's controls commonly sit 12+ levels
-  // under the window, and a real page holds hundreds of controls. Depth and
-  // budget must cover that or every browser observe is silently headless.
-  // A filtered observe (query/role) is a targeted search, not a page dump, so
-  // it earns the deep budget — a control past the summary depth must still be
-  // findable.
-  BOOL deep=full||args[@"query"]||args[@"role"];
-  NSInteger limit=deep?24:16, max=deep?1600:900;
-  if(!listWindows && !args[@"window_id"]) {
+  BOOL interactiveOnly=[args[@"interactive"] boolValue];
+  BOOL hasRoot = !listWindows && [args[@"root_window_index"] isKindOfClass:NSNumber.class] && [args[@"root_path"] isKindOfClass:NSArray.class];
+  BOOL deep=full||interactiveOnly||hasRoot||args[@"query"]||args[@"role"];
+  NSInteger limit=deep?36:16, max=deep?1600:900;
+  if(!listWindows && !args[@"window_id"] && !hasRoot) {
     // Open popup menus remain useful. Hidden menu-bar descendants belong in
     // the full view; summary reserves their budget for the app's actual UI.
     NSInteger menuMax=max/4;
     NSArray *children=attr(app,@"AXChildren");
     for(NSUInteger i=0;i<children.count;i++) {
       NSString *role=attr((__bridge AXUIElementRef)children[i],@"AXRole");
-      if([role isEqual:@"AXMenu"]) walk((__bridge AXUIElementRef)children[i],-2,@[@(i)],0,limit,menuMax/2,YES,out,truncated,refs,snapshotId);
+      if([role isEqual:@"AXMenu"]) walk((__bridge AXUIElementRef)children[i],-2,@[@(i)],0,limit,menuMax/2,YES,interactiveOnly,out,truncated,refs,snapshotId);
     }
     id menu=attr(app,@"AXMenuBar");
-    if(menu) walk((__bridge AXUIElementRef)menu,-1,@[],0,full?limit:1,menuMax,full,out,truncated,refs,snapshotId);
+    if(menu) walk((__bridge AXUIElementRef)menu,-1,@[],0,full?limit:1,menuMax,full,interactiveOnly,out,truncated,refs,snapshotId);
   }
   pid_t obsPid=0;
   BOOL isFakeApp=NO;
@@ -1040,7 +1072,19 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
   if(!isFakeApp && app) AXUIElementGetPid(app,&obsPid);
   NSInteger selectedWinIndex=NSNotFound;
   if(args[@"window_id"]) selectedWinIndex=cuResolveWindowIndex(ws,obsPid,args[@"window_id"]);
-  if(listWindows) {
+  if(hasRoot) {
+    NSInteger rwi=[args[@"root_window_index"] integerValue];
+    NSArray *rpath=args[@"root_path"];
+    id rootEl = rwi==-1 ? attr(app,@"AXMenuBar") : rwi==-2 ? (__bridge id)app : (rwi>=0 && (NSUInteger)rwi<ws.count ? ws[rwi] : nil);
+    for(id step in rpath) {
+      if(![step isKindOfClass:NSNumber.class] || !rootEl) { rootEl=nil; break; }
+      NSArray *kids=attr((__bridge AXUIElementRef)rootEl,@"AXChildren");
+      NSUInteger idx=[step unsignedIntegerValue];
+      if(idx>=kids.count) { rootEl=nil; break; }
+      rootEl=kids[idx];
+    }
+    if(rootEl) walk((__bridge AXUIElementRef)rootEl,rwi,rpath,0,limit,max,YES,interactiveOnly,out,truncated,refs,snapshotId);
+  } else if(listWindows) {
     for(NSUInteger i=0;i<ws.count;i++) {
       if(args[@"window_id"] && (NSInteger)i!=selectedWinIndex) continue;
       AXUIElementRef winRef=(__bridge AXUIElementRef)ws[i];
@@ -1085,7 +1129,7 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
     }
     for(NSNumber *idxNum in order) {
       NSUInteger i=idxNum.unsignedIntegerValue;
-      walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,max,YES,out,truncated,refs,snapshotId);
+      walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,max,YES,interactiveOnly,out,truncated,refs,snapshotId);
     }
   }
   if(refs) {
@@ -1666,7 +1710,7 @@ static id cuResolvePathTarget(pid_t pid, NSDictionary *t) {
   AXUIElementRef appEl = AXUIElementCreateApplication(pid);
   AXUIElementSetMessagingTimeout(appEl, 2.0);
   axPrepare(appEl);
-  NSArray *ws = attr(appEl, @"AXWindows") ?: @[];
+  NSArray *ws = cuOrderedAXWindows(attr(appEl, @"AXWindows") ?: @[], pid);
   NSInteger wi = [t[@"windowIndex"] integerValue];
   id el = wi == -1 ? attr(appEl, @"AXMenuBar") : wi == -2 ? (__bridge id)appEl : (wi >= 0 && wi < ws.count ? ws[wi] : nil);
   for(NSNumber *i in t[@"path"] ?: @[]) {
@@ -1757,7 +1801,7 @@ static BOOL cuFallbackInputWindowForPid(pid_t pid, uint32_t *outWin, CGRect *out
       }
     }
     if(!wid) {
-      NSArray *ws = attr(appEl, @"AXWindows") ?: @[];
+      NSArray *ws = cuOrderedAXWindows(attr(appEl, @"AXWindows") ?: @[], pid);
       uint32_t primWid = 0;
       CGRect primFrame = CGRectZero;
       if(cuSelectPrimaryAXWindow(appEl, ws, pid, 0, NULL, &primWid, &primFrame) && primWid > 0
@@ -2127,6 +2171,14 @@ static id execute(NSDictionary *p) {
     NSArray *elements=observeElements((__bridge AXUIElementRef)args[@"app"],args[@"windows"]?:@[],args,[args[@"list_windows"] boolValue],&truncated);
     return @{@"elements":elements,@"truncated":@(truncated)};
   }
+  if([tool isEqual:@"inspect_ordered_windows"]) {
+    NSArray *wins=args[@"windows"]?:@[];
+    pid_t pid=[args[@"pid"] intValue];
+    NSArray *ordered=cuOrderedAXWindows(wins,pid);
+    NSMutableArray *titles=[NSMutableArray array];
+    for(id w in ordered) [titles addObject:attr((__bridge AXUIElementRef)w,@"AXTitle")?:@""];
+    return @{@"titles":titles};
+  }
   if([tool isEqual:@"inspect_primary_window"]) {
     NSArray *wins=args[@"windows"]?:@[];
     pid_t pid=[args[@"pid"] intValue];
@@ -2256,12 +2308,42 @@ static id execute(NSDictionary *p) {
     [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.preview" object:nil userInfo:args deliverImmediately:YES];
     return @{@"updated":@YES};
   }
+  if([tool isEqual:@"crop_image"]) {
+    NSString *src = args[@"source"], *dest = args[@"path"];
+    NSArray *reg = [args[@"region"] isKindOfClass:NSArray.class] ? args[@"region"] : nil;
+    if(![src isKindOfClass:NSString.class] || !src.length || ![dest isKindOfClass:NSString.class] || !dest.length || reg.count != 4)
+      @throw [NSException exceptionWithName:@"bad_args" reason:@"crop_image needs source, path, and region [x, y, w, h]" userInfo:nil];
+    for(id item in reg) {
+      if(![item isKindOfClass:NSNumber.class])
+        @throw [NSException exceptionWithName:@"bad_args" reason:@"crop_image region elements must be numbers" userInfo:nil];
+    }
+    double rx = [reg[0] doubleValue], ry = [reg[1] doubleValue], rw = [reg[2] doubleValue], rh = [reg[3] doubleValue];
+    CFURLRef srcUrl = (__bridge CFURLRef)[NSURL fileURLWithPath:src];
+    CGImageSourceRef imgSrc = CGImageSourceCreateWithURL(srcUrl, NULL);
+    if(!imgSrc) @throw [NSException exceptionWithName:@"crop" reason:@"could not read source image" userInfo:nil];
+    CGImageRef img = CGImageSourceCreateImageAtIndex(imgSrc, 0, NULL);
+    CFRelease(imgSrc);
+    if(!img) @throw [NSException exceptionWithName:@"crop" reason:@"could not decode source image" userInfo:nil];
+    size_t iw = CGImageGetWidth(img), ih = CGImageGetHeight(img);
+    if(!isfinite(rx) || !isfinite(ry) || !isfinite(rw) || !isfinite(rh) || rx < 0 || ry < 0 || rw < 1 || rh < 1 || rx + rw > (double)iw || ry + rh > (double)ih) {
+      CGImageRelease(img);
+      @throw [NSException exceptionWithName:@"bad_args" reason:@"crop region exceeds source image pixels" userInfo:nil];
+    }
+    CGImageRef cropped = CGImageCreateWithImageInRect(img, CGRectMake(floor(rx), floor(ry), floor(rw), floor(rh)));
+    CGImageRelease(img);
+    if(!cropped) @throw [NSException exceptionWithName:@"crop" reason:@"could not crop source image" userInfo:nil];
+    size_t cw = CGImageGetWidth(cropped), ch = CGImageGetHeight(cropped);
+    BOOL ok = cuWriteImage(cropped, dest, YES);
+    CGImageRelease(cropped);
+    if(!ok) @throw [NSException exceptionWithName:@"crop" reason:@"could not write cropped PNG" userInfo:nil];
+    return @{ @"ok": @YES, @"pixels": @{ @"w": @(cw), @"h": @(ch) } };
+  }
   if([tool isEqual:@"window_info"]) {
     NSRunningApplication *a=resolve(args[@"app_ref"]?:args[@"input_app_ref"]);
     if(!a) @throw [NSException exceptionWithName:@"app" reason:@"application not found" userInfo:nil];
     AXUIElementRef ax=AXUIElementCreateApplication(a.processIdentifier);
     axPrepare(ax);
-    NSArray *axWindows=attr(ax,@"AXWindows")?:@[];
+    NSArray *axWindows=cuOrderedAXWindows(attr(ax,@"AXWindows")?:@[],a.processIdentifier);
     NSInteger index=NSNotFound;
     CGRect preferred=CGRectZero;
     uint32_t exactWindow=0;
@@ -2276,6 +2358,20 @@ static id execute(NSDictionary *p) {
     } else {
       id primary=cuSelectPrimaryAXWindow(ax,axWindows,a.processIdentifier,preferredWid,&index,&exactWindow,&preferred);
       valid=primary!=nil;
+    }
+    BOOL isStdSelected = (index!=NSNotFound && index>=0 && (NSUInteger)index<axWindows.count)
+      && [attr((__bridge AXUIElementRef)axWindows[index],@"AXSubrole") isEqual:@"AXStandardWindow"];
+    NSInteger largestStdIdx = NSNotFound;
+    double largestStdArea = -1;
+    for(NSUInteger i=0; i<axWindows.count; i++) {
+      AXUIElementRef wr = (__bridge AXUIElementRef)axWindows[i];
+      id mv = attr(wr,@"AXMinimized");
+      if([mv isKindOfClass:NSNumber.class] && [mv boolValue]) continue;
+      if(![attr(wr,@"AXSubrole") isEqual:@"AXStandardWindow"]) continue;
+      CGRect wf = CGRectZero;
+      if(!cuFrame(wr,&wf) || wf.size.width<40 || wf.size.height<40) continue;
+      double area = (double)wf.size.width * (double)wf.size.height;
+      if(area > largestStdArea) { largestStdArea = area; largestStdIdx = (NSInteger)i; }
     }
     CFRelease(ax);
     NSArray *windows=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionAll,kCGNullWindowID));
@@ -2310,6 +2406,9 @@ static id execute(NSDictionary *p) {
     NSMutableDictionary *result = [capturableWindow(windows,a.processIdentifier,a.localizedName,preferred) mutableCopy];
     result[@"pid"] = @(a.processIdentifier);
     result[@"window_index"] = @(index);
+    result[@"window_count"] = @(axWindows.count);
+    result[@"is_standard_window"] = @(isStdSelected);
+    if(largestStdIdx != NSNotFound) result[@"largest_standard_window_index"] = @(largestStdIdx);
     return result;
   }
   // Which application owns the point a pointer event would land on. A global
@@ -2442,7 +2541,7 @@ static id execute(NSDictionary *p) {
       @throw [NSException exceptionWithName:@"args" reason:@"set_window_frame needs window_id (a non-negative window index from list_windows)" userInfo:nil];
     AXUIElementRef app=AXUIElementCreateApplication(a.processIdentifier);
     axPrepare(app);
-    NSArray *windows=attr(app,@"AXWindows")?:@[];
+    NSArray *windows=cuOrderedAXWindows(attr(app,@"AXWindows")?:@[],a.processIdentifier);
     NSInteger idx=cuResolveWindowIndex(windows,a.processIdentifier,idxNum);
     if(idx==NSNotFound || idx<0 || idx>=(NSInteger)windows.count) { CFRelease(app); @throw [NSException exceptionWithName:@"window" reason:@"window_id is out of range; call list_windows for valid indices" userInfo:nil]; }
     AXUIElementRef win=(__bridge AXUIElementRef)windows[idx];
@@ -2828,7 +2927,7 @@ static id execute(NSDictionary *p) {
   axPrepare(app);
   @try {
     if([tool isEqual:@"invoke_menu"]) return cuInvokeMenu(app,a.processIdentifier,args);
-    NSArray *ws=attr(app,@"AXWindows")?:@[];
+    NSArray *ws=cuOrderedAXWindows(attr(app,@"AXWindows")?:@[],a.processIdentifier);
     NSDictionary *identity=@{@"found":@YES,@"name":a.localizedName?:@"",@"pid":@(a.processIdentifier),@"bundle_id":a.bundleIdentifier?:@"",@"frontmost":@(a.active)};
     if([tool isEqual:@"get_app_state"] || [tool isEqual:@"list_windows"]) {
       BOOL truncated=NO;
@@ -2867,7 +2966,7 @@ static id execute(NSDictionary *p) {
         }
         if(!empty) break;
         usleep(300000);
-        ws=attr(app,@"AXWindows")?:ws;
+        ws=cuOrderedAXWindows(attr(app,@"AXWindows")?:ws,a.processIdentifier);
         truncated=NO;
         out=observeElements(app,ws,args,list,&truncated);
       }

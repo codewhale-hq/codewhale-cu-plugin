@@ -51,6 +51,7 @@ const appStates = new Map();
 const latestStateByComputer = new Map();
 /** computerId -> last raster metadata {file, scale, origin} */
 const lastRasters = new Map();
+const validRasters = new Map();
 const lastRasterFrameCache = new Map();
 const boundApps = new Map();
 const boundContainers = new Map();
@@ -385,6 +386,7 @@ function fail(computer, code, message, extra = {}) {
 
 function invalidateObservations(id) {
   lastRasters.delete(id);
+  validRasters.delete(id);
   lastRasterFrameCache.delete(id);
   latestStateByComputer.delete(id);
   for (const [stateId, state] of appStates) {
@@ -484,17 +486,20 @@ class ServerError extends Error {
 }
 
 function currentRaster(computerId, rasterId) {
-  const r = lastRasters.get(computerId);
-  if (!r) throw new ServerError("no_raster", "no screenshot bound on this computer yet — call screenshot first so pixel targets have a frame");
+  const latest = lastRasters.get(computerId);
+  const family = validRasters.get(computerId);
+  if (!latest && !family?.size) throw new ServerError("no_raster", "no screenshot bound on this computer yet — call screenshot first so pixel targets have a frame");
   if (rasterId !== undefined) {
     if (typeof rasterId !== "string" || !rasterId || rasterId.length > 128) {
       throw new ServerError("bad_target", "raster_id must be the string returned by screenshot, zoom or OCR");
     }
-    if (rasterId !== r.raster_id) {
-      throw new ServerError("raster_stale", "raster_id is not the current capture on this computer — observe again before choosing coordinates");
+    const found = family?.get(rasterId) ?? (latest?.raster_id === rasterId ? latest : null);
+    if (!found) {
+      throw new ServerError("raster_stale", "raster_id is not in the current capture generation on this computer — observe again before choosing coordinates");
     }
+    return found;
   }
-  return r;
+  return latest;
 }
 
 function rasterToPoints(computerId, x, y, rasterId) {
@@ -574,7 +579,7 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
   throw new ServerError("bad_target", "target must be {type:'coordinate',x,y} or {type:'element',index} (state_id optional to pin a specific observation)");
 }
 
-function bindRaster(computer, shot, sourceFile = shot.file ?? shot.path) {
+function bindRaster(computer, shot, sourceFile = shot.file ?? shot.path, { preserveFamily = false } = {}) {
   // A shot with no known geometry would bind a guessed (0,0) origin and
   // silently remap every later coordinate target onto the wrong pixels.
   // Keep the previous raster instead: a coordinate target then resolves
@@ -590,6 +595,17 @@ function bindRaster(computer, shot, sourceFile = shot.file ?? shot.path) {
     pixels: shot.pixels ?? null,
     capturedAt: shot.capturedAt ?? new Date().toISOString(),
   };
+  let family = preserveFamily ? validRasters.get(computer.id) : null;
+  if (!family) {
+    family = new Map();
+    validRasters.set(computer.id, family);
+  }
+  family.set(raster.raster_id, raster);
+  while (family.size > 16) {
+    const firstKey = family.keys().next().value;
+    if (firstKey === raster.raster_id) break;
+    family.delete(firstKey);
+  }
   lastRasters.set(computer.id, raster);
   return raster;
 }
@@ -606,7 +622,7 @@ function bindZoomRaster(computer, parent, region, file, sourceFile = file) {
     },
     pixels: { w: region[2], h: region[3] },
     capturedAt: new Date().toISOString(),
-  }, sourceFile);
+  }, sourceFile, { preserveFamily: true });
 }
 
 function rememberState(computer, app_ref, result) {
@@ -628,6 +644,23 @@ const KNOWN_PLATFORMS = new Set(["darwin", "win32", "linux", "harmonyos"]);
 const computerPlatform = (computer, b) => (KNOWN_PLATFORMS.has(b?.platform) ? b.platform : null) ?? computer.platform ?? computer.platformHint ?? (computer.transport === "local" ? process.platform : computer.transport === "hdc" ? "harmonyos" : "linux");
 
 const INTERACTIVE_ROLE_RE = /^(AX(Button|TextField|TextArea|SecureTextField|SearchField|ComboBox|CheckBox|RadioButton|PopUpButton|MenuButton|MenuItem|MenuBarItem|Link|Tab|Slider|Incrementor|Stepper|DisclosureTriangle|SegmentedControl|Switch|ColorWell|DateField|OutlineRow|Row)|Button|Edit|CheckBox|RadioButton|ComboBox|MenuItem|Menu|MenuBar|TabItem|Tab|Hyperlink|Slider|Spinner|SplitButton|ListItem|TreeItem|Tree|DataItem|Document|TextInput|Toggle|Radio|Select|push button|toggle button|check box|radio button|text|password text|entry|combo box|menu item|check menu item|radio menu item|menu|menu bar|page tab|link|slider|spin button|spinbutton|scroll bar|table cell|list item|tree item)$/i;
+const PASSIVE_ACTIONS = new Set(["AXShowMenu", "AXScrollToVisible"]);
+const WRAPPER_ROLES = new Set(["AXGroup", "AXSplitGroup", "AXGenericElement", "AXScrollArea", "AXLayoutArea", "AXUnknown", "Pane", "Group", "Custom"]);
+
+function isInteractiveElement(el) {
+  if (el.focused === true) return true;
+  const role = String(el.role ?? "");
+  if (INTERACTIVE_ROLE_RE.test(role)) return true;
+  const actions = Array.isArray(el.actions) ? el.actions : [];
+  const activeActions = actions.filter((a) => !PASSIVE_ACTIONS.has(a));
+  if (!activeActions.length) return false;
+  if (WRAPPER_ROLES.has(role)) {
+    const hasText = [el.label, el.title, el.description].some((v) => String(v ?? "").trim())
+      || (el.value != null && String(el.value).trim() !== "");
+    if (!hasText) return false;
+  }
+  return true;
+}
 
 function filterElements(elements, { detail, query, role, limit, offset, compact, interactive, exact }) {
   const full = detail === "full";
@@ -644,7 +677,7 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
     }
   }
   if (interactive) {
-    rows = rows.filter((el) => el.focused === true || (Array.isArray(el.actions) && el.actions.length > 0) || INTERACTIVE_ROLE_RE.test(String(el.role ?? "")));
+    rows = rows.filter(isInteractiveElement);
   }
   if (role) rows = rows.filter((el) => el.role === role);
   if (query) {
@@ -1208,10 +1241,22 @@ async function consentCheck(computer, name, args) {
       const st = appStates.get(args.state_id);
       if (st?.computerId === computer.id) refs.push(st.app_ref);
     }
+    const rootRefArg = name === "get_app_state" ? (args.root_ref ?? args.parent_ref) : null;
+    if (rootRefArg != null) {
+      const parsed = elementRefTarget(rootRefArg);
+      if (parsed) {
+        try {
+          const resolvedRoot = resolveElement(parsed, computer);
+          if (resolvedRoot.state?.app_ref) refs.push(resolvedRoot.state.app_ref);
+        } catch {}
+      }
+    }
     const bound = boundApps.get(computer.id);
     if (!refs.length && BOUND_TARGET_TOOLS.has(name)) refs.push(...(bound ? [bound] : []), ...(unsettledBinds.get(computer.id) ?? []));
     if (IMPLICIT_FRONTMOST_TOOLS.has(name) && args.app_ref === undefined && (computer.platform ?? process.platform) === "darwin"
-        && !(name === "find_elements" && args.state_id != null) && (name !== "recording_start" || args.window_id != null)) {
+        && !(name === "find_elements" && args.state_id != null)
+        && !(name === "get_app_state" && rootRefArg != null)
+        && (name !== "recording_start" || args.window_id != null)) {
       if (bound) {
         if (Number.isInteger(bound.pid) && bound.pid > 0) implicit = pinnedIdentity(bound);
       } else {
@@ -1951,6 +1996,7 @@ async function callTool(params, bindWhen = null) {
     // Zoom needs the bound parent raster up front (server-side check too, not
     // only the backend) so it can bind the child raster after success.
     let zoomParent = null;
+    let boundRaster = null;
     if (name === "zoom") {
       zoomParent = currentRaster(computer.id, args.raster_id);
       if (!Array.isArray(args.region) || args.region.length !== 4) throw new ServerError("bad_args", "zoom needs region [x, y, w, h] in last-raster pixels");
@@ -2024,14 +2070,14 @@ async function callTool(params, bindWhen = null) {
       await assertCurrentRoute(computer, binding, true);
       if (Array.isArray(data)) data = { items: data };
       if (backendMethod === "screenshot" && data?.file) {
-        if (ex.filesLocal) bindRaster(computer, data);
+        if (ex.filesLocal) boundRaster = bindRaster(computer, data);
         else {
           // Raster lives on the remote machine; bind geometry for coordinate mapping.
-          bindRaster(computer, { ...data, file: null, path: null }, data.file ?? data.path);
+          boundRaster = bindRaster(computer, { ...data, file: null, path: null }, data.file ?? data.path);
           if (typeof ex.readImage !== "function") data.note = [data.note, "file lives on the remote computer; pull it with scp if you need the bytes locally"].filter(Boolean).join(" ");
         }
       }
-      if (backendMethod === "zoom") bindZoomRaster(computer, zoomParent, args.region, ex.filesLocal ? data?.file ?? data?.path : null, data?.file ?? data?.path);
+      if (backendMethod === "zoom") boundRaster = bindZoomRaster(computer, zoomParent, args.region, ex.filesLocal ? data?.file ?? data?.path : null, data?.file ?? data?.path);
       if (name === "get_app_state") {
         data = observeState(computer, wireArgs.app_ref, data, args, bindWhen);
       }
@@ -2089,8 +2135,8 @@ async function callTool(params, bindWhen = null) {
       }
       await assertCurrentRoute(computer, binding, true);
       if (Array.isArray(data)) data = { items: data }; // keep receipts objects
-      if (name === "screenshot") bindRaster(computer, data);
-      if (backendMethod === "zoom") bindZoomRaster(computer, zoomParent, args.region, data?.file ?? data?.path);
+      if (name === "screenshot") boundRaster = bindRaster(computer, data);
+      if (backendMethod === "zoom") boundRaster = bindZoomRaster(computer, zoomParent, args.region, data?.file ?? data?.path);
       if (name === "get_app_state") {
         data = observeState(computer, prepared.app_ref, data, args, bindWhen);
       }
@@ -2105,7 +2151,7 @@ async function callTool(params, bindWhen = null) {
       if (data.app && data.app.approval === undefined) data.note = [data.note, "The running helper predates standard approval mode and enforces its own per-app or trust prompts; update and restart the Codewhale Computer Use app."].filter(Boolean).join(" ");
     }
     if (name === "screenshot" || name === "zoom") {
-      data.raster_id = lastRasters.get(computer.id)?.raster_id;
+      data.raster_id = boundRaster?.raster_id ?? lastRasters.get(computer.id)?.raster_id;
       if (name === "zoom") data.parent_raster_id = zoomParent.raster_id;
     }
 
@@ -2113,6 +2159,7 @@ async function callTool(params, bindWhen = null) {
     // that report only launch status rather than a resolved app identity.
     if (name === "open_application") {
       lastRasters.delete(computer.id);
+      validRasters.delete(computer.id);
       lastRasterFrameCache.delete(computer.id);
       if (data?.container) {
         boundContainers.set(computer.id, { ...data.container, ...(data.isolated_desktop === true ? { parked: true } : {}) });
@@ -2173,6 +2220,7 @@ async function callTool(params, bindWhen = null) {
           boundApps.delete(computer.id);
           boundContainers.delete(computer.id);
           lastRasters.delete(computer.id);
+          validRasters.delete(computer.id);
           lastRasterFrameCache.delete(computer.id);
         }
       }
@@ -2376,6 +2424,7 @@ async function callTool(params, bindWhen = null) {
       if (prevBound) await noteUnsettledBind(computer, prevBound);
       await noteUnsettledBind(computer, args);
       lastRasters.delete(computer.id);
+      validRasters.delete(computer.id);
       lastRasterFrameCache.delete(computer.id);
     }
     // Local input may have landed before cancellation or timeout too.
@@ -2421,6 +2470,9 @@ function validateToolArgs(computer, name, out) {
     if (out.query != null && typeof out.query !== "string") throw new ServerError("bad_args", "query must be a string");
     if (out.role != null && typeof out.role !== "string") throw new ServerError("bad_args", "role must be a string");
     if (out.ocr_region != null && (!Array.isArray(out.ocr_region) || out.ocr_region.length !== 4)) throw new ServerError("bad_args", "ocr_region must be [x, y, w, h] in screen points");
+    if (out.root_ref != null && out.parent_ref != null) throw new ServerError("bad_args", "pass root_ref or parent_ref, not both");
+    const rootRef = out.root_ref ?? out.parent_ref;
+    if (rootRef != null && !elementRefTarget(rootRef)) throw new ServerError("bad_target", "root_ref must be a returned element ref (s-...:<index>)");
   }
   if (name === "screenshot" && out.window_id != null) {
     if (!Number.isSafeInteger(out.window_id) || out.window_id < 0) {
@@ -2499,9 +2551,27 @@ async function prepareArgs(computer, name, args, resolve, sink) {
   }
   validateToolArgs(computer, name, out);
   if (name === "get_app_state") {
+    const rootRef = out.root_ref ?? out.parent_ref;
+    if (rootRef != null) {
+      const parsed = elementRefTarget(rootRef);
+      if (!parsed) throw new ServerError("bad_target", "root_ref must be a returned element ref (s-...:<index>)");
+      const { state, element } = resolveElement(parsed, computer);
+      if (out.app_ref != null && state.app_ref) {
+        const pidMismatch = out.app_ref.pid != null && state.app_ref.pid != null && out.app_ref.pid !== state.app_ref.pid;
+        const bidMismatch = out.app_ref.bundle_id && state.app_ref.bundle_id && out.app_ref.bundle_id !== state.app_ref.bundle_id;
+        if (pidMismatch || bidMismatch) {
+          throw new ServerError("bad_target", "root_ref belongs to a different application than app_ref — omit app_ref or pass a ref from the same app");
+        }
+      }
+      out.root_window_index = element.windowIndex ?? 0;
+      out.root_path = Array.isArray(element.path) ? element.path : [];
+      if (out.app_ref == null && state.app_ref) out.app_ref = state.app_ref;
+    }
+    delete out.root_ref;
+    delete out.parent_ref;
     out.compact = out.detail === "compact";
     out.detail = out.detail === "full" ? "full" : "summary";
-    delete out.interactive;
+    if (out.interactive !== true) delete out.interactive;
     delete out.exact;
   }
   if (name === "list_apps") { delete out.query; delete out.limit; }
@@ -3054,6 +3124,7 @@ async function handleUiLiveFrame(args = {}) {
     boundApps.delete(computer.id);
     boundContainers.delete(computer.id);
     lastRasters.delete(computer.id);
+    validRasters.delete(computer.id);
     lastRasterFrameCache.delete(computer.id);
     activeActions.delete(computer.id);
     lastActionPointerByComputer.delete(computer.id);
@@ -3198,6 +3269,7 @@ async function handleUiControl(args = {}) {
         boundContainers.clear();
         boundApps.clear();
         lastRasters.clear();
+        validRasters.clear();
         lastRasterFrameCache.clear();
         activeActions.clear();
         recentActionsByComputer.clear();

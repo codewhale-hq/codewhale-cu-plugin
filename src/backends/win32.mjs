@@ -350,6 +350,7 @@ export function create(opts = {}) {
 
   let nativeAgent = injectedAgent;
   let lastRaster = null;
+  let rasters = new Map();
   let activeDisplay = null;
   let boundApp = null;
   let container = null;
@@ -897,6 +898,8 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
           ...(args.detail ? { detail: args.detail } : {}),
           ...(args.query ? { query: args.query } : {}),
           ...(args.role ? { role: args.role } : {}),
+          ...(args.interactive === true ? { interactive: true } : {}),
+          ...(Array.isArray(args.root_path) && args.root_path.length ? { root_path: args.root_path } : {}),
         }, { timeoutMs: 45_000 });
         if (!j?.found) throw new ExecError("application window not found in UIA tree — pass app_ref from list_windows or list_apps");
         return j;
@@ -1017,6 +1020,7 @@ Write-Output ($result | ConvertTo-Json -Depth 6 -Compress);`, { timeoutMs: 60_00
           ...(useWindowCapture && meta.pid ? { app_ref: { pid: meta.pid, ...(meta.name ? { name: meta.name } : {}) } } : {}),
           ...(useWindowCapture && meta.window_id ? { window_id: meta.window_id, source: meta.source ?? "print_window" } : {}),
         };
+        rasters = new Map([[file, lastRaster]]);
         return { ...lastRaster };
       }
 
@@ -1056,11 +1060,13 @@ try {
       const points = { x: meta.x, y: meta.y, w: meta.w, h: meta.h };
       const pixels = pngSize(file);
       lastRaster = { file, bytes: fs.statSync(file).size, points, pixels: pixels ?? { w: meta.w, h: meta.h }, scale: pixels ? pixels.w / points.w : 1, capturedAt: new Date().toISOString() };
+      rasters = new Map([[file, lastRaster]]);
       return { ...lastRaster };
     },
-    zoom: async ({ region, path: outPath }) => {
+    zoom: async ({ region, path: outPath, source } = {}) => {
       const explicitOut = recordingsOutputPath(outPath);
-      const src = lastRaster?.file;
+      const parent = (typeof source === "string" && rasters.has(source)) ? rasters.get(source) : lastRaster;
+      const src = parent?.file;
       if (!src) throw new ExecError("no screenshot taken yet on this computer — call screenshot first");
       const out = explicitOut ?? path.join(recordingsDir(), `zoom-${crypto.randomBytes(4).toString("hex")}.png`);
       const [x, y, w, h] = region.map(Math.round);
@@ -1081,11 +1087,20 @@ Write-Output '{"ok": true}';`;
         const r = await psOk(script, { timeoutMs: 20_000 });
         if (r.code !== 0 || !fs.existsSync(out)) throw new ExecError(`zoom failed: ${(r.stderr || "").slice(0, 250)}`, r);
       }
-      const parent = lastRaster;
-      lastRaster = { file: out, bytes: fs.statSync(out).size, region, source: src,
+      const child = { file: out, bytes: fs.statSync(out).size, region, source: src,
         points: { x: (parent.points?.x ?? 0) + x / parent.scale, y: (parent.points?.y ?? 0) + y / parent.scale, w: w / parent.scale, h: h / parent.scale },
         pixels: { w, h }, scale: parent.scale, capturedAt: new Date().toISOString() };
-      return { ...lastRaster };
+      rasters.set(out, child);
+      if (rasters.size > 16) {
+        for (const k of rasters.keys()) {
+          if (k !== src && k !== out) {
+            rasters.delete(k);
+            if (rasters.size <= 16) break;
+          }
+        }
+      }
+      lastRaster = child;
+      return { ...child };
     },
     left_click: ({ target, strategy }) => {
       if (useNativeAgent && target?.type === "element" && strategy !== "event") {

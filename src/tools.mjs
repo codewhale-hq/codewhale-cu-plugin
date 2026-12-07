@@ -237,7 +237,9 @@ export const TOOLS = [
         query: { type: "string" },
         exact: { type: "boolean" },
         role: { type: "string" },
-        interactive: { type: "boolean", description: "Only actionable/editable/focused controls." },
+        interactive: { type: "boolean", description: "Actionable/focused controls only." },
+        root_ref: { type: "string", pattern: ELEMENT_REF_PATTERN, description: "Subtree root ref." },
+        parent_ref: { type: "string", pattern: ELEMENT_REF_PATTERN, description: "Alias of root_ref." },
         limit: { type: "integer", minimum: 1, maximum: 200 },
         offset: { type: "integer", minimum: 0 },
         include_ocr: { type: "boolean", default: false },
@@ -249,16 +251,16 @@ export const TOOLS = [
   },
   {
     name: "screenshot",
-    description: "Capture app window, display, or region. Pass window_id from list_windows on multi-window apps or after window_not_capturable. Returns raster_id and geometry.",
+    description: "Capture window, display, or region; returns raster_id and geometry.",
     inputSchema: {
       type: "object",
       properties: {
         app_ref: { type: "object", properties: { name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" } }, additionalProperties: false },
-        window_id: { type: "integer", minimum: 0, description: "Window index from list_windows (macOS; needs app_ref or bound app)." },
+        window_id: { type: "integer", minimum: 0, description: "Window index (0 = main standard window)." },
         display: { type: ["integer", "string"] },
         region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x,y,w,h] screen pts." },
-        max_dimension: { type: "integer", minimum: 256, maximum: 8192, description: "Max longest edge px (default captures scale to 1568)." },
-        path: { type: "string" },
+        max_dimension: { type: "integer", minimum: 256, maximum: 8192, description: "Max edge px (default 1568)." },
+        path: { type: "string", description: "Inside ~/.codewhale-cu/recordings (omit recommended)." },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -266,14 +268,14 @@ export const TOOLS = [
   },
   {
     name: "zoom",
-    description: "Crop latest screenshot; returns child raster_id.",
+    description: "Crop screenshot/zoom; returns child raster_id (parallel ok).",
     inputSchema: {
       type: "object",
       required: ["region"],
       properties: {
         raster_id: { type: "string", minLength: 1, maxLength: 128 },
         region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x,y,w,h] raster px." },
-        path: { type: "string" },
+        path: { type: "string", description: "Inside ~/.codewhale-cu/recordings (omit recommended)." },
         computer: computerParam,
       },
       additionalProperties: false,

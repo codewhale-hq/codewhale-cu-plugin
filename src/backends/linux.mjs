@@ -110,6 +110,7 @@ export function create({ exec } = {}) {
   let sessionReason = null;
   let probed = false;
   let lastRaster = null;
+  let rasters = new Map();
   let activeDisplay = null;
   let mouseHeld = false;
   const heldKeys = new Set();
@@ -925,6 +926,7 @@ except Exception as e:
         scale: points?.w && dims ? dims.w / points.w : 1,
         capturedAt: new Date().toISOString(),
       };
+      rasters = new Map([[file, lastRaster]]);
       return { ...lastRaster, ...(windowInfo ? { window: windowInfo, occluded_by: occludedBy, occlusion_note: occludedBy.length ? "windows listed in occluded_by are stacked above this window and appear in the crop" : null } : {}) };
     },
     resolve_element: async ({ app_ref, windowIndex, window_id, path: pathArr } = {}) => {
@@ -969,25 +971,35 @@ print(json.dumps({"found": True, "reason": None, "element": {
       if (!out) throw new ExecError(`AT-SPI resolve failed: ${(r.stderr || r.stdout).slice(0, 250)}`, r);
       return out;
     },
-    // Always crops the last raster this backend captured; a caller-named
-    // source file is not accepted.
-    zoom: async ({ region, path: outPath }) => {
+    // Crops a backend-owned raster (the requested server-bound source if known,
+    // otherwise the latest raster); an untrusted caller-named path is ignored.
+    zoom: async ({ region, path: outPath, source } = {}) => {
       // Validate the caller's output path before anything else runs.
       const explicitOut = recordingsOutputPath(outPath);
       need("ffmpeg", "zoom/crop");
-      const src = lastRaster?.file;
+      const parent = (typeof source === "string" && rasters.has(source)) ? rasters.get(source) : lastRaster;
+      const src = parent?.file;
       if (!src) throw new ExecError("no screenshot taken yet on this computer — call screenshot first");
       const out = outputPath(explicitOut ?? path.join(recordingsDir(), `zoom-${crypto.randomBytes(4).toString("hex")}.png`));
       const cropped = await run("ffmpeg", ["-y", "-loglevel", "error", "-i", src, "-vf", `crop=${Math.round(region[2])}:${Math.round(region[3])}:${Math.round(region[0])}:${Math.round(region[1])}`, out], { timeoutMs: 20_000 });
       if (cropped.aborted) throw Object.assign(new ExecError("computer request cancelled", cropped), { code: "cancelled" });
       if (cropped.timedOut) throw new ExecError("timeout after 20000ms: ffmpeg", cropped);
       if (cropped.code !== 0) throw new ExecError(`ffmpeg exited ${cropped.code}: ${(cropped.stderr || cropped.stdout || "").trim().slice(0, 300)}`, cropped);
-      const parent = lastRaster;
       const [x, y, w, h] = region.map(Math.round);
-      lastRaster = { file: out, bytes: fs.statSync(out).size, region, source: src,
+      const child = { file: out, bytes: fs.statSync(out).size, region, source: src,
         points: { x: (parent.points?.x ?? 0) + x / parent.scale, y: (parent.points?.y ?? 0) + y / parent.scale, w: w / parent.scale, h: h / parent.scale },
         pixels: { w, h }, scale: parent.scale, capturedAt: new Date().toISOString() };
-      return { ...lastRaster };
+      rasters.set(out, child);
+      if (rasters.size > 16) {
+        for (const k of rasters.keys()) {
+          if (k !== src && k !== out) {
+            rasters.delete(k);
+            if (rasters.size <= 16) break;
+          }
+        }
+      }
+      lastRaster = child;
+      return { ...child };
     },
     left_click: ({ target, strategy }) => { assertNum(target.x, "x"); assertNum(target.y, "y"); assertEventStrategy(strategy); return inputChain(target.x, target.y, () => clickButton(1, 1)); },
     double_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(1, 2)),

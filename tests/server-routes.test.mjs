@@ -179,10 +179,10 @@ test("remote-only capture pins preserve nested zoom sources and refuse supersede
   assert.equal(fs.existsSync(first.file), false);
   assert.equal(f.calls().filter(call => call.method === "zoom").at(-1).args.source, shot.file);
 
-  const before = f.calls().length;
-  const stale = await f.tool("zoom", { region: [0, 0, 10, 10], raster_id: shot.raster_id });
-  assert.equal(stale.error?.code, "raster_stale", JSON.stringify(stale));
-  assert.equal(f.calls().length, before, "a superseded pin sends no crop or input to SSH");
+  const sibling = await f.tool("zoom", { region: [0, 0, 10, 10], raster_id: shot.raster_id });
+  assert.equal(sibling.ok, true, JSON.stringify(sibling));
+  assert.equal(sibling.parent_raster_id, shot.raster_id);
+  assert.notEqual(sibling.raster_id, first.raster_id);
 
   const child = await f.tool("zoom", { region: [20, 10, 30, 20], raster_id: first.raster_id });
   assert.equal(child.ok, true, JSON.stringify(child));
@@ -190,7 +190,7 @@ test("remote-only capture pins preserve nested zoom sources and refuse supersede
   assert.notEqual(child.raster_id, first.raster_id);
   assert.equal(fs.existsSync(child.file), false);
   const crops = f.calls().filter(call => call.method === "zoom");
-  assert.deepEqual(crops.map(call => call.args.source), [shot.file, first.file]);
+  assert.deepEqual(crops.map(call => call.args.source), [shot.file, shot.file, first.file]);
   assert.ok(crops.every(call => !Object.hasOwn(call.args, "raster_id")), "capture pins stay at the MCP boundary");
 
   const clicked = await f.tool("left_click", { target: { type: "coordinate", x: 10, y: 8, raster_id: child.raster_id } });
@@ -200,6 +200,13 @@ test("remote-only capture pins preserve nested zoom sources and refuse supersede
   assert.deepEqual({ x: target.x, y: target.y }, { x: 135, y: 69 });
   assert.equal(target.coordinate_space, "raster");
   assert.equal(Object.hasOwn(target, "raster_id"), false);
+
+  const nextShot = await f.tool("screenshot", { computer: "remote" });
+  assert.equal(nextShot.ok, true, JSON.stringify(nextShot));
+  const before = f.calls().length;
+  const stale = await f.tool("zoom", { region: [0, 0, 10, 10], raster_id: shot.raster_id });
+  assert.equal(stale.error?.code, "raster_stale", JSON.stringify(stale));
+  assert.equal(f.calls().length, before, "a superseded generation pin sends no crop or input to SSH");
 });
 
 test("identical geometry on another computer cannot accept a foreign capture pin", async t => {

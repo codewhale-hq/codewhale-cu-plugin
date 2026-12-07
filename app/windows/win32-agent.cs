@@ -1894,7 +1894,9 @@ namespace CodewhaleComputerUse {
       string detail = GetString(args, "detail");
       string query = GetString(args, "query");
       string roleFilter = GetString(args, "role");
-      int maxEls = String.Equals(detail, "full", StringComparison.OrdinalIgnoreCase) ? 800 : 400;
+      bool interactiveOnly = GetBool(args, "interactive", false);
+      int[] rootPath = GetIntArray(args, "root_path");
+      int maxEls = (String.Equals(detail, "full", StringComparison.OrdinalIgnoreCase) || interactiveOnly || (rootPath != null && rootPath.Length > 0)) ? 800 : 400;
 
       AutomationElement target = SelectUiaWindow(appRef, windowId);
       if (target == null) {
@@ -1917,17 +1919,44 @@ namespace CodewhaleComputerUse {
         winRuntimeId = target.GetRuntimeId() ?? new int[0];
       } catch { }
 
+      AutomationElement walkStart = target;
+      int[] startPath = new int[] { 0 };
+      if (rootPath != null && rootPath.Length > 0) {
+        AutomationElement resolvedRoot = target;
+        for (int p = 1; p < rootPath.Length && resolvedRoot != null; p++) {
+          AutomationElementCollection rkids = resolvedRoot.FindAll(TreeScope.Children, Condition.TrueCondition);
+          int idx = rootPath[p];
+          resolvedRoot = (idx >= 0 && idx < rkids.Count) ? rkids[idx] : null;
+        }
+        if (resolvedRoot == null) {
+          return new Dictionary<string, object> {
+            { "found", true },
+            { "name", appName },
+            { "pid", pid },
+            { "hwnd", hwnd },
+            { "window_id", hwnd },
+            { "truncated", false },
+            { "elements", new List<object>() }
+          };
+        }
+        walkStart = resolvedRoot;
+        startPath = rootPath;
+      }
+
       List<Dictionary<string, object>> elements = new List<Dictionary<string, object>>();
       bool truncated = false;
       Stack<WalkNode> stack = new Stack<WalkNode>();
-      stack.Push(new WalkNode { Element = target, Path = new int[] { 0 } });
+      stack.Push(new WalkNode { Element = walkStart, Path = startPath });
+      int visited = 0;
+      int maxVisited = interactiveOnly ? maxEls * 6 : maxEls;
 
       while (stack.Count > 0) {
         WalkNode node = stack.Pop();
-        if (elements.Count >= maxEls) {
+        if (elements.Count >= maxEls || visited >= maxVisited) {
           truncated = true;
           break;
         }
+        visited++;
         AutomationElement cur = node.Element;
         try {
           string role = CleanRole(cur);
@@ -1941,8 +1970,17 @@ namespace CodewhaleComputerUse {
               if (val.Length > 120) val = val.Substring(0, 120);
             }
           }
+          string[] actions = ReadPatternNames(cur);
           bool include = true;
-          if (!String.IsNullOrEmpty(roleFilter) && !String.Equals(role, roleFilter, StringComparison.OrdinalIgnoreCase)) {
+          if (interactiveOnly) {
+            bool isWrapper = String.Equals(role, "Pane", StringComparison.OrdinalIgnoreCase)
+              || String.Equals(role, "Group", StringComparison.OrdinalIgnoreCase)
+              || String.Equals(role, "Custom", StringComparison.OrdinalIgnoreCase);
+            if (isWrapper && String.IsNullOrWhiteSpace(label) && String.IsNullOrWhiteSpace(val) && !cur.Current.HasKeyboardFocus && (actions == null || actions.Length == 0)) {
+              include = false;
+            }
+          }
+          if (include && !String.IsNullOrEmpty(roleFilter) && !String.Equals(role, roleFilter, StringComparison.OrdinalIgnoreCase)) {
             include = false;
           }
           if (include && !String.IsNullOrEmpty(query)) {
@@ -1968,7 +2006,7 @@ namespace CodewhaleComputerUse {
             item["focused"] = cur.Current.HasKeyboardFocus;
             item["position"] = pos;
             item["size"] = sz;
-            item["actions"] = ReadPatternNames(cur);
+            item["actions"] = actions;
             elements.Add(item);
           }
           AutomationElementCollection kids = cur.FindAll(TreeScope.Children, Condition.TrueCondition);

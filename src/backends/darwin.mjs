@@ -277,7 +277,7 @@ function agentCursorMeta(tool, args) {
 export function create({ exec }) {
   const runL = (cmd, args, opts) => exec.run(cmd, args, opts);
   const ownerId = crypto.randomUUID();
-  const state = { activeDisplay: 1, lastRaster: null, inputApp: null, foregroundInput: false, priorFrontApp: null, previewEnabled: false, pointer: null, pointerMeta: null, pointerSeq: 0, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
+  const state = { activeDisplay: 1, lastRaster: null, rasters: new Map(), inputApp: null, foregroundInput: false, priorFrontApp: null, previewEnabled: false, pointer: null, pointerMeta: null, pointerSeq: 0, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
   let containerAgentGen = 0;
   function syncContainerGeneration() {
     if (state.container && containerAgentGen && (!sharedAgent?.alive || containerAgentGen !== sharedAgentGen)) {
@@ -831,6 +831,48 @@ export function create({ exec }) {
     state.priorFrontApp = null;
     state.heldDrag = null;
     await detachContainer().catch(() => {});
+  }
+
+  async function autoBindElement(target) {
+    assertSharingActive("input_owner");
+    if (state.inputApp || isStrict() || target?.type !== "element") return null;
+    const ref = target.app_ref;
+    if (!ref || typeof ref !== "object" || !Number.isInteger(ref.pid) || ref.pid <= 0) return null;
+    const info = await native("app_info", { app_ref: { pid: ref.pid }, activate: false }).catch(() => null);
+    if (!info?.found) {
+      throw Object.assign(new ExecError(`no running application with pid ${ref.pid}; call list_apps for the current processes`), { code: "app_not_found" });
+    }
+    const owner = {
+      pid: info.pid ?? ref.pid,
+      ...(info.bundle_id ? { bundle_id: info.bundle_id } : {}),
+      ...(info.name ? { name: info.name } : {}),
+    };
+    if (owner.bundle_id === "net.codewhale.computer-use" || ref.bundle_id === "net.codewhale.computer-use") {
+      throw Object.assign(new ExecError("Computer Use safety controls belong to the user."), { code: "protected_application" });
+    }
+    assertNotPrompt(owner, ref);
+    const keys = [...new Set([...consent.appKeys(owner), ...consent.appKeys(ref)])];
+    if (consent.decisionFor("local", keys, { pidName: owner.name ?? null }).state === "denied") {
+      const desc = owner.name ?? owner.bundle_id ?? `pid ${owner.pid}`;
+      throw Object.assign(new ExecError(`the user denied access to ${desc} on this computer`), { code: "app_denied" });
+    }
+    state.inputApp = { pid: owner.pid, ...(owner.bundle_id ? { bundle_id: owner.bundle_id } : {}), ...(owner.name ? { name: owner.name } : {}) };
+    state.foregroundInput = false;
+    let container = null;
+    try {
+      const winInfo = await native("window_info", { app_ref: { pid: owner.pid }, ...(Number.isInteger(target.windowIndex) && target.windowIndex >= 0 ? { window_id: target.windowIndex } : {}) }).catch(() => null);
+      container = await attachContainer(owner.pid, { windowId: winInfo?.window_id || 0, allowVirtual: false }).catch((err) => {
+        if (err?.code === "sharing_stopped") throw err;
+        return null;
+      });
+      if (currentSignal()?.aborted) {
+        throw Object.assign(new ExecError("computer request cancelled"), { code: "cancelled" });
+      }
+    } catch (err) {
+      await withSignal(null, () => rollbackBinding()).catch(() => {});
+      throw err;
+    }
+    return { app: state.inputApp, ...(container ? { container } : {}) };
   }
 
   async function autoBindPoint(x, y, target = null) {
@@ -1459,7 +1501,12 @@ export function create({ exec }) {
     const scale = d?.scale ?? 1;
     const raster = {
       file,
-      ...(window ? { app_ref, window_index: Number.isInteger(window.window_index) ? window.window_index : (window_id ?? 0), observed_window: { id: window.window_id, pid: window.pid ?? state.inputApp?.pid, frame: window.points } } : {}),
+      ...(window ? {
+        app_ref,
+        window_index: Number.isInteger(window.window_index) ? window.window_index : (window_id ?? 0),
+        ...(Number.isInteger(window.window_count) ? { window_count: window.window_count } : {}),
+        observed_window: { id: window.window_id, pid: window.pid ?? state.inputApp?.pid, frame: window.points },
+      } : {}),
       ...(capture ? { capture_route: capture.route } : {}),
       ...(window?.off_space ? { off_space: true, note: "This window is on another Space; it was captured without switching Spaces. Coordinates on it are refused (window_off_space)." } : {}),
       bytes: stat.size,
@@ -1472,33 +1519,59 @@ export function create({ exec }) {
       scale: d?.scale ?? 1,
       capturedAt: new Date().toISOString(),
     };
+    if (window && Number.isInteger(window.window_count) && window.window_count > 1 && window.is_standard_window === false && Number.isInteger(window.largest_standard_window_index)) {
+      raster.note = [raster.note, `Captured a non-standard/auxiliary window (${window.window_count} windows total); pass window_id: ${window.largest_standard_window_index} or call list_windows for the main standard window.`].filter(Boolean).join(" ");
+    }
     if (raster.points?.w) raster.scale = raster.pixels.w / raster.points.w;
     // A capture whose geometry is unknown must not re-anchor coordinate
     // targets at a guessed origin: the previous raster stays the frame zoom
     // crops, and the receipt says so instead of staying silent.
-    if (raster.points) state.lastRaster = raster;
-    else raster.note = [raster.note, "display geometry unknown; coordinates not re-anchored"].filter(Boolean).join(" ");
+    if (raster.points) {
+      state.lastRaster = raster;
+      state.rasters = new Map([[raster.file, raster]]);
+    } else raster.note = [raster.note, "display geometry unknown; coordinates not re-anchored"].filter(Boolean).join(" ");
     return { ...raster, path: file };
   }
 
-  // Always crops the last raster this backend captured; a caller-named
-  // source file is not accepted.
-  async function zoom({ region, path: outPath }) {
+  // Crops a backend-owned raster (the requested server-bound source if known,
+  // otherwise the latest raster); an untrusted caller-named path is ignored.
+  async function zoom({ region, path: outPath, source } = {}) {
     // Validate the caller's output path before anything else runs.
     const explicitOut = recordingsOutputPath(outPath);
-    if (!state.lastRaster) throw new ExecError("no screenshot taken yet on this computer — call screenshot first");
+    const parent = (typeof source === "string" && state.rasters?.has(source)) ? state.rasters.get(source) : state.lastRaster;
+    if (!parent) throw new ExecError("no screenshot taken yet on this computer — call screenshot first");
     const [x, y, w, h] = region;
-    if (![x, y, w, h].every((n) => Number.isInteger(n) && n >= 0) || !w || !h || x + w > state.lastRaster.pixels.w || y + h > state.lastRaster.pixels.h) throw new ExecError("region must be [x, y, w, h] in last-raster pixels");
-    const src = state.lastRaster.file;
+    if (![x, y, w, h].every((n) => Number.isInteger(n) && n >= 0) || !w || !h || x + w > parent.pixels.w || y + h > parent.pixels.h) throw new ExecError("region must be [x, y, w, h] in last-raster pixels");
+    const src = parent.file;
     const dir = recordingsDir();
     fs.mkdirSync(dir, { recursive: true });
     const out = explicitOut ?? path.join(dir, `zoom-${crypto.randomBytes(4).toString("hex")}.png`);
-    await runOk("sips", ["-s", "format", "png", "-c", String(Math.round(h)), String(Math.round(w)), "--cropOffset", String(Math.round(y)), String(Math.round(x)), src, "--out", out], { timeoutMs: 15_000 });
-    const parent = state.lastRaster;
-    state.lastRaster = { ...parent, file: out, bytes: fs.statSync(out).size, source: src, region,
+    const rx = Math.round(x), ry = Math.round(y), rw = Math.round(w), rh = Math.round(h);
+    let cropped = false;
+    try {
+      const res = await native("crop_image", { source: src, path: out, region: [rx, ry, rw, rh] });
+      cropped = res?.ok === true && fs.existsSync(out);
+    } catch (error) {
+      if (error?.code === "cancelled") throw error;
+    }
+    if (!cropped) {
+      await runOk("sips", ["-s", "format", "png", "--cropOffset", String(ry), String(rx), "-c", String(rh), String(rw), src, "--out", out], { timeoutMs: 15_000 });
+    }
+    const child = { ...parent, file: out, bytes: fs.statSync(out).size, source: src, region,
       points: { x: (parent.points?.x ?? 0) + x / parent.scale, y: (parent.points?.y ?? 0) + y / parent.scale, w: w / parent.scale, h: h / parent.scale },
       pixels: { w, h }, scale: parent.scale, capturedAt: new Date().toISOString() };
-    return state.lastRaster;
+    state.rasters ??= new Map([[parent.file, parent]]);
+    state.rasters.set(out, child);
+    if (state.rasters.size > 16) {
+      for (const k of state.rasters.keys()) {
+        if (k !== parent.file && k !== out) {
+          state.rasters.delete(k);
+          if (state.rasters.size <= 16) break;
+        }
+      }
+    }
+    state.lastRaster = child;
+    return { ...child };
   }
 
   // ---------- recording ----------
@@ -1949,9 +2022,17 @@ export function create({ exec }) {
       return r?.control ? { ...r.control, app: state.inputApp ? { ...state.inputApp } : (r.app ?? null) } : null;
     },
     open_application: openApplication,
-    get_app_state: async ({ app_ref, detail, depth, window_id, query, role, include_ocr = false, ocr_region } = {}) => {
+    get_app_state: async ({ app_ref, detail, depth, window_id, query, role, interactive, root_window_index, root_path, include_ocr = false, ocr_region } = {}) => {
       const t0 = Date.now();
-      const t = await native("get_app_state", { app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref, detail, window_id, query: query?.trim() || undefined, role: role || undefined });
+      const t = await native("get_app_state", {
+        app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref,
+        detail,
+        window_id,
+        query: query?.trim() || undefined,
+        role: role || undefined,
+        ...(interactive === true ? { interactive: true } : {}),
+        ...(Number.isInteger(root_window_index) && Array.isArray(root_path) ? { root_window_index, root_path } : {}),
+      });
       if (process.env.CODEWHALE_CU_DEBUG_OBSERVE) console.error(`observe ${Date.now() - t0}ms elements=${t.elements?.length} truncated=${t.truncated}`);
       if (!t.found) throw new ExecError("application not found — call list_apps for exact names/pids");
       if (include_ocr) {
@@ -2006,7 +2087,9 @@ export function create({ exec }) {
     left_click: async ({ target, strategy = "auto" } = {}) => {
       if (target?.type !== "element" || strategy === "event" || strategy === "app") return pointerClick("left", target?.x, target?.y, 1, strategy, target);
       if (!["auto", "a11y"].includes(strategy)) throw new ExecError(`strategy must be auto, a11y, app or event (got ${JSON.stringify(strategy)})`);
+      let autoBound = null;
       try {
+        if (!state.inputApp) autoBound = await autoBindElement(target);
         assertBoundElement(target);
         if ((await native("input_capabilities"))?.element_identity !== 1) throw new ExecError("native helper needs an update for element identity validation");
         const semantic = ["AXTextField", "AXTextArea", "AXComboBox", "AXRow", "AXCell", "AXMenuItem"].includes(target.role);
@@ -2014,8 +2097,10 @@ export function create({ exec }) {
         const receipt = await native(semantic ? "click_element" : "perform_action", { target, action: "AXPress" });
         if (!receipt?.action_sent) throw new ExecError("element press was not acknowledged");
         return { ...receipt, action: receipt.action ?? "AXPress", strategy: "a11y", pointer_moved: false,
-          element: { role: target.role, label: target.label ?? null }, verified: receipt.verified ?? false, verification_required: "observation" };
+          element: { role: target.role, label: target.label ?? null }, verified: receipt.verified ?? false, verification_required: "observation",
+          ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
       } catch (error) {
+        if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
         const canElementFallback = !isStrict() && strategy === "auto"
           && Number.isFinite(target?.x) && Number.isFinite(target?.y)
           && !error?.inputMayHaveBeenSent
@@ -2034,9 +2119,16 @@ export function create({ exec }) {
     triple_click: ({ target } = {}) => pointerClick("left", target?.x, target?.y, 3, "auto", target),
     right_click: async ({ target } = {}) => {
       if (target?.type !== "element") return pointerClick("right", target?.x, target?.y, 1, "auto", target);
-      assertBoundElement(target);
-      await requireBackgroundActions();
-      return native("click_element", { target, context: true });
+      const autoBound = !state.inputApp ? await autoBindElement(target) : null;
+      try {
+        assertBoundElement(target);
+        await requireBackgroundActions();
+        const res = await native("click_element", { target, context: true });
+        return autoBound ? { ...res, auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : res;
+      } catch (error) {
+        if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
+        throw error;
+      }
     },
     middle_click: ({ target } = {}) => pointerClick("middle", target?.x, target?.y, 1, "auto", target),
     // Hover moves only the Codewhale pointer: a mouse-moved record to the
@@ -2107,7 +2199,9 @@ export function create({ exec }) {
     scroll: async ({ target, direction = "down", amount = 5 } = {}) => {
       assertInScreen(target?.x, target?.y);
       let autoBound = null;
-      if (!state.inputApp && !canForegroundFallback()) {
+      if (!state.inputApp && target.type === "element") {
+        autoBound = await autoBindElement(target);
+      } else if (!state.inputApp && !canForegroundFallback()) {
         autoBound = await autoBindPoint(target.x, target.y, target);
       }
       try {
@@ -2115,7 +2209,8 @@ export function create({ exec }) {
           await requireBackgroundActions();
           if (target.type === "element") {
             assertBoundElement(target);
-            return await native("scroll_element", { target, direction, amount });
+            const res = await native("scroll_element", { target, direction, amount });
+            return autoBound ? { ...res, auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : res;
           }
           let receipt = null;
           try {
@@ -2226,10 +2321,13 @@ export function create({ exec }) {
     },
     set_value: async ({ target, value } = {}) => {
       if (target?.type !== "element") throw new ExecError("set_value needs an element target — {type:'element',index} from get_app_state");
-      assertBoundElement(target);
+      const autoBound = !state.inputApp ? await autoBindElement(target) : null;
       try {
-        return await native("set_value", { target, value });
+        assertBoundElement(target);
+        const res = await native("set_value", { target, value });
+        return autoBound ? { ...res, auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : res;
       } catch (error) {
+        if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
         if (!/web area/i.test(error.message)) throw error;
         requireForegroundInput();
         throw Object.assign(new ExecError("Update Computer Use for literal web text replacement; the installed helper cannot preserve and verify the requested text"), { code: "app_upgrade_required" });

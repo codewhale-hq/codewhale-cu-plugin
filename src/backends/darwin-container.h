@@ -644,6 +644,40 @@ static uint32_t cuWindowIdForAX(id w, pid_t pid) {
   return 0;
 }
 
+static NSArray *cuOrderedAXWindows(NSArray *rawWindows, pid_t pid) {
+  if(rawWindows.count <= 1) return rawWindows ?: @[];
+  NSMutableArray<NSDictionary *> *scored = [NSMutableArray arrayWithCapacity:rawWindows.count];
+  for(NSUInteger i = 0; i < rawWindows.count; i++) {
+    id w = rawWindows[i];
+    AXUIElementRef ref = (__bridge AXUIElementRef)w;
+    id minVal = attr(ref, @"AXMinimized");
+    BOOL isMin = [minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
+    CGRect f = CGRectZero;
+    BOOL hasFrame = cuFrame(ref, &f) && f.size.width >= 40 && f.size.height >= 40;
+    uint32_t wid = cuWindowIdForAX(w, pid);
+    BOOL isIndicator = hasFrame && cuIsAXWindowSharingIndicator(ref, f, wid);
+    BOOL isStd = [attr(ref, @"AXSubrole") isEqual:@"AXStandardWindow"];
+    BOOL isParked = wid > 0 && cuIsWindowParkedForPid(wid, pid);
+    NSInteger tier = 2;
+    if(!isMin && hasFrame && !isIndicator) tier = isStd ? 0 : 1;
+    double area = hasFrame ? (double)f.size.width * (double)f.size.height : 0;
+    [scored addObject:@{ @"win": w, @"tier": @(tier), @"parked": @(isParked), @"area": @(area), @"orig": @(i) }];
+  }
+  [scored sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+    NSInteger ta = [a[@"tier"] integerValue], tb = [b[@"tier"] integerValue];
+    if(ta != tb) return ta < tb ? NSOrderedAscending : NSOrderedDescending;
+    BOOL pa = [a[@"parked"] boolValue], pb = [b[@"parked"] boolValue];
+    if(pa != pb) return pa ? NSOrderedAscending : NSOrderedDescending;
+    double aa = [a[@"area"] doubleValue], ab = [b[@"area"] doubleValue];
+    if(ta < 2 && fabs(aa - ab) > 1.0) return aa > ab ? NSOrderedAscending : NSOrderedDescending;
+    NSUInteger oa = [a[@"orig"] unsignedIntegerValue], ob = [b[@"orig"] unsignedIntegerValue];
+    return oa < ob ? NSOrderedAscending : (oa > ob ? NSOrderedDescending : NSOrderedSame);
+  }];
+  NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:scored.count];
+  for(NSDictionary *entry in scored) [ordered addObject:entry[@"win"]];
+  return ordered;
+}
+
 static NSInteger cuResolveWindowIndex(NSArray *axWindows, pid_t pid, id windowIdArg) {
   if(![windowIdArg isKindOfClass:NSNumber.class]) return NSNotFound;
   double raw = [windowIdArg doubleValue];

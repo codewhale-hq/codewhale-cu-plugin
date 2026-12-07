@@ -678,6 +678,10 @@ namespace CodewhaleComputerUseApp {
         statusDot.BackColor = Theme.AccentCoral;
         titleLabel.Text = "Codewhale CU \u2014 Stopped";
         pauseBtn.Text = "Resume";
+      } else if (!String.IsNullOrEmpty(targetName) && active != null && active.Mode == "observing") {
+        statusDot.BackColor = Theme.AccentCyan;
+        titleLabel.Text = "Codewhale is observing " + targetName;
+        pauseBtn.Text = "Pause";
       } else if (!String.IsNullOrEmpty(targetName)) {
         statusDot.BackColor = Theme.AccentCyan;
         titleLabel.Text = "Codewhale is using " + targetName;
@@ -687,8 +691,11 @@ namespace CodewhaleComputerUseApp {
         titleLabel.Text = "Codewhale Computer Use";
         pauseBtn.Text = "Pause";
       }
-      focusBtn.Enabled = active != null && appMode == "ready";
-      modeLabel.Text = active != null ? "Click preview to focus" : "Waiting for active app";
+      bool operable = active != null && active.Mode != "observing" && appMode == "ready";
+      focusBtn.Enabled = operable;
+      modeLabel.Text = active != null && active.Mode == "observing"
+        ? "Observing (read-only)"
+        : (active != null ? "Click preview to focus" : "Waiting for active app");
     }
 
     public void ShowPreview() {
@@ -1258,6 +1265,10 @@ namespace CodewhaleComputerUseApp {
           statusBadge.Text = "Stopped";
           statusBadge.ForeColor = Theme.AccentCoral;
           statusBadge.BackColor = Theme.AccentCoralBg;
+        } else if (active != null && active.Mode == "observing") {
+          statusBadge.Text = "Observing";
+          statusBadge.ForeColor = Theme.AccentCyan;
+          statusBadge.BackColor = Theme.AccentCyanDim;
         } else if (active != null) {
           statusBadge.Text = "Active";
           statusBadge.ForeColor = Theme.AccentCyan;
@@ -1269,7 +1280,11 @@ namespace CodewhaleComputerUseApp {
         }
         statusBadge.Left = ClientSize.Width - 36 - statusBadge.Width;
 
-        if (active != null) {
+        if (active != null && active.Mode == "observing") {
+          sessionSummaryLabel.Text = "Observing " + active.TargetName + "  \u00b7  Read-only";
+          focusBtn.Visible = false;
+          backgroundBtn.Visible = false;
+        } else if (active != null) {
           string actionPart = !String.IsNullOrEmpty(active.Action) ? " (" + active.Action + ")" : "";
           sessionSummaryLabel.Text = "Using " + active.TargetName + actionPart + "  \u00b7  " + (state.ContainerMode == "off" ? "Direct" : "Background Window");
           string shortName = active.TargetName.Length > 14 ? active.TargetName.Substring(0, 13) + "\u2026" : active.TargetName;
@@ -1906,6 +1921,10 @@ namespace CodewhaleComputerUseApp {
         UpdateTrayBadge("consent", Theme.AccentAmber);
         tooltip = "Codewhale Computer Use \u2014 Approval needed";
         statusMenuItem.Text = "Approval needed";
+      } else if (active != null && active.Mode == "observing") {
+        UpdateTrayBadge("active", Theme.AccentCyan);
+        tooltip = "Codewhale CU \u2014 Observing " + active.TargetName;
+        statusMenuItem.Text = "Observing " + active.TargetName;
       } else if (active != null) {
         UpdateTrayBadge("active", Theme.AccentCyan);
         tooltip = "Codewhale CU \u2014 Using " + active.TargetName;
@@ -1917,9 +1936,10 @@ namespace CodewhaleComputerUseApp {
       }
       tray.Text = tooltip.Length > 63 ? tooltip.Substring(0, 62) + "\u2026" : tooltip;
 
-      focusMenuItem.Visible = active != null && state.Mode == "ready";
-      if (active != null) focusMenuItem.Text = "Focus " + active.TargetName;
-      backgroundMenuItem.Visible = active != null && state.Mode == "ready";
+      bool hasOperableTarget = active != null && active.Mode != "observing" && state.Mode == "ready";
+      focusMenuItem.Visible = hasOperableTarget;
+      if (hasOperableTarget) focusMenuItem.Text = "Focus " + active.TargetName;
+      backgroundMenuItem.Visible = hasOperableTarget;
       previewMenuItem.Text = floatingPreview.Visible ? "Hide floating mini preview" : "Show floating mini preview";
       pauseMenuItem.Text = state.Mode == "ready" ? "Pause" : "Resume";
       pauseMenuItem.Enabled = !state.CleanupPending && (state.Mode == "ready" || state.Mode == "paused" || state.Mode == "stopped");

@@ -36,6 +36,8 @@ const backends = new Map();
 const heldPointers = new Map();
 const appWriters = new Map();
 const INPUT_IDLE_MS = Math.max(1_000, Number(process.env.CODEWHALE_CU_INPUT_IDLE_MS) || 60_000);
+const OBSERVE_INDICATOR_MS = Math.max(200, Number(process.env.CODEWHALE_CU_OBSERVE_INDICATOR_MS) || 15_000);
+const OBSERVE_TOOLS = new Set(["screenshot", "list_windows", "get_app_state", "zoom"]);
 const INPUT_MUTATIONS = new Set([
   "open_application", "left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move",
   "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll", "type", "key", "hold_key", "set_value", "focus", "select_text", "perform_action", "invoke_menu",
@@ -65,6 +67,27 @@ const sessions = new Map();
 let controlMode = "ready";
 let controlGeneration = 0;
 let cleanupPending = false;
+
+function clearObserveTimer(session) {
+  if (session?.observeTimer) {
+    clearTimeout(session.observeTimer);
+    session.observeTimer = null;
+  }
+}
+
+function scheduleObserveClear(session, onStateChange) {
+  clearObserveTimer(session);
+  if (session.target || !session.displayTarget?.observedOnly) return;
+  const timer = setTimeout(() => {
+    session.observeTimer = null;
+    if (session.closed || session.target || session.requests?.size || !session.displayTarget?.observedOnly) return;
+    session.displayTarget = null;
+    if (session.mode === "observing") session.mode = null;
+    onStateChange();
+  }, OBSERVE_INDICATOR_MS);
+  timer.unref?.();
+  session.observeTimer = timer;
+}
 
 /** Human-facing state contains app identity and action names, never task text. */
 export function controlStatus() {
@@ -153,6 +176,7 @@ export function releaseSessionInput(sessionId, computerId = "local", { close = f
       if (heldPointers.get(computerId) === key) heldPointers.delete(computerId);
       dropAppWriters(key);
       if (close || stopWork) {
+        clearObserveTimer(session);
         session.target = null;
         session.targetRef = null;
         session.displayTarget = null;
@@ -1124,7 +1148,9 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         }
       }
       session.action = tool;
+      let promotedFromObserving = false;
       if (tool === "open_application") {
+        clearObserveTimer(session);
         session.target = null;
         session.targetRef = null;
         session.displayTarget = null;
@@ -1132,6 +1158,21 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         dropAppWriters(key);
       } else if (session.target && BOUND_TARGET_TOOLS.has(tool) && !rawArgs.app_ref && !rawArgs.target?.app_ref) {
         session.displayTarget = session.target;
+      } else if (INPUT_MUTATIONS.has(tool) && session.mode === "observing") {
+        promotedFromObserving = true;
+        clearObserveTimer(session);
+        session.mode = "background";
+        if (session.displayTarget?.observedOnly) {
+          const { observedOnly: _drop, ...rest } = session.displayTarget;
+          session.displayTarget = rest;
+        }
+      } else if (!session.target && OBSERVE_TOOLS.has(tool)) {
+        const ref = rawArgs.app_ref;
+        const hintName = ref?.name ?? ref?.bundle_id ?? (Number.isInteger(ref?.pid) ? `PID ${ref.pid}` : null) ?? session.displayTarget?.name ?? (rawArgs.display != null ? `Display ${rawArgs.display}` : "Screen");
+        const hintPid = Number.isInteger(ref?.pid) && ref.pid > 0 ? ref.pid : (session.displayTarget?.pid ?? 0);
+        clearObserveTimer(session);
+        session.displayTarget = { name: String(hintName).slice(0, 128), pid: hintPid, observedOnly: true };
+        session.mode = "observing";
       }
       onStateChange();
       const holder = heldPointers.get(computerId);
@@ -1163,6 +1204,10 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       let data;
       try { data = await fn(callArgs); throwIfAborted(); }
       catch (error) {
+        if (promotedFromObserving && !session.target && session.displayTarget) {
+          session.displayTarget = { ...session.displayTarget, observedOnly: true };
+          session.mode = "observing";
+        }
         if (["left_mouse_down", "left_mouse_up", "mouse_move"].includes(tool) && heldPointers.get(computerId) === key) {
           await withSignal(null, () => instance.releaseInput?.());
           if (heldPointers.get(computerId) === key) heldPointers.delete(computerId);
@@ -1203,6 +1248,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         if (cleared) onStateChange();
       }
       if (tool === "open_application" && data?.resolved) {
+        clearObserveTimer(session);
         const windowId = data.container?.window_id || data.first_window?.window_id || 0;
         const parked = data.container?.parked === true;
         const virtualDisplayId = data.container?.virtual_display_id || 0;
@@ -1224,6 +1270,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         }
       }
       if (data?.auto_bound?.pid && !session.target) {
+        clearObserveTimer(session);
         const windowId = data.container?.window_id || data.window?.id || 0;
         session.target = {
           name: String(data.auto_bound.name ?? "Application").slice(0, 128),
@@ -1242,10 +1289,31 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
           name: String(data.name ?? "Application").slice(0, 128),
           pid: data.pid,
           containerEnabled,
+          ...(!session.target ? { observedOnly: true } : {}),
           ...(carry?.windowId ? { windowId: carry.windowId } : {}),
           ...(carry?.parked ? { parked: true } : {}),
           ...(carry?.virtualDisplayId ? { virtualDisplayId: carry.virtualDisplayId } : {}),
         };
+        if (!session.target) {
+          session.mode = "observing";
+          scheduleObserveClear(session, onStateChange);
+        }
+      } else if (!session.target && OBSERVE_TOOLS.has(tool)) {
+        const obsPid = Number.isInteger(data?.observed_window?.pid) ? data.observed_window.pid
+          : (Number.isInteger(data?.pid) && data.pid > 0 ? data.pid
+          : (Number.isInteger(data?.app_ref?.pid) ? data.app_ref.pid : (session.displayTarget?.pid ?? 0)));
+        const obsWid = Number.isInteger(data?.observed_window?.id) && data.observed_window.id > 0 ? data.observed_window.id
+          : (Number.isInteger(data?.window_id) && data.window_id > 0 ? data.window_id : 0);
+        const obsName = data?.name ?? data?.app_ref?.name ?? data?.app_ref?.bundle_id ?? callArgs.app_ref?.name ?? callArgs.app_ref?.bundle_id
+          ?? (obsPid > 0 ? session.displayTarget?.name ?? `PID ${obsPid}` : (data?.display != null ? `Display ${data.display}` : "Screen"));
+        session.displayTarget = {
+          name: String(obsName).slice(0, 128),
+          pid: obsPid,
+          observedOnly: true,
+          ...(obsWid ? { windowId: obsWid } : {}),
+        };
+        session.mode = "observing";
+        scheduleObserveClear(session, onStateChange);
       }
       return { ok: true, platform: process.platform, tool, data };
     }));
@@ -1256,6 +1324,9 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
     session.requests.delete(controller);
     session.action = null;
     session.touched = Date.now();
+    if (!session.closed && !session.target && session.displayTarget?.observedOnly && !session.requests.size && !session.observeTimer) {
+      scheduleObserveClear(session, onStateChange);
+    }
     onStateChange();
   }
 }
