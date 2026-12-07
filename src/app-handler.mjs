@@ -12,7 +12,7 @@ import { launchRefusal } from "./launch-policy.mjs";
 import * as consent from "./consent.mjs";
 import { stateDir } from "./registry.mjs";
 import { isStrict, unnamedAppCode } from "./approval-mode.mjs";
-import { effectiveContainerMode } from "./settings.mjs";
+import { effectiveContainerMode, effectiveUnbranded, effectiveDemoMode } from "./settings.mjs";
 import { liveMarker, visible, DECLINED_MESSAGE } from "./native-prompt.mjs";
 
 export const ALLOWED = new Set([
@@ -91,7 +91,7 @@ function scheduleObserveClear(session, onStateChange) {
 
 /** Human-facing state contains app identity and action names, never task text. */
 export function controlStatus() {
-  return { mode: controlMode, cleanupPending, sessions: [...sessions.entries()]
+  return { mode: controlMode, cleanupPending, unbranded: effectiveUnbranded(), demoMode: effectiveDemoMode(), sessions: [...sessions.entries()]
     .filter(([, s]) => !s.closed && (s.target ?? s.displayTarget))
     .map(([key, s]) => ({ sessionId: key.slice(key.indexOf(":") + 1), target: s.target ?? s.displayTarget, mode: s.mode, action: s.action ?? null })) };
 }
@@ -295,10 +295,10 @@ export async function liveFrameSession(sessionId, { max_dimension = 960, if_none
   const session = sessions.get(key);
   const instance = backends.get(key);
   if (signal?.aborted || controlMode === "stopped" || session?.closed) {
-    return { ok: true, stopped: true, target: session?.target ?? null };
+    return { ok: true, stopped: true, target: session?.target ?? null, unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode() };
   }
   if (controlMode === "paused") {
-    return { ok: true, paused: true, target: session?.target ?? null };
+    return { ok: true, paused: true, target: session?.target ?? null, unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode() };
   }
   if (typeof instance?.liveFrame === "function") {
     try {
@@ -307,10 +307,10 @@ export async function liveFrameSession(sessionId, { max_dimension = 960, if_none
         ...(typeof if_none_match === "string" && if_none_match ? { if_none_match } : {}),
       }));
       if (signal?.aborted || controlMode === "stopped" || session?.closed) {
-        return { ok: true, stopped: true, target: session?.target ?? null };
+        return { ok: true, stopped: true, target: session?.target ?? null, unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode() };
       }
       if (controlMode === "paused") {
-        return { ok: true, paused: true, target: session?.target ?? null };
+        return { ok: true, paused: true, target: session?.target ?? null, unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode() };
       }
       if (frame?.target_exited === true) {
         if (session) {
@@ -321,7 +321,7 @@ export async function liveFrameSession(sessionId, { max_dimension = 960, if_none
           session.mode = null;
           onStateChange?.();
         }
-        return { ...frame, target: null };
+        return { ...frame, target: null, unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode() };
       }
       if (session?.target && typeof frame?.parked === "boolean") {
         const nextParked = frame.parked === true;
@@ -334,15 +334,15 @@ export async function liveFrameSession(sessionId, { max_dimension = 960, if_none
           onStateChange?.();
         }
       }
-      return { ...frame, ...(session?.target && !frame.target ? { target: session.target } : {}) };
+      return { ...frame, unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode(), ...(session?.target && !frame.target ? { target: session.target } : {}) };
     } catch (error) {
       if (signal?.aborted || controlMode === "stopped" || session?.closed) {
-        return { ok: true, stopped: true, target: session?.target ?? null };
+        return { ok: true, stopped: true, target: session?.target ?? null, unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode() };
       }
       return { ok: false, error: { code: error?.code ?? "frame_failed", message: String(error?.message ?? error) } };
     }
   }
-  return { ok: true, data_url: null, target: session?.target ?? null, mode: session?.mode ?? "background" };
+  return { ok: true, data_url: null, target: session?.target ?? null, mode: session?.mode ?? "background", unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode() };
 }
 
 export function closeSession(sessionId, computerId = "local") {
@@ -646,7 +646,7 @@ export function createConsentController({
     async request(req, { signal } = {}) {
       const generation = controlGeneration;
       if (!helperConsent) {
-        return { ok: false, error: { code: "consent_needs_user", message: "The running Codewhale Computer Use helper does not support the approval panel; update and restart the Computer Use app." } };
+        return { ok: false, error: { code: "consent_needs_user", message: effectiveUnbranded() ? "The running Computer Use helper does not support the approval panel; update and restart the Computer Use app." : "The running Codewhale Computer Use helper does not support the approval panel; update and restart the Computer Use app." } };
       }
       if (active || liveMarker({ fs, dir: stateDir() })?.state === "open") {
         return { ok: false, error: { code: "consent_pending", message: "A Computer Use approval dialog is already open on this computer; wait for the person to answer it." } };
@@ -783,7 +783,7 @@ export function createConsentController({
       }
 
       if (!helperConsent) {
-        return { ok: false, error: { code: "consent_needs_user", message: "The running Codewhale Computer Use helper does not support the approval panel; update and restart the Computer Use app." } };
+        return { ok: false, error: { code: "consent_needs_user", message: effectiveUnbranded() ? "The running Computer Use helper does not support the approval panel; update and restart the Computer Use app." : "The running Codewhale Computer Use helper does not support the approval panel; update and restart the Computer Use app." } };
       }
       if (active || liveMarker({ fs, dir: stateDir() })?.state === "open") {
         return { ok: false, error: { code: "consent_pending", message: "A Computer Use approval dialog is already open on this computer; wait for the person to answer it." } };
@@ -921,7 +921,7 @@ function refRefusal(verdict, ref) {
   if (verdict === "denied") {
     return { code: "app_denied", message: `the user denied access to ${desc} on this computer` };
   }
-  return { code: "consent_required", message: `Codewhale needs the user's permission to use ${desc} on this computer.` };
+  return { code: "consent_required", message: `${effectiveUnbranded() ? "Computer Use" : "Codewhale"} needs the user's permission to use ${desc} on this computer.` };
 }
 
 async function localConsentRefusal(tool, args, computerId, session, instance) {
@@ -1138,7 +1138,8 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       }
       if (consentRefusal) return { ok: false, platform: process.platform, tool, error: consentRefusal };
       throwIfAborted();
-      if (tool === "kill_app" || tool === "set_window_frame" || (tool === "open_application" && rawArgs.activate === true)) {
+      const demoImplicitActivate = tool === "open_application" && rawArgs.activate === undefined && !isStrict() && effectiveDemoMode();
+      if (tool === "kill_app" || tool === "set_window_frame" || (tool === "open_application" && (rawArgs.activate === true || demoImplicitActivate))) {
         const targetRef = tool === "set_window_frame"
           ? (rawArgs.app_ref ?? session.targetRef ?? session.target)
           : { pid: rawArgs.pid, bundle_id: rawArgs.bundle_id, name: rawArgs.name };

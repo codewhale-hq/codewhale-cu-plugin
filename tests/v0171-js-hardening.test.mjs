@@ -2376,6 +2376,8 @@ test("settings store normalizes values, honors env overrides, and enforces FD3-o
     agentCursor: false,
     reduceMotion: true,
     autoShowPreview: true,
+    unbranded: false,
+    demoMode: false,
   });
   assert.equal(effectiveContainerMode(), "virtual");
   assert.equal(effectiveAgentCursor(), false);

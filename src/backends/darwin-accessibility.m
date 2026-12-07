@@ -1818,6 +1818,219 @@ static BOOL cuFallbackInputWindowForPid(pid_t pid, uint32_t *outWin, CGRect *out
   if(outRole) *outRole = role;
   return YES;
 }
+static uint64_t cuDemoSeed(void) {
+  uint64_t hi = (uint64_t)arc4random();
+  uint64_t lo = (uint64_t)arc4random();
+  uint64_t s = (hi << 32) | lo;
+  return s ? s : 0x9E3779B97F4A7C15ULL;
+}
+static double cuDemoRandUnit(uint64_t *rng) {
+  uint64_t x = (rng && *rng) ? *rng : 0x9E3779B97F4A7C15ULL;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  if(rng) *rng = x;
+  return (double)(x >> 11) * (1.0 / 9007199254740992.0);
+}
+static double cuDemoRandRange(uint64_t *rng, double lo, double hi) {
+  return lo + (hi - lo) * cuDemoRandUnit(rng);
+}
+static void cuDemoSleepMs(double ms) {
+  if(ms <= 0.0) { cuCheckCancelled(); return; }
+  double end = NSProcessInfo.processInfo.systemUptime + ms / 1000.0;
+  for(;;) {
+    cuCheckCancelled();
+    double leftMs = (end - NSProcessInfo.processInfo.systemUptime) * 1000.0;
+    if(leftMs <= 0.5) break;
+    double slice = leftMs > 15.0 ? 15.0 : leftMs;
+    usleep((useconds_t)(slice * 1000.0));
+  }
+}
+static NSArray<NSDictionary *> *cuDemoPlanMove(CGPoint start, CGPoint dest, BOOL dragged, uint64_t *rng) {
+  double dx = dest.x - start.x, dy = dest.y - start.y;
+  double dist = hypot(dx, dy);
+  if(dist < 1.5) return @[@{@"x": @(dest.x), @"y": @(dest.y), @"wait_ms": @(0.0)}];
+  double rawMs = dragged
+    ? (175.0 + 155.0 * log2(1.0 + dist / 35.0))
+    : (110.0 + 135.0 * log2(1.0 + dist / 35.0));
+  double minMs = dragged ? 220.0 : 120.0;
+  double maxMs = dragged ? 620.0 : 520.0;
+  double durationMs = fmin(maxMs, fmax(minMs, rawMs)) * cuDemoRandRange(rng, 0.88, 1.12);
+  NSInteger frames = MAX(10, MIN(72, (NSInteger)llround(durationMs / 11.0)));
+  double stepMs = durationMs / (double)frames;
+  double nx = -dy / dist, ny = dx / dist;
+  double sign = cuDemoRandUnit(rng) < 0.5 ? -1.0 : 1.0;
+  double arcFrac = dragged ? cuDemoRandRange(rng, 0.015, 0.05) : cuDemoRandRange(rng, 0.03, 0.095);
+  double arc = sign * fmin(dragged ? 22.0 : 42.0, dist * arcFrac);
+  double t1 = cuDemoRandRange(rng, 0.24, 0.36);
+  double t2 = cuDemoRandRange(rng, 0.64, 0.78);
+  double off1 = arc * cuDemoRandRange(rng, 0.70, 1.15);
+  double off2 = arc * cuDemoRandRange(rng, 0.30, 0.85);
+  CGPoint c1 = CGPointMake(start.x + dx * t1 + nx * off1, start.y + dy * t1 + ny * off1);
+  CGPoint c2 = CGPointMake(start.x + dx * t2 + nx * off2, start.y + dy * t2 + ny * off2);
+  NSMutableArray<NSDictionary *> *pts = [NSMutableArray arrayWithCapacity:(NSUInteger)frames];
+  for(NSInteger i = 1; i <= frames; i++) {
+    double u = (double)i / (double)frames;
+    double s = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+    double om = 1.0 - s;
+    double px = dest.x, py = dest.y;
+    if(i < frames) {
+      px = om*om*om*start.x + 3.0*om*om*s*c1.x + 3.0*om*s*s*c2.x + s*s*s*dest.x;
+      py = om*om*om*start.y + 3.0*om*om*s*c1.y + 3.0*om*s*s*c2.y + s*s*s*dest.y;
+      double jitter = sin(M_PI * u) * 0.4;
+      px += cuDemoRandRange(rng, -jitter, jitter);
+      py += cuDemoRandRange(rng, -jitter, jitter);
+    }
+    double waitMs = i < frames ? stepMs * cuDemoRandRange(rng, 0.88, 1.12) : 0.0;
+    [pts addObject:@{@"x": @(px), @"y": @(py), @"wait_ms": @(waitMs)}];
+  }
+  return pts;
+}
+static NSArray<NSDictionary *> *cuDemoPlanScroll(int totalDxPx, int totalDyPx, uint64_t *rng) {
+  if(totalDxPx == 0 && totalDyPx == 0) return @[];
+  double mag = hypot((double)totalDxPx, (double)totalDyPx);
+  NSInteger frames = MAX(14, MIN(32, (NSInteger)llround(12.0 + sqrt(mag) * 0.65)));
+  NSMutableArray<NSDictionary *> *out = [NSMutableArray arrayWithCapacity:(NSUInteger)frames];
+  int emittedX = 0, emittedY = 0;
+  for(NSInteger i = 1; i <= frames; i++) {
+    double u = (double)i / (double)frames;
+    double progress = (i == frames) ? 1.0 : (1.0 - pow(1.0 - u, 2.6));
+    int targetX = (i == frames) ? totalDxPx : (int)llround((double)totalDxPx * progress);
+    int targetY = (i == frames) ? totalDyPx : (int)llround((double)totalDyPx * progress);
+    int dx = targetX - emittedX;
+    int dy = targetY - emittedY;
+    emittedX += dx;
+    emittedY += dy;
+    double waitMs = i < frames ? cuDemoRandRange(rng, 10.0, 14.0) : 0.0;
+    if(dx != 0 || dy != 0) {
+      [out addObject:@{@"dx": @(dx), @"dy": @(dy), @"wait_ms": @(waitMs)}];
+    }
+  }
+  return out;
+}
+static void cuDemoTypingDelays(NSString *chunk, NSString *prevChunk, NSUInteger idx, NSUInteger total, uint64_t *rng, double *outDwellMs, double *outPauseMs) {
+  double dwell = idx >= 180 ? cuDemoRandRange(rng, 6.0, 12.0) : cuDemoRandRange(rng, 9.0, 20.0);
+  double pause = 0.0;
+  if(idx + 1 >= total) {
+    pause = cuDemoRandRange(rng, 30.0, 55.0);
+  } else {
+    pause = cuDemoRandRange(rng, 32.0, 62.0);
+    if(prevChunk && [chunk isEqualToString:prevChunk]) pause *= 0.78;
+    unichar ch = chunk.length ? [chunk characterAtIndex:0] : 0;
+    if(ch == '\n' || ch == '\r') {
+      pause += cuDemoRandRange(rng, 65.0, 125.0);
+    } else if(ch == ' ') {
+      pause += cuDemoRandRange(rng, 14.0, 34.0);
+      if(cuDemoRandUnit(rng) < 0.07) pause += cuDemoRandRange(rng, 50.0, 95.0);
+    } else if(ch == '.' || ch == ',' || ch == ';' || ch == ':' || ch == '!' || ch == '?') {
+      pause += cuDemoRandRange(rng, 36.0, 82.0);
+    } else if((ch >= 'A' && ch <= 'Z') || (ch < 128 && strchr("!@#$%^&*()_+{}|:\"<>?~", (char)ch) != NULL)) {
+      pause += cuDemoRandRange(rng, 10.0, 24.0);
+    }
+    if(idx >= 400) pause *= 0.35;
+    else if(idx >= 180) pause *= 0.50;
+  }
+  if(outDwellMs) *outDwellMs = dwell;
+  if(outPauseMs) *outPauseMs = pause;
+}
+static BOOL cuDemoShouldKeepVisible(NSString *bundleId, NSString *localizedName) {
+  NSString *b = [bundleId isKindOfClass:NSString.class] ? [bundleId lowercaseString] : @"";
+  NSString *n = [localizedName isKindOfClass:NSString.class] ? [localizedName lowercaseString] : @"";
+  if([b isEqualToString:@"net.codewhale.computer-use"]) return YES;
+  NSArray<NSString *> *bundleMatches = @[
+    @"com.apple.quicktimeplayerx", @"com.apple.screencaptureui",
+    @"com.obsproject", @"com.loom.", @"screenstudio", @"screenflow",
+    @"camtasia", @"cleanshot", @"com.wulkano.kap", @"cc.ffitch.shottr",
+    @"com.gingerbeardman.gifski", @"ecammlive", @"com.descript.", @"com.riverside"
+  ];
+  for(NSString *tok in bundleMatches) {
+    if([b containsString:tok]) return YES;
+  }
+  NSArray<NSString *> *nameMatches = @[
+    @"quicktime player", @"screenshot", @"obs studio", @"screen studio",
+    @"screenflow", @"camtasia", @"cleanshot", @"shottr", @"gifski",
+    @"ecamm live", @"descript", @"loom"
+  ];
+  for(NSString *tok in nameMatches) {
+    if([n containsString:tok]) return YES;
+  }
+  if([n isEqualToString:@"obs"] || [n isEqualToString:@"kap"]) return YES;
+  return NO;
+}
+static NSInteger cuDemoHideOtherApps(pid_t targetPid) {
+  NSInteger hidden = 0;
+  pid_t selfPid = getpid();
+  BOOL trusted = AXIsProcessTrusted();
+  for(NSRunningApplication *other in NSWorkspace.sharedWorkspace.runningApplications) {
+    cuCheckCancelled();
+    pid_t pid = other.processIdentifier;
+    if(pid <= 0 || pid == targetPid || pid == selfPid || other.terminated || other.hidden) continue;
+    if(other.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+    if(cuDemoShouldKeepVisible(other.bundleIdentifier, other.localizedName)) continue;
+    BOOL didHide = NO;
+    if(trusted) {
+      AXUIElementRef axOther = AXUIElementCreateApplication(pid);
+      if(axOther) {
+        AXUIElementSetMessagingTimeout(axOther, 0.2);
+        didHide = (AXUIElementSetAttributeValue(axOther, kAXHiddenAttribute, kCFBooleanTrue) == kAXErrorSuccess);
+        CFRelease(axOther);
+      }
+    }
+    if(!didHide) didHide = [other hide];
+    if(didHide) hidden += 1;
+  }
+  return hidden;
+}
+static CGPoint cuCurrentCursorLocation(void) {
+  CGEventRef ev = CGEventCreate(NULL);
+  CGPoint p = ev ? CGEventGetLocation(ev) : CGPointZero;
+  if(ev) CFRelease(ev);
+  return p;
+}
+static CGEventType cuDragTypeForButton(CGMouseButton btn) {
+  if(btn == kCGMouseButtonRight) return kCGEventRightMouseDragged;
+  if(btn == kCGMouseButtonCenter) return kCGEventOtherMouseDragged;
+  return kCGEventLeftMouseDragged;
+}
+static void cuHumanMoveTo(CGPoint dest, BOOL dragged, CGMouseButton btn, int64_t clickState, uint64_t *rng) {
+  CGPoint start = cuCurrentCursorLocation();
+  NSArray<NSDictionary *> *pts = cuDemoPlanMove(start, dest, dragged, rng);
+  CGEventType evType = dragged ? cuDragTypeForButton(btn) : kCGEventMouseMoved;
+  double prevX = start.x, prevY = start.y;
+  for(NSDictionary *pt in pts) {
+    cuCheckCancelled();
+    double nx = [pt[@"x"] doubleValue], ny = [pt[@"y"] doubleValue];
+    double waitMs = [pt[@"wait_ms"] doubleValue];
+    CGPoint p = CGPointMake(nx, ny);
+    CGEventRef e = CGEventCreateMouseEvent(NULL, evType, p, btn);
+    if(e) {
+      CGEventSetIntegerValueField(e, kCGMouseEventDeltaX, (int64_t)llround(nx - prevX));
+      CGEventSetIntegerValueField(e, kCGMouseEventDeltaY, (int64_t)llround(ny - prevY));
+      if(dragged) {
+        CGEventSetIntegerValueField(e, kCGMouseEventClickState, clickState > 0 ? clickState : 1);
+        CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, (int64_t)btn);
+      }
+      CGEventPost(kCGHIDEventTap, e);
+      CFRelease(e);
+    }
+    prevX = nx;
+    prevY = ny;
+    if(waitMs > 0.0) cuDemoSleepMs(waitMs);
+  }
+}
+static BOOL cuDemoStepsCollinear(NSArray<NSDictionary *> *steps, NSUInteger startIdx, NSUInteger endIdx) {
+  if(endIdx <= startIdx + 1) return YES;
+  double ax = [steps[startIdx][@"x"] doubleValue], ay = [steps[startIdx][@"y"] doubleValue];
+  double bx = [steps[endIdx][@"x"] doubleValue], by = [steps[endIdx][@"y"] doubleValue];
+  double len = hypot(bx - ax, by - ay);
+  if(len < 1.0) return YES;
+  for(NSUInteger k = startIdx + 1; k < endIdx; k++) {
+    double px = [steps[k][@"x"] doubleValue], py = [steps[k][@"y"] doubleValue];
+    double perp = fabs((by - ay) * px - (bx - ax) * py + bx * ay - by * ax) / len;
+    if(perp > 2.5) return NO;
+  }
+  return YES;
+}
 static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, id focused, BOOL simulated) {
   NSString *text=args[@"text"];
   if(![text isKindOfClass:NSString.class]) @throw [NSException exceptionWithName:@"text" reason:@"text must be a string" userInfo:nil];
@@ -1835,7 +2048,8 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
        && selected.location>=0 && selected.length>=0 && selected.location<=before.length && selected.length<=before.length-selected.location)
       expected=[before stringByReplacingCharactersInRange:NSMakeRange(selected.location,selected.length) withString:text];
   }
-  BOOL semantic=!simulated && focused && ![args[@"foreground_input"] boolValue] && ![args[@"delivery"] isEqual:@"events"] && cuSettable((__bridge AXUIElementRef)focused,@"AXSelectedText")
+  BOOL demoMode=[args[@"demo_mode"] boolValue];
+  BOOL semantic=!simulated && !demoMode && focused && ![args[@"foreground_input"] boolValue] && ![args[@"delivery"] isEqual:@"events"] && cuSettable((__bridge AXUIElementRef)focused,@"AXSelectedText")
     && !axHasWebAncestor((__bridge AXUIElementRef)focused);
   if(semantic) {
     cuCheckCancelled();
@@ -1879,22 +2093,61 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
   if(!simulated && !semantic && [args[@"foreground_input"] boolValue] && [args[@"activate_if_needed"] boolValue]) {
     cuActivateForForeground(inputApp);
   }
+  uint64_t demoRng = cuDemoSeed();
+  NSUInteger demoTotal = 0;
+  if(demoMode && !semantic && !simulated) {
+    for(NSUInteger j = 0; j < text.length; ) {
+      NSRange r = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(j, 1)];
+      j = NSMaxRange(r);
+      demoTotal += 1;
+    }
+    cuDemoSleepMs(cuDemoRandRange(&demoRng, 55.0, 105.0));
+  }
+  NSString *prevChunk = nil;
+  NSUInteger demoIdx = 0;
+  NSString *heldChunk = nil;
+  BOOL heldFg = NO;
+  BOOL heldLeasing = NO;
   @try {
     for(NSUInteger i=0;!semantic && i<text.length && !cuCancelled;) {
       if([args[@"foreground_input"] boolValue]) cuRequireForeground(inputApp);
       cuCheckCancelled();
       NSRange range=[text rangeOfComposedCharacterSequencesForRange:NSMakeRange(i,1)];
       NSString *chunk=[text substringWithRange:range];
+      double dwellMs = 0.0, pauseMs = 0.0;
+      if(demoMode && !simulated) cuDemoTypingDelays(chunk, prevChunk, demoIdx, demoTotal, &demoRng, &dwellMs, &pauseMs);
       if(!simulated) for(int down=1;down>=0;down--) {
         CGEventRef event=textEvent(chunk,down);
         if([args[@"foreground_input"] boolValue]) CGEventPost(kCGHIDEventTap,event);
         else if(leasing) cuPostEventRecord(&lease, event, 3);
         else CGEventPostToPid(inputApp.processIdentifier,event);
         CFRelease(event);
+        if(down == 1) {
+          heldChunk = chunk;
+          heldFg = [args[@"foreground_input"] boolValue];
+          heldLeasing = leasing;
+          if(demoMode) cuDemoSleepMs(dwellMs);
+        } else {
+          heldChunk = nil;
+        }
       }
-      i=NSMaxRange(range); usleep(10000);
+      prevChunk = chunk;
+      demoIdx += 1;
+      i=NSMaxRange(range);
+      if(demoMode && !simulated) cuDemoSleepMs(pauseMs);
+      else usleep(10000);
     }
-  } @finally {}
+  } @finally {
+    if(heldChunk) {
+      CGEventRef upEvent = textEvent(heldChunk, NO);
+      if(upEvent) {
+        if(heldFg) CGEventPost(kCGHIDEventTap, upEvent);
+        else if(heldLeasing) cuPostEventRecord(&lease, upEvent, 3);
+        else if(inputApp && !inputApp.terminated) CGEventPostToPid(inputApp.processIdentifier, upEvent);
+        CFRelease(upEvent);
+      }
+    }
+  }
   if(cuCancelled) @throw [NSException exceptionWithName:@"cancelled" reason:@"computer request cancelled" userInfo:nil];
   NSString *after=nil;
   if(focused && !secure) {
@@ -1911,6 +2164,7 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
                                   @"keyboard_delivery":semantic?@"accessibility":[args[@"foreground_input"] boolValue]?@"foreground-guarded":leasing?@"window-routed":@"process",
                                   @"verified":@(verified),@"focused_role":role?:[NSNull null]} mutableCopy];
   if(leasing) receipt[@"window_focused"]=@YES;
+  if(demoMode) receipt[@"demo_mode"]=@YES;
   if(yieldMs>0) receipt[@"yield_ms"]=@(round(yieldMs));
   if(!verified) receipt[@"verification_required"]=@"screenshot";
   return receipt;
@@ -1999,7 +2253,7 @@ static BOOL cuIsAgentCursorWindow(NSDictionary *w) {
   }
   if(![bid isEqual:@"net.codewhale.computer-use"]) return NO;
   NSString *title=w[(__bridge NSString *)kCGWindowName];
-  if([title isKindOfClass:NSString.class] && [title isEqual:@"Codewhale agent cursor"]) return YES;
+  if([title isKindOfClass:NSString.class] && ([title isEqual:@"Codewhale agent cursor"] || [title isEqual:@"Agent cursor"])) return YES;
   return [w[(__bridge NSString *)kCGWindowLayer] intValue] >= kCGScreenSaverWindowLevel;
 }
 static NSDictionary *windowAtPoint(NSArray *windows, CGPoint p) {
@@ -2049,13 +2303,47 @@ static NSDictionary *cuHidPointer(NSRunningApplication *inputApp, NSDictionary *
         @throw [NSException exceptionWithName:@"protected" reason:@"Computer Use safety controls belong to the user." userInfo:nil];
     }
   }
+  BOOL demoMode=[args[@"demo_mode"] boolValue];
+  uint64_t demoRng = cuDemoSeed();
   int heldType=0, heldButton=0;
   CGPoint heldPoint=CGPointZero;
   @try {
-    for(NSDictionary *step in steps) {
+    for(NSUInteger idx=0; idx<steps.count; idx++) {
       cuCheckCancelled();
+      NSDictionary *step=steps[idx];
       CGPoint p=CGPointMake([step[@"x"] doubleValue],[step[@"y"] doubleValue]);
       if([step[@"scroll"] isKindOfClass:NSArray.class]) {
+        if(demoMode) {
+          int totalDxPx = 0, totalDyPx = 0;
+          NSUInteger endIdx = idx;
+          while(endIdx < steps.count && [steps[endIdx][@"scroll"] isKindOfClass:NSArray.class]) {
+            double sx = [steps[endIdx][@"x"] doubleValue], sy = [steps[endIdx][@"y"] doubleValue];
+            if(endIdx > idx && hypot(sx - p.x, sy - p.y) > 4.0) break;
+            NSArray *sd = steps[endIdx][@"scroll"];
+            totalDxPx += [sd[0] intValue] * 40;
+            totalDyPx += [sd[1] intValue] * 40;
+            endIdx += 1;
+          }
+          idx = endIdx - 1;
+          CGPoint cur = cuCurrentCursorLocation();
+          if(hypot(p.x - cur.x, p.y - cur.y) > 2.5) {
+            cuHumanMoveTo(p, NO, kCGMouseButtonLeft, 0, &demoRng);
+          }
+          cuDemoSleepMs(cuDemoRandRange(&demoRng, 35.0, 65.0));
+          NSArray<NSDictionary *> *scrollFrames = cuDemoPlanScroll(totalDxPx, totalDyPx, &demoRng);
+          for(NSDictionary *sf in scrollFrames) {
+            cuCheckCancelled();
+            CGEventRef wheel=CGEventCreateScrollWheelEvent(NULL,kCGScrollEventUnitPixel,2,[sf[@"dy"] intValue],[sf[@"dx"] intValue]);
+            if(!wheel) @throw [NSException exceptionWithName:@"event" reason:@"could not create scroll event" userInfo:nil];
+            CGEventSetIntegerValueField(wheel, kCGScrollWheelEventIsContinuous, 1);
+            CGEventPost(kCGHIDEventTap,wheel);
+            CFRelease(wheel);
+            double wms = [sf[@"wait_ms"] doubleValue];
+            if(wms > 0.0) cuDemoSleepMs(wms);
+          }
+          cuDemoSleepMs(cuDemoRandRange(&demoRng, 35.0, 65.0));
+          continue;
+        }
         NSArray *d=step[@"scroll"];
         CGEventRef move=CGEventCreateMouseEvent(NULL,kCGEventMouseMoved,p,kCGMouseButtonLeft);
         if(move) { CGEventPost(kCGHIDEventTap,move); CFRelease(move); }
@@ -2064,9 +2352,69 @@ static NSDictionary *cuHidPointer(NSRunningApplication *inputApp, NSDictionary *
         CGEventPost(kCGHIDEventTap,wheel); CFRelease(wheel);
       } else {
         int type=[step[@"type"] intValue], button=[step[@"button"] intValue];
+        int64_t clickState=[step[@"clickState"] longLongValue];
+        if(demoMode) {
+          if(type==kCGEventMouseMoved) {
+            cuHumanMoveTo(p, NO, (CGMouseButton)button, 0, &demoRng);
+            heldPoint=p;
+            continue;
+          }
+          if(type==kCGEventLeftMouseDragged || type==kCGEventRightMouseDragged || type==kCGEventOtherMouseDragged) {
+            NSUInteger endIdx = idx;
+            while(endIdx + 1 < steps.count && steps[endIdx + 1][@"scroll"] == nil
+                  && [steps[endIdx + 1][@"type"] intValue] == type
+                  && [steps[endIdx + 1][@"button"] intValue] == button) {
+              endIdx += 1;
+            }
+            if(cuDemoStepsCollinear(steps, idx, endIdx)) {
+              CGPoint dest = CGPointMake([steps[endIdx][@"x"] doubleValue], [steps[endIdx][@"y"] doubleValue]);
+              cuHumanMoveTo(dest, YES, (CGMouseButton)button, clickState, &demoRng);
+              heldPoint = dest;
+            } else {
+              for(NSUInteger k = idx; k <= endIdx; k++) {
+                CGPoint wp = CGPointMake([steps[k][@"x"] doubleValue], [steps[k][@"y"] doubleValue]);
+                cuHumanMoveTo(wp, YES, (CGMouseButton)button, clickState, &demoRng);
+                heldPoint = wp;
+              }
+            }
+            idx = endIdx;
+            cuDemoSleepMs(cuDemoRandRange(&demoRng, 45.0, 80.0));
+            continue;
+          }
+          BOOL isDown = (type==kCGEventLeftMouseDown || type==kCGEventRightMouseDown || type==kCGEventOtherMouseDown);
+          BOOL isUp = (type==kCGEventLeftMouseUp || type==kCGEventRightMouseUp || type==kCGEventOtherMouseUp);
+          if(isDown) {
+            CGPoint cur = cuCurrentCursorLocation();
+            if(hypot(p.x - cur.x, p.y - cur.y) > 2.0) {
+              cuHumanMoveTo(p, NO, (CGMouseButton)button, 0, &demoRng);
+            }
+            if(clickState <= 1) cuDemoSleepMs(cuDemoRandRange(&demoRng, 45.0, 85.0));
+          }
+          CGEventRef e=CGEventCreateMouseEvent(NULL,(CGEventType)type,p,(CGMouseButton)button);
+          if(!e) @throw [NSException exceptionWithName:@"event" reason:@"could not create pointer event" userInfo:nil];
+          CGEventSetIntegerValueField(e,kCGMouseEventClickState,clickState);
+          CGEventSetIntegerValueField(e,kCGMouseEventButtonNumber,button);
+          if(isDown) { heldType=type; heldButton=button; }
+          heldPoint=p;
+          CGEventPost(kCGHIDEventTap,e);
+          if((heldType==kCGEventLeftMouseDown && type==kCGEventLeftMouseUp)
+             || (heldType==kCGEventRightMouseDown && type==kCGEventRightMouseUp)
+             || (heldType==kCGEventOtherMouseDown && type==kCGEventOtherMouseUp)) heldType=0;
+          CFRelease(e);
+          NSDictionary *nextStep = (idx + 1 < steps.count) ? steps[idx + 1] : nil;
+          int nextType = nextStep && nextStep[@"scroll"] == nil ? [nextStep[@"type"] intValue] : -1;
+          if(isDown) {
+            BOOL nextDrag = (nextType==kCGEventLeftMouseDragged || nextType==kCGEventRightMouseDragged || nextType==kCGEventOtherMouseDragged);
+            cuDemoSleepMs(nextDrag ? cuDemoRandRange(&demoRng, 65.0, 105.0) : cuDemoRandRange(&demoRng, 55.0, 90.0));
+          } else if(isUp) {
+            BOOL nextDown = (nextType==kCGEventLeftMouseDown || nextType==kCGEventRightMouseDown || nextType==kCGEventOtherMouseDown);
+            cuDemoSleepMs(nextDown ? cuDemoRandRange(&demoRng, 65.0, 100.0) : cuDemoRandRange(&demoRng, 35.0, 65.0));
+          }
+          continue;
+        }
         CGEventRef e=CGEventCreateMouseEvent(NULL,(CGEventType)type,p,(CGMouseButton)button);
         if(!e) @throw [NSException exceptionWithName:@"event" reason:@"could not create pointer event" userInfo:nil];
-        CGEventSetIntegerValueField(e,kCGMouseEventClickState,[step[@"clickState"] longLongValue]);
+        CGEventSetIntegerValueField(e,kCGMouseEventClickState,clickState);
         CGEventSetIntegerValueField(e,kCGMouseEventButtonNumber,button);
         if(type==kCGEventLeftMouseDown || type==kCGEventRightMouseDown || type==kCGEventOtherMouseDown) { heldType=type; heldButton=button; }
         heldPoint=p;
@@ -2081,11 +2429,13 @@ static NSDictionary *cuHidPointer(NSRunningApplication *inputApp, NSDictionary *
   } @finally {
     if(heldType) {
       CGEventType up=heldType==kCGEventLeftMouseDown?kCGEventLeftMouseUp:heldType==kCGEventRightMouseDown?kCGEventRightMouseUp:kCGEventOtherMouseUp;
-      CGEventRef release=CGEventCreateMouseEvent(NULL,up,heldPoint,(CGMouseButton)heldButton);
+      CGPoint releasePt = demoMode ? cuCurrentCursorLocation() : heldPoint;
+      CGEventRef release=CGEventCreateMouseEvent(NULL,up,releasePt,(CGMouseButton)heldButton);
       if(release) { CGEventSetIntegerValueField(release,kCGMouseEventButtonNumber,heldButton); CGEventPost(kCGHIDEventTap,release); CFRelease(release); }
     }
   }
-  NSMutableDictionary *receipt=[@{@"action_sent":@YES,@"strategy":@"hid-fallback",@"pointer_moved":@YES,@"front_lease":@NO} mutableCopy];
+  NSMutableDictionary *receipt=[@{@"action_sent":@YES,@"strategy":demoMode?@"hid-demo":@"hid-fallback",@"pointer_moved":@YES,@"front_lease":@NO} mutableCopy];
+  if(demoMode) receipt[@"demo_mode"]=@YES;
   if(yieldMs>0) receipt[@"yield_ms"]=@(round(yieldMs));
   return receipt;
 }
@@ -2178,6 +2528,42 @@ static id execute(NSDictionary *p) {
     NSMutableArray *titles=[NSMutableArray array];
     for(id w in ordered) [titles addObject:attr((__bridge AXUIElementRef)w,@"AXTitle")?:@""];
     return @{@"titles":titles};
+  }
+  if([tool isEqual:@"inspect_demo_plan"]) {
+    uint64_t seed = args[@"seed"] ? [args[@"seed"] unsignedLongLongValue] : 0x123456789ABCDEFULL;
+    NSString *kind = args[@"kind"] ?: @"move";
+    if([kind isEqualToString:@"move"]) {
+      CGPoint start = CGPointMake([args[@"from"][@"x"] doubleValue], [args[@"from"][@"y"] doubleValue]);
+      CGPoint dest = CGPointMake([args[@"to"][@"x"] doubleValue], [args[@"to"][@"y"] doubleValue]);
+      NSArray *pts = cuDemoPlanMove(start, dest, [args[@"dragged"] boolValue], &seed);
+      return @{@"points": pts};
+    }
+    if([kind isEqualToString:@"scroll"]) {
+      NSArray *frames = cuDemoPlanScroll([args[@"dx"] intValue], [args[@"dy"] intValue], &seed);
+      return @{@"frames": frames};
+    }
+    if([kind isEqualToString:@"type"]) {
+      NSString *text = args[@"text"] ?: @"";
+      NSMutableArray *chunks = [NSMutableArray array];
+      for(NSUInteger j = 0; j < text.length; ) {
+        NSRange r = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(j, 1)];
+        [chunks addObject:[text substringWithRange:r]];
+        j = NSMaxRange(r);
+      }
+      NSMutableArray *timings = [NSMutableArray arrayWithCapacity:chunks.count];
+      NSString *prev = nil;
+      for(NSUInteger j = 0; j < chunks.count; j++) {
+        double dwell = 0.0, pause = 0.0;
+        cuDemoTypingDelays(chunks[j], prev, j, chunks.count, &seed, &dwell, &pause);
+        [timings addObject:@{@"ch": chunks[j], @"dwell_ms": @(dwell), @"pause_ms": @(pause)}];
+        prev = chunks[j];
+      }
+      return @{@"timings": timings};
+    }
+    if([kind isEqualToString:@"keep_visible"]) {
+      return @{@"keep": @(cuDemoShouldKeepVisible(args[@"bundle_id"], args[@"name"]))};
+    }
+    return @{@"ok": @NO};
   }
   if([tool isEqual:@"inspect_primary_window"]) {
     NSArray *wins=args[@"windows"]?:@[];
@@ -2442,7 +2828,12 @@ static id execute(NSDictionary *p) {
       [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.025]];
       if(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier==a.processIdentifier) break;
     }
+    NSInteger hiddenApps = 0;
+    if([args[@"activate"] boolValue] && [args[@"demo_clean_stage"] boolValue]) {
+      hiddenApps = cuDemoHideOtherApps(a.processIdentifier);
+    }
     NSMutableDictionary *info=[@{@"found":@YES,@"name":a.localizedName?:@"",@"pid":@(a.processIdentifier),@"bundle_id":a.bundleIdentifier?:@"",@"frontmost":@(a.active)} mutableCopy];
+    if(hiddenApps > 0) info[@"hidden_apps"] = @(hiddenApps);
     if(yieldMs>0) info[@"yield_ms"]=@(round(yieldMs));
     return info;
   }

@@ -265,8 +265,18 @@ export function createNativePrompt({
     throw failure("consent_pending", FOREIGN_MESSAGE);
   }
 
+  const dialogTitle = () => {
+    if (fs && typeof dir === "string") {
+      try {
+        const saved = JSON.parse(fs.readFileSync(`${dir}/settings.json`, "utf8"));
+        if (saved?.unbranded === true || saved?.demoMode === true) return "Computer Use";
+      } catch {}
+    }
+    return DIALOG_TITLE;
+  };
+
   const show = (message, signal) => new Promise((resolve) => {
-    const argv = [...DIALOG_SCRIPT.flatMap((line) => ["-e", line]), message, DIALOG_TITLE, DENY, ALLOW, String(timeoutSeconds)];
+    const argv = [...DIALOG_SCRIPT.flatMap((line) => ["-e", line]), message, dialogTitle(), DENY, ALLOW, String(timeoutSeconds)];
     try {
       const child = execFile(OSASCRIPT, argv, { encoding: "utf8", timeout: (timeoutSeconds + 10) * 1000, maxBuffer: 64 * 1024, ...(signal ? { signal } : {}) },
         (error, stdout) => resolve({ error, stdout }));

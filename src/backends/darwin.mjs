@@ -14,7 +14,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { run, runOk, ExecError, tryJson, have, withSignal, wait, throwIfAborted, currentSignal } from "../exec.mjs";
 import { stateDir } from "../registry.mjs";
 import { isStrict } from "../approval-mode.mjs";
-import { effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion } from "../settings.mjs";
+import { effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion, effectiveUnbranded, effectiveDemoMode } from "../settings.mjs";
 import * as consent from "../consent.mjs";
 import { createBrowser } from "../browser-cdp.mjs";
 import { chromiumPointer } from "./darwin-chromium.mjs";
@@ -277,7 +277,49 @@ function agentCursorMeta(tool, args) {
 export function create({ exec }) {
   const runL = (cmd, args, opts) => exec.run(cmd, args, opts);
   const ownerId = crypto.randomUUID();
-  const state = { activeDisplay: 1, lastRaster: null, rasters: new Map(), inputApp: null, foregroundInput: false, priorFrontApp: null, previewEnabled: false, pointer: null, pointerMeta: null, pointerSeq: 0, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
+  const state = { activeDisplay: 1, lastRaster: null, rasters: new Map(), inputApp: null, foregroundInput: false, explicitBackground: false, priorFrontApp: null, previewEnabled: false, pointer: null, pointerMeta: null, pointerSeq: 0, heldDrag: null, container: null, residentStreamWindowId: null, sharingStopped: false, sharingStoppedMessage: null, agentCursor: process.env.CODEWHALE_CU_AGENT_CURSOR !== "0" };
+  let lastDemoActionAt = 0;
+  const demoActive = () => effectiveDemoMode() && !state.explicitBackground && (!isStrict() || state.foregroundInput) && consent.foregroundDecision("local").state !== "denied";
+  const demoCleanStageEnabled = () => {
+    const raw = String(process.env.CODEWHALE_CU_DEMO_CLEAN_STAGE ?? "").trim().toLowerCase();
+    if (raw === "0" || raw === "false") return false;
+    return demoActive();
+  };
+  async function demoBeat() {
+    if (!demoActive()) return;
+    const elapsed = Date.now() - lastDemoActionAt;
+    if (lastDemoActionAt > 0 && elapsed < 140) {
+      const gap = 110 + Math.floor(Math.random() * 80);
+      await wait(Math.max(20, gap - elapsed));
+    }
+    lastDemoActionAt = Date.now();
+  }
+  function noteDemoActionDone() {
+    if (demoActive()) lastDemoActionAt = Date.now();
+  }
+  function pointFromElementLike(el) {
+    if (!el || typeof el !== "object") return null;
+    if (Number.isFinite(el.x) && Number.isFinite(el.y)) return { x: el.x, y: el.y };
+    if (el.position && el.size && Number.isFinite(el.position.x) && Number.isFinite(el.position.y) && el.size.w > 0 && el.size.h > 0) {
+      return { x: el.position.x + el.size.w / 2, y: el.position.y + el.size.h / 2 };
+    }
+    if (el.frame && Number.isFinite(el.frame.x) && Number.isFinite(el.frame.y) && el.frame.w > 0 && el.frame.h > 0) {
+      return { x: el.frame.x + el.frame.w / 2, y: el.frame.y + el.frame.h / 2 };
+    }
+    return null;
+  }
+  async function demoPointForElement(target) {
+    const direct = pointFromElementLike(target);
+    if (direct) return direct;
+    if (Array.isArray(target?.path) && Number.isInteger(target.windowIndex) && target.windowIndex >= 0) {
+      const appRef = target.app_ref ?? state.inputApp;
+      if (appRef) {
+        const res = await native("resolve_element", { app_ref: appRef, windowIndex: target.windowIndex, path: target.path }).catch(() => null);
+        return pointFromElementLike(res?.element);
+      }
+    }
+    return null;
+  }
   let containerAgentGen = 0;
   function syncContainerGeneration() {
     if (state.container && containerAgentGen && (!sharedAgent?.alive || containerAgentGen !== sharedAgentGen)) {
@@ -686,6 +728,8 @@ export function create({ exec }) {
       streaming: state.container?.streaming === true,
       mode: state.foregroundInput ? "foreground" : "background",
       reduce_motion: effectiveReduceMotion(),
+      unbranded: effectiveUnbranded(),
+      demo_mode: effectiveDemoMode(),
       pointer: null,
     };
     const exitedReply = async () => {
@@ -828,6 +872,7 @@ export function create({ exec }) {
   async function rollbackBinding() {
     state.inputApp = null;
     state.foregroundInput = false;
+    state.explicitBackground = false;
     state.priorFrontApp = null;
     state.heldDrag = null;
     await detachContainer().catch(() => {});
@@ -974,6 +1019,7 @@ export function create({ exec }) {
       input_app_ref: _a, foreground_input: _f, activate_if_needed: _act,
       allow_frontmost: _af, focus_lease: _fl, owner_pipe: _op,
       yield_gap_ms: _yg, yield_wait_ms: _yw, agent_pointer: _ap, input_lease: _il,
+      demo_mode: _dm, demo_clean_stage: _dcs,
       ...rest
     } = args;
     return rest;
@@ -1052,16 +1098,23 @@ export function create({ exec }) {
         foreground_input: effectiveForeground,
         ...(opts.activate_if_needed ? { activate_if_needed: true } : {}),
         ...(opts.allow_frontmost ? { allow_frontmost: true } : {}),
+        ...(opts.demo_mode ? { demo_mode: true } : {}),
+        ...(opts.demo_clean_stage ? { demo_clean_stage: true } : {}),
         focus_lease: !isStrict(),
         owner_pipe: true,
       };
+      const rpcTimeoutMs = opts.demo_mode && tool === "type"
+        ? Math.min(120_000, Math.max(25_000, String(safeArgs?.text ?? "").length * 140 + 10_000))
+        : opts.demo_mode && tool === "hid_pointer"
+          ? 45_000
+          : 20_000;
       if (link?.nativeRpc) {
-        const reply = await link.request("execute", { tool, args: input }, 20_000, { signal: currentSignal() });
+        const reply = await link.request("execute", { tool, args: input }, rpcTimeoutMs, { signal: currentSignal() });
         r = { code: reply?.ok ? 0 : 1, stdout: reply?.ok ? JSON.stringify(reply.data) : "", stderr: reply?.error ?? "native command owner disconnected",
           aborted: reply?.aborted === true, timedOut: !reply || reply.timed_out === true, spawned: reply?.request_dispatched !== false };
       } else {
         if (!SHARING_EXEMPT_TOOLS.has(tool)) await checkAgentSharingRevoked();
-        r = await runL(helper, [JSON.stringify({ tool, args: input })], { timeoutMs: 20_000, ownerPipe: true });
+        r = await runL(helper, [JSON.stringify({ tool, args: input })], { timeoutMs: rpcTimeoutMs, ownerPipe: true });
       }
     } finally {
       const changes = callChanges.getStore();
@@ -1143,6 +1196,7 @@ export function create({ exec }) {
   }
 
   function updatePreview(show = false) {
+    if (effectiveDemoMode()) return Promise.resolve({ enabled: false });
     if (!state.previewEnabled || !state.inputApp) return Promise.resolve({ enabled: false });
     if (previewDismissed(previewOwner)) return retirePreview(true).then(() => ({ enabled: false }));
     previewOwner ??= crypto.randomUUID();
@@ -1164,7 +1218,10 @@ export function create({ exec }) {
         let userCursor = null;
         try { userCursor = await native("cursor_position"); } catch {}
         if (!current()) return { enabled: false };
-        await native("preview_notify", { enabled: true, show, owner, title: `Codewhale · ${win.name} · ${state.foregroundInput ? "Shared desktop control" : "Background app control"}`, x: p ? (p.x-win.points.x)/win.points.w : -1, y: p ? (p.y-win.points.y)/win.points.h : -1,
+        const previewTitle = effectiveUnbranded()
+          ? `${win.name} · ${state.foregroundInput ? "Shared desktop control" : "Background app control"}`
+          : `Codewhale · ${win.name} · ${state.foregroundInput ? "Shared desktop control" : "Background app control"}`;
+        await native("preview_notify", { enabled: true, show, owner, title: previewTitle, x: p ? (p.x-win.points.x)/win.points.w : -1, y: p ? (p.y-win.points.y)/win.points.h : -1,
           user_x: userCursor && Number.isFinite(userCursor.x) ? (userCursor.x-win.points.x)/win.points.w : -1,
           user_y: userCursor && Number.isFinite(userCursor.y) ? (userCursor.y-win.points.y)/win.points.h : -1 });
         if (!current()) return { enabled: false };
@@ -1234,12 +1291,15 @@ export function create({ exec }) {
     if (targetsVirtual) {
       throw Object.assign(new ExecError("HID pointer input cannot target virtual display coordinates; unpark the window first."), { code: "background_focus_required" });
     }
-    if (extra.activate && state.inputApp) {
+    const useDemo = Boolean(extra.demo_mode || demoActive());
+    const wantActivate = Boolean(extra.activate || (useDemo && state.inputApp));
+    if (wantActivate && state.inputApp) {
       await native("app_info", { app_ref: state.inputApp, activate: true });
     }
     await assertPointsNotDenied(steps);
-    const r = await native("hid_pointer", { steps, ...(extra.activate ? { activate: true } : {}) }, { foreground_input: true });
-    return { action_sent: true, strategy: r?.strategy ?? "hid-fallback", input_scope: "shared-desktop", pointer_moved: true, front_lease: false,
+    const r = await native("hid_pointer", { steps, ...(wantActivate ? { activate: true } : {}) }, { foreground_input: true, demo_mode: useDemo });
+    return { action_sent: true, strategy: r?.strategy ?? (useDemo ? "hid-demo" : "hid-fallback"), input_scope: "shared-desktop", pointer_moved: true, front_lease: false,
+      ...(useDemo ? { demo_mode: true } : {}),
       ...(Number.isFinite(r?.yield_ms) ? { yield_ms: r.yield_ms } : {}) };
   }
 
@@ -1250,6 +1310,13 @@ export function create({ exec }) {
   }
 
   async function windowPointer(steps, extra = {}, binding = {}, rawTarget = null) {
+    if (demoActive()) {
+      assertUnboundAllowed();
+      await demoBeat();
+      const res = await hidPointer(steps, { activate: Boolean(state.inputApp), demo_mode: true });
+      noteDemoActionDone();
+      return res;
+    }
     requireFocusControl();
     let autoBound = null;
     if (!state.inputApp) {
@@ -1349,6 +1416,13 @@ export function create({ exec }) {
   async function pointerClick(button, x, y, clicks, strategy = "auto", target) {
     assertInScreen(x, y);
     if (!["auto", "a11y", "event", "app"].includes(strategy)) throw new ExecError(`strategy must be auto, a11y, app or event (got ${JSON.stringify(strategy)})`);
+    if (demoActive() && strategy !== "a11y") {
+      assertUnboundAllowed();
+      await demoBeat();
+      const r = await hidPointer(clickSteps(button, x, y, clicks), { activate: Boolean(state.inputApp), demo_mode: true });
+      noteDemoActionDone();
+      return { ...r, at: { x, y }, button, clicks };
+    }
     let autoBound = null;
     if (!state.inputApp && !canForegroundFallback()) {
       autoBound = await autoBindPoint(x, y, target);
@@ -1690,6 +1764,7 @@ export function create({ exec }) {
 
   async function closeSession() {
     state.priorFrontApp = null;
+    state.explicitBackground = false;
     await retirePreview(true).catch(() => {});
     await detachContainer().catch(() => {});
     await browser.close().catch(() => {});
@@ -1752,59 +1827,55 @@ export function create({ exec }) {
 
   async function listWindows({ app_ref } = {}) { return native("list_windows", { app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref }); }
 
-  async function openApplication({ name, bundle_id: bid, pid, url: urlArg, activate = false } = {}) {
+  async function openApplication({ name, bundle_id: bid, pid, url: urlArg, activate } = {}) {
     await checkAgentSharingRevoked();
     syncContainerGeneration();
     if (!name && !bid && !pid) throw new ExecError("open_application needs name, bundle_id or pid");
+    const explicitBg = activate === false;
+    const demoDefaultActivate = effectiveDemoMode() && !explicitBg && !isStrict() && consent.foregroundDecision("local").state !== "denied";
+    const shouldActivate = activate !== undefined ? Boolean(activate) : demoDefaultActivate;
     const prevContainer = state.container;
     const prevAgentGen = containerAgentGen;
-    // Failed selection must not leave an earlier app armed for foreground
-    // input, nor a buffered drag aimed at the previous binding.
     state.foregroundInput = false;
+    state.explicitBackground = explicitBg;
     state.inputApp = null;
     state.priorFrontApp = null;
     state.heldDrag = null;
-    // pid is the most specific identity and the only one that separates two
-    // processes of the same bundle (e.g. a second Chrome on its own profile),
-    // so it wins when given.
+    const cleanStage = shouldActivate && demoCleanStageEnabled();
     const find = {};
     if (pid) find.pid = pid; else if (bid) find.bundle_id = bid; else find.name = String(name).replace(/\.app$/, "");
     let p;
     let launched = false;
     let link = null, armed = null, firstWindow;
     try {
-      // Binding an already-running app must not ask LaunchServices to reopen
-      // it: reopen can raise windows even with open -g on some applications.
       let running;
-      const probeOnly = Boolean(urlArg || (activate && (prevContainer?.parked === true || (sharedAgent?.alive && sharedAgent?.container))));
-      try { running = await native("app_info", { app_ref: find, activate: probeOnly ? false : activate }); }
+      const probeOnly = Boolean(urlArg || (shouldActivate && (prevContainer?.parked === true || (sharedAgent?.alive && sharedAgent?.container))));
+      try { running = await native("app_info", { app_ref: find, activate: probeOnly ? false : shouldActivate }, !probeOnly && cleanStage ? { demo_clean_stage: true } : {}); }
       catch (error) {
         if (!error.message.includes("application not found")) throw error;
       }
       if (!urlArg) p = running;
-      if (p?.found && activate && probeOnly) {
+      if (p?.found && shouldActivate && probeOnly) {
         if (prevContainer && prevContainer.pid === p.pid) {
           await detachContainer().catch(() => {});
         } else if (sharedAgent?.alive && sharedAgent?.container) {
           await sharedAgent.request("container_unpark", { pid: p.pid, owner_id: ownerId, force: true }, 6_000).catch(() => {});
         }
-        p = await native("app_info", { app_ref: { pid: p.pid }, activate: true });
+        p = await native("app_info", { app_ref: { pid: p.pid }, activate: true }, cleanStage ? { demo_clean_stage: true } : {});
       }
       if (!p?.found) {
         if (!name && !bid) throw Object.assign(new ExecError(`no running application with pid ${pid}; call list_apps for the current processes`), { code: "app_not_found" });
         const args = [];
         if (urlArg) args.push(urlArg);
         if (bid) args.unshift("-b", bid); else args.unshift("-a", name);
-        if (!activate) args.unshift("-g");
+        if (!shouldActivate) args.unshift("-g");
         link = await agent();
-        if (activate) await link?.request("intent");
+        if (shouldActivate) await link?.request("intent");
         else armed = await link?.request("arm", { target_pid: 0, awake_s: awakeSeconds });
         const r = await runL("open", args, { timeoutMs: 25_000 });
         if (r.code !== 0 && armed?.ok) link.request("settle", { action: armed.action, report_ms: 0 }).catch(() => {});
         if (r.code !== 0) {
           const stderr = (r.stderr ?? "").trim();
-          // A name or bundle id that resolves nowhere is a stable refusal code,
-          // not a generic opener failure — agents branch on the code.
           const code = /Unable to find application|failed while trying to determine the application/i.test(stderr)
             ? "app_not_found" : undefined;
           throw Object.assign(new ExecError(`open failed: ${stderr.slice(0, 200)}`), { code });
@@ -1825,32 +1896,30 @@ export function create({ exec }) {
           if (!p?.found) throw Object.assign(new ExecError(`${find.name ?? find.bundle_id} did not start within 10 s of launching`), { code: "app_not_found" });
           const shown = await link.request("wait_window", { pid: p.pid, timeout_ms: Math.max(500, deadline - Date.now()) }, 12_000);
           firstWindow = shown?.window ? { window_id: shown.window.window_id, title: shown.window.title || null } : null;
-          if (activate && sharedAgent?.alive && sharedAgent?.container) {
+          if (shouldActivate && sharedAgent?.alive && sharedAgent?.container) {
             await sharedAgent.request("container_unpark", { pid: p.pid, owner_id: ownerId, force: true }, 6_000).catch(() => {});
           }
-          p = await native("app_info", { app_ref: { pid: p.pid }, activate });
+          p = await native("app_info", { app_ref: { pid: p.pid }, activate: shouldActivate }, cleanStage ? { demo_clean_stage: true } : {});
         } else {
           await new Promise((res) => setTimeout(res, 600));
-          p = await native("app_info", { app_ref: find, activate });
+          p = await native("app_info", { app_ref: find, activate: shouldActivate }, cleanStage ? { demo_clean_stage: true } : {});
         }
       }
-      if (activate && p?.frontmost === false) throw Object.assign(new ExecError("The selected application did not become frontmost; no input mode was enabled. Continue with background control or wait for the user."), { code: "activation_not_confirmed" });
+      if (shouldActivate && p?.frontmost === false) throw Object.assign(new ExecError("The selected application did not become frontmost; no input mode was enabled. Continue with background control or wait for the user."), { code: "activation_not_confirmed" });
       if (p?.bundle_id === "net.codewhale.computer-use") throw Object.assign(new ExecError("The Computer Use setup and safety controls belong to the user and cannot be operated by this plugin."), { code: "protected_application" });
       assertNotPrompt(p);
       const mode = containerMode();
-      const sameParked = !activate
+      const sameParked = !shouldActivate
         && prevContainer?.parked === true
         && prevContainer.pid === p.pid
         && prevContainer.window_id > 0
         && mode === "virtual"
         && sharedAgent?.alive
         && prevAgentGen === sharedAgentGen;
-      // A bare executable has no bundle id; carrying an empty one would make the
-      // identity unmatchable.
       state.inputApp = { pid: p.pid, ...(p.bundle_id ? { bundle_id: p.bundle_id } : {}), ...(p.name ? { name: p.name } : {}) };
-      state.foregroundInput = !!activate;
+      state.foregroundInput = !!shouldActivate;
       let container = null;
-      if (activate) {
+      if (shouldActivate) {
         if (state.container) await detachContainer().catch(() => {});
       } else if (sameParked) {
         container = await attachContainer(p.pid, {
@@ -1881,7 +1950,8 @@ export function create({ exec }) {
         previewActiveAt = Date.now();
         updatePreview(true).catch(() => {});
       }
-      return { launched, ...(firstWindow !== undefined ? { first_window: firstWindow } : {}), activate, keyboard_delivery: activate ? "foreground-guarded" : "process", input_scope: activate ? "shared-desktop" : "application", shared_pointer: false, pointer_route: "pid-routed", isolated_desktop: container?.parked === true, ...(container ? { container } : {}), url: urlArg ?? null, resolved: p?.found ? { name: p.name, pid: p.pid, bundle_id: p.bundle_id, frontmost: p.frontmost } : null,
+      noteDemoActionDone();
+      return { launched, ...(firstWindow !== undefined ? { first_window: firstWindow } : {}), activate: shouldActivate, keyboard_delivery: shouldActivate ? "foreground-guarded" : "process", input_scope: shouldActivate ? "shared-desktop" : "application", shared_pointer: demoActive(), pointer_route: demoActive() ? "hid-demo" : "pid-routed", ...(demoActive() ? { demo_mode: true } : {}), ...(Number.isInteger(p?.hidden_apps) && p.hidden_apps > 0 ? { hidden_apps: p.hidden_apps } : {}), isolated_desktop: container?.parked === true, ...(container ? { container } : {}), url: urlArg ?? null, resolved: p?.found ? { name: p.name, pid: p.pid, bundle_id: p.bundle_id, frontmost: p.frontmost } : null,
         ...(Number.isFinite(p?.yield_ms) && p.yield_ms > 0 ? { yield_ms: p.yield_ms } : {}) };
     } catch (error) {
       if (state.container) await withSignal(null, () => detachContainer()).catch(() => {});
@@ -2091,6 +2161,16 @@ export function create({ exec }) {
       try {
         if (!state.inputApp) autoBound = await autoBindElement(target);
         assertBoundElement(target);
+        if (demoActive() && strategy !== "a11y") {
+          const pt = await demoPointForElement(target);
+          if (pt) {
+            await demoBeat();
+            const r = await hidPointer(clickSteps("left", pt.x, pt.y, 1), { activate: Boolean(state.inputApp), demo_mode: true });
+            noteDemoActionDone();
+            return { ...r, at: pt, button: "left", clicks: 1, element: { role: target.role, label: target.label ?? null }, verified: false, verification_required: "observation",
+              ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
+          }
+        }
         if ((await native("input_capabilities"))?.element_identity !== 1) throw new ExecError("native helper needs an update for element identity validation");
         const semantic = ["AXTextField", "AXTextArea", "AXComboBox", "AXRow", "AXCell", "AXMenuItem"].includes(target.role);
         if (semantic) await requireBackgroundActions();
@@ -2122,6 +2202,16 @@ export function create({ exec }) {
       const autoBound = !state.inputApp ? await autoBindElement(target) : null;
       try {
         assertBoundElement(target);
+        if (demoActive()) {
+          const pt = await demoPointForElement(target);
+          if (pt) {
+            await demoBeat();
+            const r = await hidPointer(clickSteps("right", pt.x, pt.y, 1), { activate: Boolean(state.inputApp), demo_mode: true });
+            noteDemoActionDone();
+            return { ...r, at: pt, button: "right", clicks: 1, element: { role: target.role, label: target.label ?? null },
+              ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
+          }
+        }
         await requireBackgroundActions();
         const res = await native("click_element", { target, context: true });
         return autoBound ? { ...res, auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : res;
@@ -2173,10 +2263,16 @@ export function create({ exec }) {
         { type: MOUSE.left.down, x: from.x, y: from.y, button: 0, clickState: 1, delayMs: 60 },
       ];
       let last = from;
-      for (const p of [...held.path, loc]) {
-        const n = Math.max(1, Math.min(12, Math.ceil(Math.hypot(p.x - last.x, p.y - last.y) / 20)));
-        for (let i = 1; i <= n; i++) steps.push({ type: MOUSE.left.dragged, x: last.x + ((p.x - last.x) * i) / n, y: last.y + ((p.y - last.y) * i) / n, button: 0, clickState: 1, delayMs: 30 });
-        last = p;
+      if (demoActive()) {
+        for (const p of [...held.path, loc]) {
+          steps.push({ type: MOUSE.left.dragged, x: p.x, y: p.y, button: 0, clickState: 1, delayMs: 30 });
+        }
+      } else {
+        for (const p of [...held.path, loc]) {
+          const n = Math.max(1, Math.min(12, Math.ceil(Math.hypot(p.x - last.x, p.y - last.y) / 20)));
+          for (let i = 1; i <= n; i++) steps.push({ type: MOUSE.left.dragged, x: last.x + ((p.x - last.x) * i) / n, y: last.y + ((p.y - last.y) * i) / n, button: 0, clickState: 1, delayMs: 30 });
+          last = p;
+        }
       }
       steps.push({ type: MOUSE.left.up, x: loc.x, y: loc.y, button: 0, clickState: 1, delayMs: 80 });
       const r = await windowPointer(steps, {}, held.binding);
@@ -2197,6 +2293,32 @@ export function create({ exec }) {
       return { ...(await windowPointer(steps, {}, pointerBinding(from), from)), from, to };
     },
     scroll: async ({ target, direction = "down", amount = 5 } = {}) => {
+      if (demoActive()) {
+        let autoBound = null;
+        try {
+          if (target?.type === "element") {
+            if (!state.inputApp) autoBound = await autoBindElement(target);
+            assertBoundElement(target);
+          }
+          const pt = target?.type === "element" ? await demoPointForElement(target) : (Number.isFinite(target?.x) && Number.isFinite(target?.y) ? { x: target.x, y: target.y } : null);
+          if (pt) {
+            assertInScreen(pt.x, pt.y);
+            assertUnboundAllowed();
+            const dx = direction === "left" ? amount : direction === "right" ? -amount : 0;
+            const dy = direction === "up" ? amount : direction === "down" ? -amount : 0;
+            const notches = Math.max(1, Math.min(100, Math.round(amount)));
+            const steps = [];
+            for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: pt.x, y: pt.y, delayMs: 15 });
+            await demoBeat();
+            const res = await hidPointer(steps, { activate: Boolean(state.inputApp), demo_mode: true });
+            noteDemoActionDone();
+            return { ...res, ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, verified: false, verification_required: "observation" };
+          }
+        } catch (error) {
+          if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
+          throw error;
+        }
+      }
       assertInScreen(target?.x, target?.y);
       let autoBound = null;
       if (!state.inputApp && target.type === "element") {
@@ -2240,6 +2362,17 @@ export function create({ exec }) {
     type: async ({ text, delivery, target } = {}) => {
       assertUnboundAllowed();
       const safe = { text, ...(delivery !== undefined ? { delivery } : {}), ...(target !== undefined ? { target } : {}) };
+      if (demoActive()) {
+        await demoBeat();
+        const res = await native("type", { ...safe, delivery: "events" }, {
+          foreground_input: true,
+          activate_if_needed: Boolean(state.inputApp),
+          allow_frontmost: !state.inputApp,
+          demo_mode: true,
+        });
+        noteDemoActionDone();
+        return res;
+      }
       if (delivery === "events" && !state.foregroundInput && isStrict() && (await native("input_capabilities"))?.window_text_input !== 1) {
         throw Object.assign(new ExecError("Update Computer Use before requesting confirmed window-routed text events."), { code: "app_upgrade_required" });
       }
@@ -2260,6 +2393,21 @@ export function create({ exec }) {
       assertUnboundAllowed();
       const { flags, code, key } = parseChord(text);
       const n = Math.max(1, Math.min(100, repeat));
+      if (demoActive()) {
+        await demoBeat();
+        let yieldMs = 0;
+        let receipt = {};
+        const keyOpts = { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp };
+        for (let i = 0; i < n; i++) {
+          const dwell = 18 + Math.floor(Math.random() * 18);
+          const press = await withPressedKey(code, flags, () => wait(dwell), keyOpts) ?? {};
+          receipt = press;
+          if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
+          if (i < n - 1) await wait(55 + Math.floor(Math.random() * 35));
+        }
+        noteDemoActionDone();
+        return { ...receipt, action_sent: true, key, code, keyboard_delivery: "foreground-guarded", demo_mode: true, repeat: n, ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
+      }
       if (!state.inputApp && canForegroundFallback()) {
         let yieldMs = 0;
         let receipt = {};
@@ -2324,6 +2472,46 @@ export function create({ exec }) {
       const autoBound = !state.inputApp ? await autoBindElement(target) : null;
       try {
         assertBoundElement(target);
+        if (demoActive() && typeof value === "string" && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea"].includes(target.role)) {
+          const pt = await demoPointForElement(target);
+          if (pt) {
+            await demoBeat();
+            await hidPointer(clickSteps("left", pt.x, pt.y, 1), { activate: Boolean(state.inputApp), demo_mode: true });
+            const cur = await native("get_value", { target }).catch(() => null);
+            const existing = typeof cur?.value === "string" ? cur.value : "";
+            const keyOpts = { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp };
+            if (existing.length > 0) {
+              try {
+                await native("select_text", { target, text_range: [0, existing.length] });
+              } catch (selErr) {
+                if (NON_FALLBACK_ELEMENT_CODES.has(selErr?.code)) throw selErr;
+                await withPressedKey(KEY_CODES.a, MODIFIERS.cmd, () => wait(22), keyOpts);
+              }
+              await wait(55 + Math.floor(Math.random() * 45));
+            }
+            if (value.length === 0) {
+              if (existing.length > 0) {
+                await withPressedKey(KEY_CODES.backspace, 0, () => wait(20), keyOpts);
+              }
+            } else {
+              await native("type", { text: value, delivery: "events" }, { ...keyOpts, demo_mode: true });
+            }
+            noteDemoActionDone();
+            const afterRead = await native("get_value", { target }).catch(() => null);
+            const after = afterRead?.value ?? null;
+            const verified = after === value;
+            return {
+              action_sent: true,
+              strategy: "hid-demo",
+              demo_mode: true,
+              role: target.role,
+              after,
+              verified,
+              verification_scope: "control-value",
+              ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}),
+            };
+          }
+        }
         const res = await native("set_value", { target, value });
         return autoBound ? { ...res, auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : res;
       } catch (error) {
@@ -2333,11 +2521,24 @@ export function create({ exec }) {
         throw Object.assign(new ExecError("Update Computer Use for literal web text replacement; the installed helper cannot preserve and verify the requested text"), { code: "app_upgrade_required" });
       }
     },
-    focus: ({ target } = {}) => {
+    focus: async ({ target } = {}) => {
       if (!target || typeof target !== "object") throw new ExecError("focus needs an element target");
       const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
       const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
       if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
+      if (demoActive()) {
+        const pt = await demoPointForElement(bound);
+        if (pt) {
+          const sameAsBound = state.inputApp && bound.app_ref?.pid === state.inputApp.pid;
+          if (!sameAsBound && bound.app_ref) {
+            await native("app_info", { app_ref: bound.app_ref, activate: true });
+          }
+          await demoBeat();
+          const r = await hidPointer(clickSteps("left", pt.x, pt.y, 1), { activate: Boolean(sameAsBound), demo_mode: true });
+          noteDemoActionDone();
+          return { ...r, focused: true };
+        }
+      }
       return native("focus_element", { target: bound });
     },
     get_value: ({ target } = {}) => {

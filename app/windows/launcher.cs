@@ -260,6 +260,8 @@ namespace CodewhaleComputerUseApp {
     public bool ReduceMotion = false;
     public bool AutoShowPreview = false;
     public bool ShowMenuBarLabel = true;
+    public bool Unbranded = false;
+    public bool DemoMode = false;
     public List<SessionSummary> Sessions = new List<SessionSummary>();
     public ConsentPromptState Consent = null;
     public string UpdateMessage = null;
@@ -286,6 +288,7 @@ namespace CodewhaleComputerUseApp {
     private bool doubleRipple;
     private bool rightRipple;
     private bool reduceMotion;
+    private bool unbranded;
     private bool active;
 
     public AgentCursorOverlayForm() {
@@ -318,8 +321,9 @@ namespace CodewhaleComputerUseApp {
       Native.ExcludeFromCapture(Handle);
     }
 
-    public void ShowCursorEvent(int x, int y, string kind, bool click, int clicks, int glideMs, bool reduce) {
+    public void ShowCursorEvent(int x, int y, string kind, bool click, int clicks, int glideMs, bool reduce, bool unbrandedMode) {
       reduceMotion = reduce || Native.SystemPrefersReducedMotion();
+      unbranded = unbrandedMode;
       DateTime now = DateTime.UtcNow;
       if (!active || reduceMotion || glideMs <= 0) {
         curX = x;
@@ -404,7 +408,7 @@ namespace CodewhaleComputerUseApp {
             if (rt >= 1.0) {
               hasRipple = false;
             } else {
-              Color baseColor = rightRipple ? Theme.AccentAmber : Theme.AccentCyan;
+              Color baseColor = rightRipple ? Theme.AccentAmber : (unbranded ? Color.FromArgb(230, 236, 244) : Theme.AccentCyan);
               int ra = (int)Math.Round((1.0 - rt) * 210);
               float radius = (float)(8.0 + rt * 28.0);
               using (Pen pen = new Pen(Color.FromArgb(ra, baseColor), 2.4f)) {
@@ -421,12 +425,14 @@ namespace CodewhaleComputerUseApp {
             }
           }
 
-          using (GraphicsPath glowPath = new GraphicsPath()) {
-            glowPath.AddEllipse(TipOffset - 10, TipOffset - 10, 26, 26);
-            using (PathGradientBrush pgb = new PathGradientBrush(glowPath)) {
-              pgb.CenterColor = Color.FromArgb(90, Theme.AccentCyan);
-              pgb.SurroundColors = new Color[] { Color.FromArgb(0, Theme.AccentCyan) };
-              g.FillPath(pgb, glowPath);
+          if (!unbranded) {
+            using (GraphicsPath glowPath = new GraphicsPath()) {
+              glowPath.AddEllipse(TipOffset - 10, TipOffset - 10, 26, 26);
+              using (PathGradientBrush pgb = new PathGradientBrush(glowPath)) {
+                pgb.CenterColor = Color.FromArgb(90, Theme.AccentCyan);
+                pgb.SurroundColors = new Color[] { Color.FromArgb(0, Theme.AccentCyan) };
+                g.FillPath(pgb, glowPath);
+              }
             }
           }
 
@@ -443,7 +449,7 @@ namespace CodewhaleComputerUseApp {
             haloPen.LineJoin = LineJoin.Round;
             g.DrawPolygon(haloPen, arrow);
           }
-          using (SolidBrush fill = new SolidBrush(Theme.AccentCyan)) {
+          using (SolidBrush fill = new SolidBrush(unbranded ? Color.FromArgb(255, 16, 16, 16) : Theme.AccentCyan)) {
             g.FillPolygon(fill, arrow);
           }
           using (Pen outline = new Pen(Color.FromArgb(245, 8, 26, 36), 1.3f)) {
@@ -672,23 +678,23 @@ namespace CodewhaleComputerUseApp {
 
       if (appMode == "paused") {
         statusDot.BackColor = Theme.AccentAmber;
-        titleLabel.Text = "Codewhale CU \u2014 Paused";
+        titleLabel.Text = state.Unbranded ? "Computer Use \u2014 Paused" : "Codewhale CU \u2014 Paused";
         pauseBtn.Text = "Resume";
       } else if (appMode == "stopped") {
         statusDot.BackColor = Theme.AccentCoral;
-        titleLabel.Text = "Codewhale CU \u2014 Stopped";
+        titleLabel.Text = state.Unbranded ? "Computer Use \u2014 Stopped" : "Codewhale CU \u2014 Stopped";
         pauseBtn.Text = "Resume";
       } else if (!String.IsNullOrEmpty(targetName) && active != null && active.Mode == "observing") {
         statusDot.BackColor = Theme.AccentCyan;
-        titleLabel.Text = "Codewhale is observing " + targetName;
+        titleLabel.Text = (state.Unbranded ? "Observing " : "Codewhale is observing ") + targetName;
         pauseBtn.Text = "Pause";
       } else if (!String.IsNullOrEmpty(targetName)) {
         statusDot.BackColor = Theme.AccentCyan;
-        titleLabel.Text = "Codewhale is using " + targetName;
+        titleLabel.Text = (state.Unbranded ? "Using " : "Codewhale is using ") + targetName;
         pauseBtn.Text = "Pause";
       } else {
         statusDot.BackColor = Theme.AccentSeafoam;
-        titleLabel.Text = "Codewhale Computer Use";
+        titleLabel.Text = state.Unbranded ? "Computer Use" : "Codewhale Computer Use";
         pauseBtn.Text = "Pause";
       }
       bool operable = active != null && active.Mode != "observing" && appMode == "ready";
@@ -804,11 +810,11 @@ namespace CodewhaleComputerUseApp {
     private readonly Action<string, bool> onDecision;
     private bool decided;
 
-    public ConsentDialogForm(ConsentPromptState prompt, Action<string, bool> onDecision) {
+    public ConsentDialogForm(ConsentPromptState prompt, bool unbranded, Action<string, bool> onDecision) {
       PromptId = prompt.Id;
       this.onDecision = onDecision;
 
-      Text = "Codewhale Computer Use \u2014 Approval";
+      Text = unbranded ? "Computer Use \u2014 Approval" : "Codewhale Computer Use \u2014 Approval";
       FormBorderStyle = FormBorderStyle.FixedDialog;
       MaximizeBox = false;
       MinimizeBox = false;
@@ -821,7 +827,8 @@ namespace CodewhaleComputerUseApp {
 
       Label head = new Label();
       head.UseMnemonic = false;
-      head.Text = prompt.Headline ?? "Allow Computer Use access?";
+      string rawHead = prompt.Headline ?? "Allow Computer Use access?";
+      head.Text = unbranded ? NeutralizeBrand(rawHead) : rawHead;
       head.Font = new Font("Segoe UI", 11.5f, FontStyle.Bold);
       head.ForeColor = Theme.TextPrimary;
       head.Dock = DockStyle.Top;
@@ -835,7 +842,8 @@ namespace CodewhaleComputerUseApp {
       details.BackColor = Theme.BgSurface;
       details.ForeColor = Theme.TextMuted;
       details.Font = new Font("Segoe UI", 9.5f);
-      details.Text = prompt.Lines != null ? String.Join(Environment.NewLine, prompt.Lines.ToArray()) : "";
+      string rawLines = prompt.Lines != null ? String.Join(Environment.NewLine, prompt.Lines.ToArray()) : "";
+      details.Text = unbranded ? NeutralizeBrand(rawLines) : rawLines;
       details.Dock = DockStyle.Fill;
       details.TabStop = false;
 
@@ -859,6 +867,15 @@ namespace CodewhaleComputerUseApp {
 
       AcceptButton = denyBtn;
       CancelButton = denyBtn;
+    }
+
+    private static string NeutralizeBrand(string text) {
+      if (String.IsNullOrEmpty(text)) return text;
+      string s = text;
+      s = System.Text.RegularExpressions.Regex.Replace(s, "Codewhale Computer Use", "Computer Use", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+      s = System.Text.RegularExpressions.Regex.Replace(s, "Codewhale Desktop", "Desktop", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+      s = System.Text.RegularExpressions.Regex.Replace(s, "Codewhale", "Computer Use", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+      return s;
     }
 
     protected override void OnHandleCreated(EventArgs e) {
@@ -887,6 +904,7 @@ namespace CodewhaleComputerUseApp {
     private readonly Action togglePreview;
     private readonly Action quitApp;
 
+    private readonly Label titleLabel;
     private readonly Label versionLabel;
     private readonly Label statusBadge;
     private readonly Label sessionSummaryLabel;
@@ -903,18 +921,24 @@ namespace CodewhaleComputerUseApp {
     private readonly CheckBox cursorCheck;
     private readonly CheckBox reduceMotionCheck;
     private readonly CheckBox autoPreviewCheck;
+    private readonly CheckBox unbrandedCheck;
+    private readonly CheckBox demoModeCheck;
     private readonly Label updateLabel;
     private readonly Button updateBtn;
+    private readonly Icon brandedIcon;
+    private readonly Icon neutralIcon;
 
     private bool suppressControlEvents;
     private string currentMode = "connecting";
     private string activeSessionId;
     public bool AllowExit;
 
-    public ControlPanelForm(Icon appIcon, Action<Dictionary<string, object>> sendCommand, Action togglePreview, Action quitApp) {
+    public ControlPanelForm(Icon appIcon, Icon neutralAppIcon, Action<Dictionary<string, object>> sendCommand, Action togglePreview, Action quitApp) {
       this.sendCommand = sendCommand;
       this.togglePreview = togglePreview;
       this.quitApp = quitApp;
+      this.brandedIcon = appIcon;
+      this.neutralIcon = neutralAppIcon;
 
       Text = "Codewhale Computer Use";
       if (appIcon != null) Icon = appIcon;
@@ -923,7 +947,7 @@ namespace CodewhaleComputerUseApp {
       StartPosition = FormStartPosition.CenterScreen;
       BackColor = Theme.BgCanvas;
       ForeColor = Theme.TextPrimary;
-      ClientSize = new Size(524, 540);
+      ClientSize = new Size(524, 594);
 
       Panel root = new Panel();
       root.Dock = DockStyle.Fill;
@@ -935,13 +959,13 @@ namespace CodewhaleComputerUseApp {
       header.Height = 56;
       header.BackColor = Color.Transparent;
 
-      Label title = new Label();
-      title.UseMnemonic = false;
-      title.Text = "Codewhale Computer Use";
-      title.Font = new Font("Segoe UI", 13.5f, FontStyle.Bold);
-      title.ForeColor = Theme.TextPrimary;
-      title.Location = new Point(0, 2);
-      title.AutoSize = true;
+      titleLabel = new Label();
+      titleLabel.UseMnemonic = false;
+      titleLabel.Text = "Codewhale Computer Use";
+      titleLabel.Font = new Font("Segoe UI", 13.5f, FontStyle.Bold);
+      titleLabel.ForeColor = Theme.TextPrimary;
+      titleLabel.Location = new Point(0, 2);
+      titleLabel.AutoSize = true;
 
       versionLabel = new Label();
       versionLabel.UseMnemonic = false;
@@ -962,7 +986,7 @@ namespace CodewhaleComputerUseApp {
       statusBadge.Location = new Point(386, 12);
       statusBadge.Anchor = AnchorStyles.Top | AnchorStyles.Right;
 
-      header.Controls.Add(title);
+      header.Controls.Add(titleLabel);
       header.Controls.Add(versionLabel);
       header.Controls.Add(statusBadge);
 
@@ -1031,7 +1055,7 @@ namespace CodewhaleComputerUseApp {
       controlsCard.Controls.Add(sessionSummaryLabel);
       controlsCard.Controls.Add(actionRow);
 
-      Panel settingsCard = MakeCard(254);
+      Panel settingsCard = MakeCard(306);
       Label settingsTitle = MakeSectionTitle("Quick Settings");
       settingsTitle.Location = new Point(14, 10);
 
@@ -1129,6 +1153,24 @@ namespace CodewhaleComputerUseApp {
         });
       };
 
+      unbrandedCheck = MakeCheck("Unbranded mode (hide branding)", 246);
+      unbrandedCheck.CheckedChanged += delegate {
+        if (suppressControlEvents) return;
+        this.sendCommand(new Dictionary<string, object> {
+          { "command", "set_settings" },
+          { "settings", new Dictionary<string, object> { { "unbranded", unbrandedCheck.Checked } } }
+        });
+      };
+
+      demoModeCheck = MakeCheck("Demo mode (human cursor, typing & clean screen)", 272);
+      demoModeCheck.CheckedChanged += delegate {
+        if (suppressControlEvents) return;
+        this.sendCommand(new Dictionary<string, object> {
+          { "command", "set_settings" },
+          { "settings", new Dictionary<string, object> { { "demoMode", demoModeCheck.Checked } } }
+        });
+      };
+
       settingsCard.Controls.Add(settingsTitle);
       settingsCard.Controls.Add(modeLbl);
       settingsCard.Controls.Add(modeCombo);
@@ -1139,6 +1181,8 @@ namespace CodewhaleComputerUseApp {
       settingsCard.Controls.Add(cursorCheck);
       settingsCard.Controls.Add(reduceMotionCheck);
       settingsCard.Controls.Add(autoPreviewCheck);
+      settingsCard.Controls.Add(unbrandedCheck);
+      settingsCard.Controls.Add(demoModeCheck);
 
       errorLabel = new Label();
       errorLabel.UseMnemonic = false;
@@ -1315,9 +1359,16 @@ namespace CodewhaleComputerUseApp {
           ? "Strict: asks for your approval in a native dialog before operating each app."
           : "Standard: starts without prompting per app. Pause or Stop ends access immediately.";
 
+        Text = state.Unbranded ? "Computer Use" : "Codewhale Computer Use";
+        titleLabel.Text = state.Unbranded ? "Computer Use" : "Codewhale Computer Use";
+        Icon desiredIcon = state.Unbranded ? neutralIcon : brandedIcon;
+        if (desiredIcon != null && Icon != desiredIcon) Icon = desiredIcon;
+        cursorCheck.Text = state.Unbranded ? "Show animated agent cursor" : "Show Codewhale cursor overlay";
         cursorCheck.Checked = state.AgentCursor;
         reduceMotionCheck.Checked = state.ReduceMotion;
         autoPreviewCheck.Checked = state.AutoShowPreview;
+        unbrandedCheck.Checked = state.Unbranded;
+        demoModeCheck.Checked = state.DemoMode;
 
         errorLabel.Text = state.Error ?? "";
         if (!String.IsNullOrEmpty(state.UpdateMessage)) {
@@ -1350,8 +1401,11 @@ namespace CodewhaleComputerUseApp {
     private readonly ToolStripMenuItem cursorMenuItem;
     private readonly ToolStripMenuItem reduceMotionMenuItem;
     private readonly ToolStripMenuItem autoPreviewMenuItem;
+    private readonly ToolStripMenuItem unbrandedMenuItem;
+    private readonly ToolStripMenuItem demoModeMenuItem;
 
     private readonly Icon baseIcon;
+    private readonly Icon neutralIcon;
     private Icon currentTrayIcon;
     private string currentBadgeKey;
 
@@ -1381,7 +1435,9 @@ namespace CodewhaleComputerUseApp {
       logFile = Path.Combine(logDir, "app.log");
 
       baseIcon = LoadAppIcon(exeDir);
-      controlPanel = new ControlPanelForm(baseIcon, SendCommand, ToggleFloatingPreview, QuitCleanly);
+      neutralIcon = CreateNeutralIcon();
+      LoadInitialBranding();
+      controlPanel = new ControlPanelForm(baseIcon, neutralIcon, SendCommand, ToggleFloatingPreview, QuitCleanly);
       IntPtr ensuredHandle = controlPanel.Handle;
       if (ensuredHandle == IntPtr.Zero) controlPanel.CreateControl();
       cursorOverlay = new AgentCursorOverlayForm();
@@ -1437,6 +1493,10 @@ namespace CodewhaleComputerUseApp {
       reduceMotionMenuItem.Click += delegate { SetSetting("reduceMotion", !state.ReduceMotion); };
       autoPreviewMenuItem = new ToolStripMenuItem("Auto-show floating mini preview");
       autoPreviewMenuItem.Click += delegate { SetSetting("autoShowPreview", !state.AutoShowPreview); };
+      unbrandedMenuItem = new ToolStripMenuItem("Unbranded mode (hide branding)");
+      unbrandedMenuItem.Click += delegate { SetSetting("unbranded", !state.Unbranded); };
+      demoModeMenuItem = new ToolStripMenuItem("Demo mode (human cursor, typing & clean screen)");
+      demoModeMenuItem.Click += delegate { SetSetting("demoMode", !state.DemoMode); };
 
       quickSettings.DropDownItems.Add(modeWindowItem);
       quickSettings.DropDownItems.Add(modeOffItem);
@@ -1447,6 +1507,8 @@ namespace CodewhaleComputerUseApp {
       quickSettings.DropDownItems.Add(cursorMenuItem);
       quickSettings.DropDownItems.Add(reduceMotionMenuItem);
       quickSettings.DropDownItems.Add(autoPreviewMenuItem);
+      quickSettings.DropDownItems.Add(unbrandedMenuItem);
+      quickSettings.DropDownItems.Add(demoModeMenuItem);
 
       ToolStripMenuItem openPanelItem = new ToolStripMenuItem("Open Control Panel\u2026");
       openPanelItem.Click += delegate { ShowControlPanel(); };
@@ -1475,8 +1537,8 @@ namespace CodewhaleComputerUseApp {
       menu.Items.Add(quitItem);
 
       tray = new NotifyIcon();
-      tray.Icon = baseIcon;
-      tray.Text = "Codewhale Computer Use";
+      tray.Icon = state.Unbranded ? neutralIcon : baseIcon;
+      tray.Text = state.Unbranded ? "Computer Use" : "Codewhale Computer Use";
       tray.ContextMenuStrip = menu;
       tray.Visible = true;
       tray.DoubleClick += delegate { ShowControlPanel(); };
@@ -1484,8 +1546,38 @@ namespace CodewhaleComputerUseApp {
         if (e.Button == MouseButtons.Left) ShowControlPanel();
       };
 
+      controlPanel.ApplyState(state, false);
       StartShowSignalWatcher();
       StartDaemon();
+    }
+
+    private void LoadInitialBranding() {
+      bool demo = false;
+      bool demoExplicit = false;
+      string demoEnv = (Environment.GetEnvironmentVariable("CODEWHALE_CU_DEMO_MODE") ?? "").Trim().ToLowerInvariant();
+      if (demoEnv == "1" || demoEnv == "true") { demo = true; demoExplicit = true; }
+      else if (demoEnv == "0" || demoEnv == "false") { demo = false; demoExplicit = true; }
+      bool unbranded = false;
+      bool unbrandedExplicit = false;
+      string unbEnv = (Environment.GetEnvironmentVariable("CODEWHALE_CU_UNBRANDED") ?? "").Trim().ToLowerInvariant();
+      if (unbEnv == "1" || unbEnv == "true") { unbranded = true; unbrandedExplicit = true; }
+      else if (unbEnv == "0" || unbEnv == "false") { unbranded = false; unbrandedExplicit = true; }
+      try {
+        string stateDir = Environment.GetEnvironmentVariable("CODEWHALE_CU_STATE_DIR");
+        if (String.IsNullOrEmpty(stateDir)) {
+          stateDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codewhale-cu");
+        }
+        string settingsFile = Path.Combine(stateDir, "settings.json");
+        if (File.Exists(settingsFile)) {
+          Dictionary<string, object> parsed = json.DeserializeObject(File.ReadAllText(settingsFile, Encoding.UTF8)) as Dictionary<string, object>;
+          if (parsed != null) {
+            if (!demoExplicit) demo = ReadBool(parsed, "demoMode", false);
+            if (!unbrandedExplicit) unbranded = ReadBool(parsed, "unbranded", false);
+          }
+        }
+      } catch { }
+      state.DemoMode = demo;
+      state.Unbranded = unbrandedExplicit ? unbranded : (unbranded || demo);
     }
 
     private void StartShowSignalWatcher() {
@@ -1538,18 +1630,42 @@ namespace CodewhaleComputerUseApp {
       }
     }
 
+    private static Icon CreateNeutralIcon() {
+      using (Bitmap bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb)) {
+        using (Graphics g = Graphics.FromImage(bmp)) {
+          g.SmoothingMode = SmoothingMode.AntiAlias;
+          g.Clear(Color.Transparent);
+          using (Pen p = new Pen(Color.FromArgb(230, 236, 244), 2.2f)) {
+            g.DrawRectangle(p, 4, 6, 24, 15);
+            g.DrawLine(p, 16, 21, 16, 26);
+            g.DrawLine(p, 10, 26, 22, 26);
+          }
+        }
+        IntPtr h = bmp.GetHicon();
+        try {
+          using (Icon tmp = Icon.FromHandle(h)) {
+            return (Icon)tmp.Clone();
+          }
+        } finally {
+          Native.DestroyIcon(h);
+        }
+      }
+    }
+
     private void UpdateTrayBadge(string key, Color? dotColor) {
-      if (currentBadgeKey == key) return;
-      currentBadgeKey = key;
+      string fullKey = (state.Unbranded ? "u:" : "b:") + key;
+      if (currentBadgeKey == fullKey) return;
+      currentBadgeKey = fullKey;
+      Icon srcIcon = state.Unbranded ? neutralIcon : baseIcon;
       Icon nextIcon;
       if (!dotColor.HasValue) {
-        nextIcon = (Icon)baseIcon.Clone();
+        nextIcon = (Icon)srcIcon.Clone();
       } else {
         using (Bitmap bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb)) {
           using (Graphics g = Graphics.FromImage(bmp)) {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
-            g.DrawIcon(baseIcon, new Rectangle(0, 0, 32, 32));
+            g.DrawIcon(srcIcon, new Rectangle(0, 0, 32, 32));
             using (SolidBrush halo = new SolidBrush(Theme.BgCanvas)) g.FillEllipse(halo, 18, 18, 13, 13);
             using (SolidBrush dot = new SolidBrush(dotColor.Value)) g.FillEllipse(dot, 20, 20, 9, 9);
           }
@@ -1789,7 +1905,7 @@ namespace CodewhaleComputerUseApp {
     }
 
     private void HandleCursorMessage(Dictionary<string, object> c) {
-      if (!state.AgentCursor) {
+      if (!state.AgentCursor || state.DemoMode) {
         cursorOverlay.HideImmediately();
         return;
       }
@@ -1800,7 +1916,7 @@ namespace CodewhaleComputerUseApp {
       int clicks = ReadInt(c, "clicks", click ? 1 : 0);
       int glideMs = ReadInt(c, "glide_ms", 180);
       bool reduce = ReadBool(c, "reduce_motion", false) || state.ReduceMotion;
-      cursorOverlay.ShowCursorEvent(x, y, kind, click, clicks, glideMs, reduce);
+      cursorOverlay.ShowCursorEvent(x, y, kind, click, clicks, glideMs, reduce, state.Unbranded);
       floatingPreview.UpdateCursor(x, y);
     }
 
@@ -1818,9 +1934,13 @@ namespace CodewhaleComputerUseApp {
         state.ReduceMotion = ReadBool(settings, "reduceMotion", state.ReduceMotion);
         state.AutoShowPreview = ReadBool(settings, "autoShowPreview", state.AutoShowPreview);
         state.ShowMenuBarLabel = ReadBool(settings, "showMenuBarLabel", state.ShowMenuBarLabel);
+        state.Unbranded = ReadBool(settings, "unbranded", state.Unbranded);
+        state.DemoMode = ReadBool(settings, "demoMode", state.DemoMode);
       }
+      state.DemoMode = ReadBool(msg, "demoMode", state.DemoMode);
+      state.Unbranded = ReadBool(msg, "unbranded", state.Unbranded || state.DemoMode);
 
-      if (!state.AgentCursor) cursorOverlay.HideImmediately();
+      if (!state.AgentCursor || state.DemoMode) cursorOverlay.HideImmediately();
 
       state.Sessions.Clear();
       object sessObj;
@@ -1884,7 +2004,7 @@ namespace CodewhaleComputerUseApp {
       if (activeConsentDialog != null && !activeConsentDialog.IsDisposed) {
         activeConsentDialog.Close();
       }
-      activeConsentDialog = new ConsentDialogForm(state.Consent, delegate(string id, bool allow) {
+      activeConsentDialog = new ConsentDialogForm(state.Consent, state.Unbranded, delegate(string id, bool allow) {
         SendCommand(new Dictionary<string, object> {
           { "command", "consent_decision" },
           { "consent", id },
@@ -1898,6 +2018,10 @@ namespace CodewhaleComputerUseApp {
 
     private void SyncFloatingPreview() {
       floatingPreview.UpdateState(state);
+      if (state.DemoMode) {
+        if (floatingPreview.Visible) floatingPreview.HidePreview();
+        return;
+      }
       bool hasActiveWindow = state.Mode == "ready" && state.Sessions.Count > 0 && state.Sessions[0].WindowId > 0;
       if (state.AutoShowPreview && hasActiveWindow && !floatingPreview.Visible) {
         floatingPreview.ShowPreview();
@@ -1908,30 +2032,36 @@ namespace CodewhaleComputerUseApp {
 
     private void RefreshUi() {
       SessionSummary active = state.Sessions.Count > 0 ? state.Sessions[0] : null;
+      string brandPrefix = state.Unbranded ? "Computer Use" : "Codewhale Computer Use";
+      string shortBrandPrefix = state.Unbranded ? "Computer Use" : "Codewhale CU";
       string tooltip;
       if (state.Mode == "paused") {
         UpdateTrayBadge("paused", Theme.AccentAmber);
-        tooltip = "Codewhale Computer Use \u2014 Paused";
+        tooltip = brandPrefix + " \u2014 Paused";
         statusMenuItem.Text = "Paused";
       } else if (state.Mode == "stopped") {
         UpdateTrayBadge("stopped", Theme.AccentCoral);
-        tooltip = "Codewhale Computer Use \u2014 Stopped";
+        tooltip = brandPrefix + " \u2014 Stopped";
         statusMenuItem.Text = "Stopped";
       } else if (state.Consent != null) {
         UpdateTrayBadge("consent", Theme.AccentAmber);
-        tooltip = "Codewhale Computer Use \u2014 Approval needed";
+        tooltip = brandPrefix + " \u2014 Approval needed";
         statusMenuItem.Text = "Approval needed";
+      } else if (state.DemoMode) {
+        UpdateTrayBadge("idle", null);
+        tooltip = brandPrefix + " \u2014 Ready";
+        statusMenuItem.Text = active != null ? "Using " + active.TargetName : "Ready · Demo mode";
       } else if (active != null && active.Mode == "observing") {
         UpdateTrayBadge("active", Theme.AccentCyan);
-        tooltip = "Codewhale CU \u2014 Observing " + active.TargetName;
+        tooltip = shortBrandPrefix + " \u2014 Observing " + active.TargetName;
         statusMenuItem.Text = "Observing " + active.TargetName;
       } else if (active != null) {
         UpdateTrayBadge("active", Theme.AccentCyan);
-        tooltip = "Codewhale CU \u2014 Using " + active.TargetName;
+        tooltip = shortBrandPrefix + " \u2014 Using " + active.TargetName;
         statusMenuItem.Text = "Using " + active.TargetName;
       } else {
         UpdateTrayBadge("idle", null);
-        tooltip = "Codewhale Computer Use \u2014 Ready";
+        tooltip = brandPrefix + " \u2014 Ready";
         statusMenuItem.Text = "Ready";
       }
       tray.Text = tooltip.Length > 63 ? tooltip.Substring(0, 62) + "\u2026" : tooltip;
@@ -1949,9 +2079,12 @@ namespace CodewhaleComputerUseApp {
       modeOffItem.Checked = state.ContainerMode == "off";
       approvalStandardItem.Checked = state.Approval != "strict";
       approvalStrictItem.Checked = state.Approval == "strict";
+      cursorMenuItem.Text = state.Unbranded ? "Show agent cursor" : "Show Codewhale cursor";
       cursorMenuItem.Checked = state.AgentCursor;
       reduceMotionMenuItem.Checked = state.ReduceMotion;
       autoPreviewMenuItem.Checked = state.AutoShowPreview;
+      unbrandedMenuItem.Checked = state.Unbranded;
+      demoModeMenuItem.Checked = state.DemoMode;
 
       controlPanel.ApplyState(state, floatingPreview.Visible);
     }
@@ -1990,6 +2123,7 @@ namespace CodewhaleComputerUseApp {
       try { tray.Visible = false; tray.Dispose(); } catch { }
       try { if (currentTrayIcon != null) currentTrayIcon.Dispose(); } catch { }
       try { if (baseIcon != null) baseIcon.Dispose(); } catch { }
+      try { if (neutralIcon != null) neutralIcon.Dispose(); } catch { }
       ExitThread();
     }
 

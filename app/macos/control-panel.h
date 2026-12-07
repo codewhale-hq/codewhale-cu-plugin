@@ -104,6 +104,49 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   id name=w[(id)kCGWindowName];
   return [name isKindOfClass:NSString.class] && [name isEqual:@"Window"];
 }
+static BOOL cuInitialDemoModeSetting(void) {
+  NSString *env=NSProcessInfo.processInfo.environment[@"CODEWHALE_CU_DEMO_MODE"];
+  if(env.length) {
+    NSString *lower=[[env stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    if([lower isEqualToString:@"1"] || [lower isEqualToString:@"true"]) return YES;
+    if([lower isEqualToString:@"0"] || [lower isEqualToString:@"false"]) return NO;
+  }
+  NSString *dir=NSProcessInfo.processInfo.environment[@"CODEWHALE_CU_STATE_DIR"];
+  if(!dir.length) dir=[NSHomeDirectory() stringByAppendingPathComponent:@".codewhale-cu"];
+  NSData *data=[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"settings.json"]];
+  if(!data) return NO;
+  NSDictionary *parsed=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  return [parsed isKindOfClass:NSDictionary.class] && cuNumberBool(parsed[@"demoMode"]);
+}
+static BOOL cuInitialUnbrandedSetting(void) {
+  NSString *env=NSProcessInfo.processInfo.environment[@"CODEWHALE_CU_UNBRANDED"];
+  if(env.length) {
+    NSString *lower=[[env stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    if([lower isEqualToString:@"1"] || [lower isEqualToString:@"true"]) return YES;
+    if([lower isEqualToString:@"0"] || [lower isEqualToString:@"false"]) return NO;
+  }
+  if(cuInitialDemoModeSetting()) return YES;
+  NSString *dir=NSProcessInfo.processInfo.environment[@"CODEWHALE_CU_STATE_DIR"];
+  if(!dir.length) dir=[NSHomeDirectory() stringByAppendingPathComponent:@".codewhale-cu"];
+  NSData *data=[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"settings.json"]];
+  if(!data) return NO;
+  NSDictionary *parsed=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  return [parsed isKindOfClass:NSDictionary.class] && cuNumberBool(parsed[@"unbranded"]);
+}
+static BOOL cuStateDemoMode(NSDictionary *state) {
+  if(![state isKindOfClass:NSDictionary.class]) return cuInitialDemoModeSetting();
+  if([state[@"demoMode"] isKindOfClass:NSNumber.class]) return [state[@"demoMode"] boolValue];
+  NSDictionary *settings=[state[@"settings"] isKindOfClass:NSDictionary.class]?state[@"settings"]:nil;
+  if(settings && [settings[@"demoMode"] isKindOfClass:NSNumber.class]) return [settings[@"demoMode"] boolValue];
+  return NO;
+}
+static BOOL cuStateUnbranded(NSDictionary *state) {
+  if(![state isKindOfClass:NSDictionary.class]) return cuInitialUnbrandedSetting();
+  if([state[@"unbranded"] isKindOfClass:NSNumber.class]) return [state[@"unbranded"] boolValue];
+  NSDictionary *settings=[state[@"settings"] isKindOfClass:NSDictionary.class]?state[@"settings"]:nil;
+  if(settings && [settings[@"unbranded"] isKindOfClass:NSNumber.class]) return [settings[@"unbranded"] boolValue];
+  return cuStateDemoMode(state);
+}
 
 #include "host-trust.h"
 #include "consent-panel.h"
@@ -170,6 +213,8 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 @property(retain) NSMenuItem *agentCursorItem;
 @property(retain) NSMenuItem *reduceMotionItem;
 @property(retain) NSMenuItem *autoPreviewItem;
+@property(retain) NSMenuItem *unbrandedItem;
+@property(retain) NSMenuItem *demoModeItem;
 @property(retain) NSPopUpButton *modePopup;
 @property(retain) NSTextField *modeDetail;
 @property(retain) NSPopUpButton *approvalPopup;
@@ -178,10 +223,19 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 @property(retain) NSButton *agentCursorCheck;
 @property(retain) NSButton *reduceMotionCheck;
 @property(retain) NSButton *autoPreviewCheck;
+@property(retain) NSButton *unbrandedCheck;
+@property(retain) NSButton *demoModeCheck;
+@property(retain) NSImageView *headerIconView;
+@property(retain) NSTextField *bylineLabel;
+@property(retain) NSButton *helpButton;
 @property(retain) LAContext *approvalAuthContext;
 @property(copy) NSString *activeSessionId;
 @property(assign) BOOL agentCursorEnabled;
 @property(assign) BOOL reduceMotionEnabled;
+@property(assign) BOOL unbrandedEnabled;
+@property(assign) BOOL demoModeEnabled;
+@property(copy) void (^onBrandingChange)(BOOL unbranded);
+@property(copy) void (^onDemoModeChange)(BOOL demoMode);
 @property(retain) NSDictionary *state;
 @property(retain) NSDictionary *renderedState;
 @property(retain) NSStackView *setupSection;
@@ -212,10 +266,10 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 - (void)updateStatusBarWithMode:(NSString *)mode ready:(BOOL)ready pending:(BOOL)pending setupRequired:(BOOL)setupRequired waiting:(BOOL)waiting running:(BOOL)running foreground:(BOOL)foreground observing:(BOOL)observing activeAppName:(NSString *)activeAppName sessionCount:(NSUInteger)sessionCount showLabel:(BOOL)showLabel {
   NSStatusBarButton *btn=self.item.button;
   if(!btn) return;
-  if(ready && !pending && !setupRequired && !waiting && sessionCount==0) {
+  if(ready && !pending && !setupRequired && !waiting && (sessionCount==0 || self.demoModeEnabled)) {
     btn.attributedTitle=[[[NSAttributedString alloc] initWithString:@""] autorelease];
     btn.imagePosition=NSImageOnly;
-    btn.accessibilityLabel=@"Codewhale Computer Use, Ready";
+    btn.accessibilityLabel=self.unbrandedEnabled?@"Computer Use, Ready":@"Codewhale Computer Use, Ready";
     return;
   }
   NSColor *dotColor=[self statusDotColorWithR:0x6A g:0xD0 b:0xB0];
@@ -258,7 +312,71 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   }
   btn.attributedTitle=attr;
   btn.imagePosition=NSImageLeft;
-  btn.accessibilityLabel=[NSString stringWithFormat:@"Codewhale Computer Use, %@",shortText.length?shortText:@"Active"];
+  btn.accessibilityLabel=[NSString stringWithFormat:@"%@, %@",self.unbrandedEnabled?@"Computer Use":@"Codewhale Computer Use",shortText.length?shortText:@"Active"];
+}
+- (NSImage *)menuBarImageForUnbranded:(BOOL)unbranded {
+  NSImage *mark=nil;
+  if(unbranded) {
+    mark=[NSImage imageWithSystemSymbolName:@"desktopcomputer" accessibilityDescription:@"Computer Use"];
+    if(!mark) mark=[NSImage imageWithSystemSymbolName:@"cursorarrow.rays" accessibilityDescription:@"Computer Use"];
+    if(!mark) mark=[NSImage imageWithSystemSymbolName:@"cursorarrow" accessibilityDescription:@"Computer Use"];
+    if(mark) {
+      NSImageSymbolConfiguration *cfg=[NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightRegular];
+      NSImage *configured=[mark imageWithSymbolConfiguration:cfg];
+      if(configured) mark=configured;
+      mark.template=YES;
+    }
+  } else {
+    NSString *iconPath=[NSBundle.mainBundle pathForResource:@"MenuBarIcon" ofType:@"png"];
+    if(iconPath.length) mark=[[[NSImage alloc] initWithContentsOfFile:iconPath] autorelease];
+    if(!mark) mark=[NSImage imageWithSystemSymbolName:@"cursorarrow" accessibilityDescription:@"Computer Use"];
+    mark.size=NSMakeSize(18,18);
+    mark.template=YES;
+  }
+  return mark;
+}
+- (NSImage *)panelHeaderImageForUnbranded:(BOOL)unbranded {
+  if(unbranded) {
+    NSImage *sym=[NSImage imageWithSystemSymbolName:@"desktopcomputer" accessibilityDescription:@"Computer Use"];
+    if(!sym) sym=[NSImage imageWithSystemSymbolName:@"macwindow" accessibilityDescription:@"Computer Use"];
+    if(sym) {
+      NSImageSymbolConfiguration *cfg=[NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightMedium];
+      NSImage *configured=[sym imageWithSymbolConfiguration:cfg];
+      if(configured) sym=configured;
+      return sym;
+    }
+  }
+  NSString *appIconPath=[NSBundle.mainBundle pathForResource:@"AppIcon" ofType:@"icns"];
+  NSImage *appIcon=appIconPath.length?[[[NSImage alloc] initWithContentsOfFile:appIconPath] autorelease]:nil;
+  return appIcon?:[NSImage imageNamed:NSImageNameApplicationIcon];
+}
+- (void)applyBranding:(BOOL)unbranded {
+  self.unbrandedEnabled=unbranded;
+  if(self.item.button) {
+    self.item.button.image=[self menuBarImageForUnbranded:unbranded];
+  }
+  if(self.agentCursorItem) {
+    self.agentCursorItem.title=unbranded?@"Show agent cursor":@"Show Codewhale cursor";
+  }
+  if(self.agentCursorCheck) {
+    self.agentCursorCheck.title=unbranded?@"Show animated agent cursor":@"Show animated Codewhale cursor";
+  }
+  if(self.headerIconView) {
+    self.headerIconView.image=[self panelHeaderImageForUnbranded:unbranded];
+  }
+  if(self.bylineLabel) {
+    self.bylineLabel.hidden=unbranded;
+  }
+  if(self.helpButton) {
+    self.helpButton.hidden=unbranded;
+    self.helpButton.enabled=!unbranded;
+  }
+  if(self.consent) {
+    self.consent.unbranded=unbranded;
+  }
+  if(self.onBrandingChange) {
+    self.onBrandingChange(unbranded);
+  }
 }
 - (NSString *)modeDescriptionFor:(NSString *)cmode {
   if([cmode isEqual:@"virtual"]) return @"Parks windows on a virtual monitor. Automatically falls back to Background Window on mirrored displays.";
@@ -287,12 +405,12 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 - (void)start {
   self.agentCursorEnabled=YES;
   self.reduceMotionEnabled=NO;
+  self.demoModeEnabled=cuInitialDemoModeSetting();
+  self.unbrandedEnabled=cuInitialUnbrandedSetting();
   self.item=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-  NSImage *mark=[[[NSImage alloc] initWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"MenuBarIcon" ofType:@"png"]] autorelease];
-  if(!mark) mark=[NSImage imageWithSystemSymbolName:@"cursorarrow" accessibilityDescription:@"Computer Use"];
-  mark.size=NSMakeSize(18,18); mark.template=YES; self.item.button.image=mark;
+  self.item.button.image=[self menuBarImageForUnbranded:self.unbrandedEnabled];
   self.item.button.imagePosition=NSImageOnly;
-  self.item.button.accessibilityLabel=@"Codewhale Computer Use";
+  self.item.button.accessibilityLabel=self.unbrandedEnabled?@"Computer Use":@"Codewhale Computer Use";
   NSMenu *menu=[[NSMenu new] autorelease];
   menu.autoenablesItems=NO;
   self.statusHeaderItem=[menu addItemWithTitle:@"Connecting…" action:nil keyEquivalent:@""];
@@ -319,12 +437,16 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   modeMenuRoot.submenu=modeSubmenu;
   self.menuBarLabelItem=[menu addItemWithTitle:@"Show active app in menu bar" action:@selector(toggleMenuBarLabel:) keyEquivalent:@""];
   self.menuBarLabelItem.target=self; self.menuBarLabelItem.state=NSControlStateValueOn;
-  self.agentCursorItem=[menu addItemWithTitle:@"Show Codewhale cursor" action:@selector(toggleAgentCursor:) keyEquivalent:@""];
+  self.agentCursorItem=[menu addItemWithTitle:self.unbrandedEnabled?@"Show agent cursor":@"Show Codewhale cursor" action:@selector(toggleAgentCursor:) keyEquivalent:@""];
   self.agentCursorItem.target=self; self.agentCursorItem.state=NSControlStateValueOn;
   self.reduceMotionItem=[menu addItemWithTitle:@"Hold still (reduce motion)" action:@selector(toggleReduceMotion:) keyEquivalent:@""];
   self.reduceMotionItem.target=self;
   self.autoPreviewItem=[menu addItemWithTitle:@"Auto-show floating mini preview" action:@selector(toggleAutoPreview:) keyEquivalent:@""];
   self.autoPreviewItem.target=self;
+  self.unbrandedItem=[menu addItemWithTitle:@"Unbranded mode (hide branding)" action:@selector(toggleUnbranded:) keyEquivalent:@""];
+  self.unbrandedItem.target=self; self.unbrandedItem.state=self.unbrandedEnabled?NSControlStateValueOn:NSControlStateValueOff;
+  self.demoModeItem=[menu addItemWithTitle:@"Demo mode (human cursor, typing & clean screen)" action:@selector(toggleDemoMode:) keyEquivalent:@""];
+  self.demoModeItem.target=self; self.demoModeItem.state=self.demoModeEnabled?NSControlStateValueOn:NSControlStateValueOff;
   [menu addItem:NSMenuItem.separatorItem];
   NSMenuItem *show=[menu addItemWithTitle:@"Settings & Permissions…" action:@selector(show:) keyEquivalent:@","]; show.target=self;
   NSMenuItem *quit=[menu addItemWithTitle:@"Quit Computer Use" action:@selector(terminate:) keyEquivalent:@"q"]; quit.target=NSApp;
@@ -342,6 +464,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
     dispatch_source_set_cancel_handler(cuControlWriter,^{ if(--cuControlOpenSources==0) close(fd); });
   }
   self.consent=[[CUConsentPanel new] autorelease];
+  self.consent.unbranded=self.unbrandedEnabled;
   self.sessionPill=[[CUSessionPillController new] autorelease];
   if(@available(macOS 14.0, *)) {
     CUContainerPreviewController *cp=[[CUContainerPreviewController new] autorelease];
@@ -357,12 +480,15 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.window=[[[CUControlWindow alloc] initWithContentRect:NSMakeRect(0,0,480,260) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO] autorelease];
   self.window.title=@"Computer Use"; self.window.releasedWhenClosed=NO; self.window.delegate=self;
   self.window.collectionBehavior=NSWindowCollectionBehaviorMoveToActiveSpace;
-  NSImage *appIcon=[[[NSImage alloc] initWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"AppIcon" ofType:@"icns"]] autorelease];
-  if(!appIcon) appIcon=[NSImage imageNamed:NSImageNameApplicationIcon];
-  NSImageView *icon=[NSImageView imageViewWithImage:appIcon];
+  NSImageView *icon=[NSImageView imageViewWithImage:[self panelHeaderImageForUnbranded:self.unbrandedEnabled]];
+  self.headerIconView=icon;
   [icon.widthAnchor constraintEqualToConstant:32].active=YES; [icon.heightAnchor constraintEqualToConstant:32].active=YES;
   NSTextField *byline=cuLabel(@"By Codewhale",12,NSFontWeightRegular); byline.textColor=NSColor.secondaryLabelColor;
-  NSStackView *head=cuStack(@[icon,cuStack(@[cuLabel(@"Computer Use",20,NSFontWeightSemibold),byline],NSUserInterfaceLayoutOrientationVertical,3)],NSUserInterfaceLayoutOrientationHorizontal,14);
+  self.bylineLabel=byline;
+  byline.hidden=self.unbrandedEnabled;
+  NSStackView *headText=cuStack(@[cuLabel(@"Computer Use",20,NSFontWeightSemibold),byline],NSUserInterfaceLayoutOrientationVertical,3);
+  headText.detachesHiddenViews=YES;
+  NSStackView *head=cuStack(@[icon,headText],NSUserInterfaceLayoutOrientationHorizontal,14);
 
   NSTextField *access; NSButton *accessButton;
   NSView *ax=[self permissionRow:@"Accessibility" detail:@"Lets your agent read app controls and interact with them." status:&access button:&accessButton action:@selector(openAccessibility:)]; self.accessStatus=access; self.accessButton=accessButton;
@@ -373,7 +499,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.checkResult.textColor=NSColor.secondaryLabelColor;
   self.setupSection=cuStack(@[cuLabel(@"Mac permissions",15,NSFontWeightSemibold),ax,sc],NSUserInterfaceLayoutOrientationVertical,14);
   self.activity=cuLabel(@"Connecting to helper…",15,NSFontWeightSemibold);
-  self.targets=cuLabel(@"Ask Codewhale to work in an app to begin.",13,NSFontWeightRegular); self.targets.textColor=NSColor.secondaryLabelColor;
+  self.targets=cuLabel(self.unbrandedEnabled?@"Ask an agent to work in an app to begin.":@"Ask Codewhale to work in an app to begin.",13,NSFontWeightRegular); self.targets.textColor=NSColor.secondaryLabelColor;
   self.focusButton=cuButton(@"Focus app",self,@selector(focusActiveApp:)); self.focusButton.hidden=YES;
   self.pauseButton=cuButton(@"Pause",self,@selector(pause:)); self.stopButton=cuButton(@"Stop computer use",self,@selector(stop:));
   self.stopButton.hasDestructiveAction=YES;
@@ -404,11 +530,15 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 
   self.menuBarLabelCheck=[NSButton checkboxWithTitle:@"Show active app name in the top menu bar" target:self action:@selector(toggleMenuBarLabel:)];
   self.menuBarLabelCheck.state=NSControlStateValueOn;
-  self.agentCursorCheck=[NSButton checkboxWithTitle:@"Show animated Codewhale cursor" target:self action:@selector(toggleAgentCursor:)];
+  self.agentCursorCheck=[NSButton checkboxWithTitle:self.unbrandedEnabled?@"Show animated agent cursor":@"Show animated Codewhale cursor" target:self action:@selector(toggleAgentCursor:)];
   self.agentCursorCheck.state=NSControlStateValueOn;
   self.reduceMotionCheck=[NSButton checkboxWithTitle:@"Hold still (reduce cursor and preview motion)" target:self action:@selector(toggleReduceMotion:)];
   self.autoPreviewCheck=[NSButton checkboxWithTitle:@"Auto-show floating mini preview when active" target:self action:@selector(toggleAutoPreview:)];
-  self.prefsSection=cuStack(@[cuSeparator(),cuLabel(@"Quick preferences",15,NSFontWeightSemibold),modeRow,self.modeDetail,approvalRow,self.approvalDetail,self.menuBarLabelCheck,self.agentCursorCheck,self.reduceMotionCheck,self.autoPreviewCheck],NSUserInterfaceLayoutOrientationVertical,10);
+  self.unbrandedCheck=[NSButton checkboxWithTitle:@"Unbranded mode (hide branding)" target:self action:@selector(toggleUnbranded:)];
+  self.unbrandedCheck.state=self.unbrandedEnabled?NSControlStateValueOn:NSControlStateValueOff;
+  self.demoModeCheck=[NSButton checkboxWithTitle:@"Demo mode (human cursor, typing & clean screen)" target:self action:@selector(toggleDemoMode:)];
+  self.demoModeCheck.state=self.demoModeEnabled?NSControlStateValueOn:NSControlStateValueOff;
+  self.prefsSection=cuStack(@[cuSeparator(),cuLabel(@"Quick preferences",15,NSFontWeightSemibold),modeRow,self.modeDetail,approvalRow,self.approvalDetail,self.menuBarLabelCheck,self.agentCursorCheck,self.reduceMotionCheck,self.autoPreviewCheck,self.unbrandedCheck,self.demoModeCheck],NSUserInterfaceLayoutOrientationVertical,10);
 
   self.hostRows=cuStack(@[],NSUserInterfaceLayoutOrientationVertical,12); self.hostRows.translatesAutoresizingMaskIntoConstraints=YES;
   NSScrollView *hostsScroll=[[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,432,40)] autorelease];
@@ -423,8 +553,13 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   NSStackView *hosts=cuStack(@[cuLabel(@"Trusted hosts",15,NSFontWeightSemibold),trustDetail,hostsScroll,self.historyButton],NSUserInterfaceLayoutOrientationVertical,10);
   NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]?:@"";
   NSTextField *versionLabel=cuLabel([@"Version " stringByAppendingString:version],11,NSFontWeightRegular); versionLabel.textColor=NSColor.secondaryLabelColor;
-  NSButton *help=cuButton(@"Help",self,@selector(help:)); self.updateButton=cuButton(@"Check for updates…",self,@selector(updates:));
+  NSButton *help=cuButton(@"Help",self,@selector(help:));
+  self.helpButton=help;
+  help.hidden=self.unbrandedEnabled;
+  help.enabled=!self.unbrandedEnabled;
+  self.updateButton=cuButton(@"Check for updates…",self,@selector(updates:));
   NSStackView *footer=cuStack(@[versionLabel,help,self.updateButton],NSUserInterfaceLayoutOrientationHorizontal,12);
+  footer.detachesHiddenViews=YES;
   self.updateStatus=cuLabel(@"",12,NSFontWeightRegular); self.updateStatus.textColor=NSColor.secondaryLabelColor;
   NSStackView *updates=cuStack(@[footer,self.updateStatus],NSUserInterfaceLayoutOrientationVertical,8);
   self.settingsSection=cuStack(@[cuSeparator(),hosts,cuSeparator(),self.checkButton,self.checkResult,updates],NSUserInterfaceLayoutOrientationVertical,14);
@@ -499,6 +634,14 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   BOOL cur=settings[@"autoShowPreview"]?cuNumberBool(settings[@"autoShowPreview"]):NO;
   [self sendSettingPatch:@{@"autoShowPreview":@(!cur)}];
 }
+- (void)toggleUnbranded:(id)sender {
+  BOOL cur=self.state?cuStateUnbranded(self.state):self.unbrandedEnabled;
+  [self sendSettingPatch:@{@"unbranded":@(!cur)}];
+}
+- (void)toggleDemoMode:(id)sender {
+  BOOL cur=self.state?cuStateDemoMode(self.state):self.demoModeEnabled;
+  [self sendSettingPatch:@{@"demoMode":@(!cur)}];
+}
 - (void)selectApprovalPopup:(NSPopUpButton *)sender {
   NSString *current=[self.state[@"approval"] isKindOfClass:NSString.class]?self.state[@"approval"]:@"standard";
   NSString *wanted=sender.indexOfSelectedItem==1?@"strict":@"standard";
@@ -544,7 +687,10 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 }
 - (void)stop:(id)sender { [self.trustAuthContext invalidate]; self.trustAuthContext=nil; [self.approvalAuthContext invalidate]; self.approvalAuthContext=nil; cuSend(@"stop"); }
 - (void)check:(id)sender { self.checkResult.stringValue=@"Checking the practice window…"; cuSend(@"check"); }
-- (void)help:(id)sender { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/codewhale-hq/codewhale-cu-plugin/blob/main/docs/TROUBLESHOOTING.md"]]; }
+- (void)help:(id)sender {
+  if(self.unbrandedEnabled) return;
+  [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/codewhale-hq/codewhale-cu-plugin/blob/main/docs/TROUBLESHOOTING.md"]];
+}
 - (void)updates:(id)sender {
   if([self.state[@"update"] isKindOfClass:NSDictionary.class] && cuNumberBool(self.state[@"update"][@"available"])) cuSend(@"install_update");
   else cuSend(@"updates");
@@ -553,7 +699,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   NSDictionary *snapshot=cuTrustSnapshot();
   BOOL showHistory=self.historyButton.state==NSControlStateValueOn;
   NSArray *records=[(cuHostTrustRecords?:@[]) filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *record, NSDictionary *bindings) { return showHistory || [record[@"decision"] isEqual:@"allow"]; }]];
-  NSDictionary *viewState=@{@"snapshot":snapshot,@"records":records,@"authenticating":@(self.trustAuthContext!=nil),@"actionError":self.trustActionError?:@"",@"connected":@(cuControlFD>=0)};
+  NSDictionary *viewState=@{@"snapshot":snapshot,@"records":records,@"authenticating":@(self.trustAuthContext!=nil),@"actionError":self.trustActionError?:@"",@"connected":@(cuControlFD>=0),@"unbranded":@(self.unbrandedEnabled)};
   if([self.renderedHosts isEqual:viewState]) return;
   BOOL recordsChanged=![self.renderedHosts[@"records"] isEqual:records];
   self.renderedHosts=viewState;
@@ -572,19 +718,20 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
     for(NSDictionary *other in records) if([other[@"label"] isEqual:record[@"label"]]) matches++;
     if(matches>1) detail=[detail stringByAppendingFormat:@" · ID %@",[key substringWithRange:NSMakeRange(44,12)]];
     NSTextField *description=cuLabel(detail,11,NSFontWeightRegular); description.textColor=NSColor.secondaryLabelColor; description.toolTip=[@"Connection identity: " stringByAppendingString:key];
-    NSStackView *text=cuStack(@[cuLabel(record[@"label"],13,NSFontWeightMedium),description],NSUserInterfaceLayoutOrientationVertical,3);
+    NSString *displayLabel=cuConsentNeutralize(record[@"label"], self.unbrandedEnabled);
+    NSStackView *text=cuStack(@[cuLabel(displayLabel,13,NSFontWeightMedium),description],NSUserInterfaceLayoutOrientationVertical,3);
     [text.widthAnchor constraintEqualToConstant:360].active=YES;
     for(NSView *label in text.arrangedSubviews) [label.widthAnchor constraintEqualToAnchor:text.widthAnchor].active=YES;
     NSSwitch *button=[[NSSwitch new] autorelease]; button.target=self; button.action=@selector(toggleHost:);
     button.identifier=key; button.state=revoked?NSControlStateValueOff:NSControlStateValueOn;
     button.enabled=!snapshot[@"error"] && (self.trustAuthContext==nil || !revoked) && cuControlFD>=0;
-    button.accessibilityLabel=[NSString stringWithFormat:@"Allow %@ to use this Mac",record[@"label"]];
+    button.accessibilityLabel=[NSString stringWithFormat:@"Allow %@ to use this Mac",displayLabel];
     button.toolTip=revoked?@"Turn on access with Touch ID or your Mac password.":@"Turn off this host’s access immediately.";
     NSStackView *row=cuStack(@[text,button],NSUserInterfaceLayoutOrientationHorizontal,8); [row.widthAnchor constraintEqualToConstant:412].active=YES;
     if(!revoked && [record[@"exclusions"] count]) {
       NSButton *all=cuButton(@"Remove app restrictions…",self,@selector(allowHost:)); all.identifier=key; all.tag=1; all.enabled=self.trustAuthContext==nil && !snapshot[@"error"] && cuControlFD>=0;
       all.toolTip=@"Remove this host’s saved app and foreground exclusions after Touch ID or your Mac password.";
-      all.accessibilityLabel=[NSString stringWithFormat:@"Allow all apps for %@, key %@, removing app and foreground exclusions",record[@"label"],[key substringWithRange:NSMakeRange(44,12)]];
+      all.accessibilityLabel=[NSString stringWithFormat:@"Allow all apps for %@, key %@, removing app and foreground exclusions",displayLabel,[key substringWithRange:NSMakeRange(44,12)]];
       [self.hostRows addArrangedSubview:cuStack(@[row,all],NSUserInterfaceLayoutOrientationVertical,6)];
     } else [self.hostRows addArrangedSubview:row];
   }
@@ -632,6 +779,13 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   }];
 }
 - (void)syncContainerUI {
+  if(self.demoModeEnabled) {
+    if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.containerPreview invalidate];
+    self.containerItem.enabled=NO;
+    self.containerItem.title=@"Show mini preview";
+    [self.sessionPill invalidate];
+    return;
+  }
   BOOL suppressPill=NO;
   if(@available(macOS 14.0, *)) {
     CUContainerPreviewController *cp=(CUContainerPreviewController *)self.containerPreview;
@@ -659,17 +813,32 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
 }
 - (void)render:(NSDictionary *)state {
   self.state=state;
+  BOOL nextDemoMode=cuStateDemoMode(state);
+  BOOL demoChanged=(self.demoModeEnabled!=nextDemoMode);
+  self.demoModeEnabled=nextDemoMode;
+  BOOL nextUnbranded=cuStateUnbranded(state);
+  self.consent.unbranded=nextUnbranded;
   [self.consent handle:state[@"consent"]];
-  BOOL suppressPill=NO;
-  if(@available(macOS 14.0, *)) {
-    CUContainerPreviewController *cp=(CUContainerPreviewController *)self.containerPreview;
-    BOOL handling=[cp updateWithState:state];
-    suppressPill=handling || (cp!=nil && cp.isActiveSession);
-    self.containerItem.enabled=cp!=nil && cp.isActiveSession;
-    self.containerItem.title=(cp!=nil && cp.isPanelVisible)?@"Hide mini preview":@"Show mini preview";
+  if(nextDemoMode) {
+    if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.containerPreview invalidate];
+    self.containerItem.enabled=NO;
+    self.containerItem.title=@"Show mini preview";
+    [self.sessionPill invalidate];
+  } else {
+    BOOL suppressPill=NO;
+    if(@available(macOS 14.0, *)) {
+      CUContainerPreviewController *cp=(CUContainerPreviewController *)self.containerPreview;
+      BOOL handling=[cp updateWithState:state];
+      suppressPill=handling || (cp!=nil && cp.isActiveSession);
+      self.containerItem.enabled=cp!=nil && cp.isActiveSession;
+      self.containerItem.title=(cp!=nil && cp.isPanelVisible)?@"Hide mini preview":@"Show mini preview";
+    }
+    if(suppressPill) [self.sessionPill invalidate];
+    else [self.sessionPill updateWithState:state controlTarget:self];
   }
-  if(suppressPill) [self.sessionPill invalidate];
-  else [self.sessionPill updateWithState:state controlTarget:self];
+  if(demoChanged && self.onDemoModeChange) {
+    self.onDemoModeChange(nextDemoMode);
+  }
   [self renderHosts];
   BOOL ax=AXIsProcessTrusted(), sc=CGPreflightScreenCaptureAccess();
   NSDictionary *uiKey=@{@"state":state?:@{},@"ax":@(ax),@"sc":@(sc),@"visible":@(self.window.isVisible),@"approvalAuth":@(self.approvalAuthContext!=nil)};
@@ -683,8 +852,16 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   BOOL agentCursor=settings[@"agentCursor"]?cuNumberBool(settings[@"agentCursor"]):YES;
   BOOL reduceMotion=settings[@"reduceMotion"]?cuNumberBool(settings[@"reduceMotion"]):NO;
   BOOL autoShowPreview=settings[@"autoShowPreview"]?cuNumberBool(settings[@"autoShowPreview"]):NO;
-  self.agentCursorEnabled=agentCursor;
+  BOOL unbranded=cuStateUnbranded(state);
+  BOOL brandingChanged=(self.unbrandedEnabled!=unbranded);
+  BOOL demoMode=cuStateDemoMode(state);
+  self.agentCursorEnabled=agentCursor && !demoMode;
   self.reduceMotionEnabled=reduceMotion;
+  self.demoModeEnabled=demoMode;
+  if(brandingChanged) {
+    [self applyBranding:unbranded];
+    [self renderHosts];
+  }
   self.modeWindowItem.state=[cmode isEqual:@"window"]?NSControlStateValueOn:NSControlStateValueOff;
   self.modeVirtualItem.state=[cmode isEqual:@"virtual"]?NSControlStateValueOn:NSControlStateValueOff;
   self.modeOffItem.state=[cmode isEqual:@"off"]?NSControlStateValueOn:NSControlStateValueOff;
@@ -692,6 +869,8 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.agentCursorItem.state=agentCursor?NSControlStateValueOn:NSControlStateValueOff;
   self.reduceMotionItem.state=reduceMotion?NSControlStateValueOn:NSControlStateValueOff;
   self.autoPreviewItem.state=autoShowPreview?NSControlStateValueOn:NSControlStateValueOff;
+  self.unbrandedItem.state=unbranded?NSControlStateValueOn:NSControlStateValueOff;
+  self.demoModeItem.state=demoMode?NSControlStateValueOn:NSControlStateValueOff;
   NSInteger modeIdx=[cmode isEqual:@"virtual"]?1:[cmode isEqual:@"off"]?2:0;
   [self.modePopup selectItemAtIndex:modeIdx];
   self.modePopup.enabled=cuControlFD>=0;
@@ -703,10 +882,14 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.agentCursorCheck.state=agentCursor?NSControlStateValueOn:NSControlStateValueOff;
   self.reduceMotionCheck.state=reduceMotion?NSControlStateValueOn:NSControlStateValueOff;
   self.autoPreviewCheck.state=autoShowPreview?NSControlStateValueOn:NSControlStateValueOff;
+  self.unbrandedCheck.state=unbranded?NSControlStateValueOn:NSControlStateValueOff;
+  self.demoModeCheck.state=demoMode?NSControlStateValueOn:NSControlStateValueOff;
   self.menuBarLabelCheck.enabled=cuControlFD>=0;
   self.agentCursorCheck.enabled=cuControlFD>=0;
   self.reduceMotionCheck.enabled=cuControlFD>=0;
   self.autoPreviewCheck.enabled=cuControlFD>=0;
+  self.unbrandedCheck.enabled=cuControlFD>=0;
+  self.demoModeCheck.enabled=cuControlFD>=0;
   NSArray *sessions=[state[@"sessions"] isKindOfClass:NSArray.class]?state[@"sessions"]:@[];
   BOOL foreground=NO, running=NO, anyControl=NO, primaryObservedOnly=NO; NSMutableArray *lines=[NSMutableArray array];
   NSString *primaryAppName=nil, *primarySessionId=nil, *primaryModeLabel=nil;
@@ -749,7 +932,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.activity.stringValue=setupRequired?@"Finish setting up this Mac":pending?@"Stopping computer use…":!ready?([mode isEqual:@"paused"]?@"Computer use is paused":@"Computer use is stopped"):waiting?@"Waiting for your approval":observingOnly?@"Observing your screen":running?@"Working in your apps":sessions.count?@"Connected to your apps":@"Ready";
   self.targets.stringValue=setupRequired?@"Allow the missing Mac permissions below, then return to your task.":waiting?@"Review the Computer Use request. Only allow it if you asked your agent to do this.":lines.count?[lines componentsJoinedByString:@"\n"]:!ready?@"Your agent cannot use this Mac. Resume when you are ready.":@"Ask your agent to work in an app. You can modify mode or stop computer use from the menu bar.";
   self.targets.textColor=foreground?NSColor.systemOrangeColor:NSColor.secondaryLabelColor;
-  NSString *modeSummary=[cmode isEqual:@"virtual"]?@"Virtual container":([cmode isEqual:@"off"]?@"Direct":@"Background window");
+  NSString *modeSummary=demoMode?@"Demo mode":([cmode isEqual:@"virtual"]?@"Virtual container":([cmode isEqual:@"off"]?@"Direct":@"Background window"));
   if(setupRequired) self.statusHeaderItem.title=@"Permissions required";
   else if(pending) self.statusHeaderItem.title=@"Stopping computer use…";
   else if(!ready) self.statusHeaderItem.title=[mode isEqual:@"paused"]?@"Paused":@"Stopped";
@@ -763,7 +946,7 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   self.activityButtons.hidden=ready && sessions.count==0 && !pending && !waiting;
   self.pauseButton.enabled=!pending; self.pauseItem.enabled=!pending && (!ready || sessions.count>0 || waiting);
   self.stopButton.enabled=![mode isEqual:@"stopped"] && !pending && (sessions.count>0 || waiting); self.stopItem.enabled=self.stopButton.enabled;
-  self.item.button.toolTip=[NSString stringWithFormat:@"Codewhale Computer Use — %@",self.statusHeaderItem.title];
+  self.item.button.toolTip=[NSString stringWithFormat:@"%@ — %@",unbranded?@"Computer Use":@"Codewhale Computer Use",self.statusHeaderItem.title];
   BOOL checking=cuNumberBool(state[@"checking"]);
   self.checkButton.title=checking?@"Checking…":@"Run background check";
   self.checkButton.enabled=ax && sc && ready && !checking && !pending && !waiting && sessions.count==0;
@@ -836,9 +1019,9 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
     self.modePopup.enabled=NO; self.approvalPopup.enabled=NO;
     self.modeWindowItem.enabled=NO; self.modeVirtualItem.enabled=NO; self.modeOffItem.enabled=NO;
     self.menuBarLabelItem.enabled=NO; self.agentCursorItem.enabled=NO;
-    self.reduceMotionItem.enabled=NO; self.autoPreviewItem.enabled=NO;
+    self.reduceMotionItem.enabled=NO; self.autoPreviewItem.enabled=NO; self.unbrandedItem.enabled=NO; self.demoModeItem.enabled=NO;
     self.menuBarLabelCheck.enabled=NO; self.agentCursorCheck.enabled=NO;
-    self.reduceMotionCheck.enabled=NO; self.autoPreviewCheck.enabled=NO;
+    self.reduceMotionCheck.enabled=NO; self.autoPreviewCheck.enabled=NO; self.unbrandedCheck.enabled=NO; self.demoModeCheck.enabled=NO;
     self.renderedState=nil;
     [self renderHosts];
     return;
@@ -874,9 +1057,10 @@ static BOOL cuIsSharingIndicatorCGWindow(NSDictionary *w) {
   [_statusHeaderItem release]; [_focusAppItem release]; [_previewItem release]; [_containerItem release];
   [_pauseItem release]; [_stopItem release]; [_modeWindowItem release]; [_modeVirtualItem release];
   [_modeOffItem release]; [_menuBarLabelItem release]; [_agentCursorItem release];
-  [_reduceMotionItem release]; [_autoPreviewItem release]; [_modePopup release]; [_modeDetail release];
+  [_reduceMotionItem release]; [_autoPreviewItem release]; [_unbrandedItem release]; [_demoModeItem release]; [_modePopup release]; [_modeDetail release];
   [_approvalPopup release]; [_approvalDetail release]; [_menuBarLabelCheck release];
-  [_agentCursorCheck release]; [_reduceMotionCheck release]; [_autoPreviewCheck release];
+  [_agentCursorCheck release]; [_reduceMotionCheck release]; [_autoPreviewCheck release]; [_unbrandedCheck release]; [_demoModeCheck release];
+  [_headerIconView release]; [_bylineLabel release]; [_helpButton release]; [_onBrandingChange release]; [_onDemoModeChange release];
   [_activeSessionId release]; [_state release]; [_renderedState release];
   [_setupSection release]; [_prefsSection release]; [_settingsSection release];
   [_activityButtons release]; [_settingsButton release]; [_historyButton release];

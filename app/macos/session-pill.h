@@ -26,6 +26,7 @@
 @property(assign) dispatch_queue_t geoQueue;
 @property(assign) uint64_t geoGeneration;
 @property(assign) BOOL geoInFlight;
+@property(assign) BOOL unbranded;
 - (void)updateWithState:(NSDictionary *)state controlTarget:(id)target;
 - (void)invalidate;
 @end
@@ -35,12 +36,13 @@
   self=[super init];
   if(self) {
     _geoQueue=dispatch_queue_create("net.codewhale.computer-use.session-pill",DISPATCH_QUEUE_SERIAL);
+    _unbranded=cuInitialUnbrandedSetting();
   }
   return self;
 }
 - (void)buildPanel {
   self.panel=[[[CUSessionPillWindow alloc] initWithContentRect:NSMakeRect(0,0,188,30) styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO] autorelease];
-  self.panel.title=@"Codewhale Computer Use";
+  self.panel.title=self.unbranded?@"Computer Use":@"Codewhale Computer Use";
   self.panel.opaque=NO; self.panel.backgroundColor=NSColor.clearColor;
   self.panel.hasShadow=YES; self.panel.hidesOnDeactivate=NO;
   self.panel.level=NSFloatingWindowLevel;
@@ -49,7 +51,7 @@
   self.panel.animationBehavior=NSWindowAnimationBehaviorNone;
   self.panel.releasedWhenClosed=NO;
   self.button=[[[CUSessionPillButton alloc] initWithFrame:NSMakeRect(0,0,154,30)] autorelease];
-  self.button.title=@"Codewhale"; self.button.target=self; self.button.action=@selector(showMenu:);
+  self.button.title=self.unbranded?@"Computer Use":@"Codewhale"; self.button.target=self; self.button.action=@selector(showMenu:);
   self.panel.contentView.wantsLayer=YES; self.panel.contentView.layer.cornerRadius=15;
   self.panel.contentView.layer.backgroundColor=[NSColor colorWithSRGBRed:0x0D/255.0 green:0x14/255.0 blue:0x22/255.0 alpha:0.95].CGColor;
   self.panel.contentView.layer.borderWidth=1.0;
@@ -76,6 +78,7 @@
 }
 - (void)updateWithState:(NSDictionary *)state controlTarget:(id)target {
   self.state=state; self.controlTarget=target;
+  self.unbranded=cuStateUnbranded(state);
   NSDictionary *selected=nil; NSInteger priority=-1;
   pid_t front=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
   NSArray *sessions=[state[@"sessions"] isKindOfClass:NSArray.class]?state[@"sessions"]:nil;
@@ -97,6 +100,8 @@
   self.session=selected;
   if(!selected) { [self invalidate]; return; }
   if(!self.panel) [self buildPanel];
+  NSString *brandName=self.unbranded?@"Computer Use":@"Codewhale Computer Use";
+  if(![self.panel.title isEqualToString:brandName]) self.panel.title=brandName;
   NSDictionary *starget=[selected[@"target"] isKindOfClass:NSDictionary.class]?selected[@"target"]:nil;
   NSString *name=[starget[@"name"] isKindOfClass:NSString.class]?starget[@"name"]:@"Application";
   BOOL obsOnly=[selected[@"mode"] isEqual:@"observing"] || cuNumberBool(starget[@"observedOnly"]);
@@ -105,7 +110,7 @@
   NSString *nextTitle=[state[@"mode"] isEqual:@"paused"]?@"Paused":obsOnly?[@"Observing " stringByAppendingString:name]:[status isEqual:@"Working"]?[@"Using " stringByAppendingString:name]:[name stringByAppendingString:@" · Ready"];
   if(![self.button.title isEqualToString:nextTitle]) self.button.title=nextTitle;
   if(self.stopButton.enabled!=!pending) self.stopButton.enabled=!pending;
-  NSString *nextA11y=[NSString stringWithFormat:@"Codewhale Computer Use, %@, %@. Open controls",name,status];
+  NSString *nextA11y=[NSString stringWithFormat:@"%@, %@, %@. Open controls",brandName,name,status];
   if(![self.button.accessibilityLabel isEqualToString:nextA11y]) self.button.accessibilityLabel=nextA11y;
   NSString *nextTip=[NSString stringWithFormat:@"%@ · %@",name,status];
   if(![self.button.toolTip isEqualToString:nextTip]) self.button.toolTip=nextTip;
@@ -217,7 +222,7 @@
 }
 - (void)showMenu:(id)sender {
   if(!self.session) return;
-  NSMenu *menu=[[[NSMenu alloc] initWithTitle:@"Codewhale Computer Use"] autorelease]; menu.autoenablesItems=NO;
+  NSMenu *menu=[[[NSMenu alloc] initWithTitle:self.unbranded?@"Computer Use":@"Codewhale Computer Use"] autorelease]; menu.autoenablesItems=NO;
   NSMenuItem *label=[menu addItemWithTitle:self.button.toolTip?:@"Computer Use" action:nil keyEquivalent:@""]; label.enabled=NO;
   [menu addItem:NSMenuItem.separatorItem];
   BOOL pending=cuNumberBool(self.state[@"cleanupPending"]);

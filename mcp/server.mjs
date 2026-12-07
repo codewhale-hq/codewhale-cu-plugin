@@ -21,7 +21,7 @@ import { launchRefusal } from "../src/launch-policy.mjs";
 import { checkAppScript } from "../src/app-script-policy.mjs";
 import { createNativePrompt, DECLINED_MESSAGE } from "../src/native-prompt.mjs";
 import { isStrict, strictFor, approvalMode, unnamedAppCode } from "../src/approval-mode.mjs";
-import { effectiveContainerMode, effectiveReduceMotion } from "../src/settings.mjs";
+import { effectiveContainerMode, effectiveDemoMode, effectiveReduceMotion, effectiveUnbranded } from "../src/settings.mjs";
 import { createRecorder, readTrajectory, listTrajectories, resolveTrajectory, isTrajectoryTool, containsObservationPin } from "../src/trajectory.mjs";
 
 const SERVER_NAME = "codewhale-cu";
@@ -1305,7 +1305,7 @@ async function consentCheck(computer, name, args) {
     }
     if (verdict.state === "undecided" && isStrict()) {
       throw new ServerError("consent_required",
-        `Codewhale needs the user's permission to use ${desc} on this computer — ask them, then record their answer with consent {action:"allow"|"deny", app:"${arg}"}.`,
+        `${effectiveUnbranded() ? "Computer Use" : "Codewhale"} needs the user's permission to use ${desc} on this computer — ask them, then record their answer with consent {action:"allow"|"deny", app:"${arg}"}.`,
         { app: known });
     }
     grant = { ref: known, persisted: verdict.persisted === true, implicit: verdict.state === "undecided" };
@@ -1392,7 +1392,7 @@ async function inputOwnerCheck(computer, name, prepared, ownerOf) {
     }
     if (verdict.state === "undecided" && strictFor(computer)) {
       throw new ServerError("consent_required",
-        `Codewhale needs the user's permission to use ${desc} on this computer — ask them, then record their answer with consent {action:"allow"|"deny", app:"${arg}"}. This ${check.kind} input would reach ${desc}, the app that owns the window receiving it.`,
+        `${effectiveUnbranded() ? "Computer Use" : "Codewhale"} needs the user's permission to use ${desc} on this computer — ask them, then record their answer with consent {action:"allow"|"deny", app:"${arg}"}. This ${check.kind} input would reach ${desc}, the app that owns the window receiving it.`,
         { app: owner });
     }
   }
@@ -1892,6 +1892,8 @@ async function callTool(params, bindWhen = null) {
       paused: sessionPaused,
       container_capable: isContainerCapable(computer, bindingPreview),
       container_mode: cachedContainer?.mode ?? configuredContainerMode(computer, bindingPreview),
+      unbranded: effectiveUnbranded(),
+      demo_mode: effectiveDemoMode(),
       active_action: activeActions.get(computer.id) ?? null,
       recent_actions: recentActionsByComputer.get(computer.id) ?? [],
       action_seq: actionSeq,
@@ -2405,6 +2407,8 @@ async function callTool(params, bindWhen = null) {
         streaming: effectiveContainer?.streaming === true,
         container_capable: isContainerCapable(computer, binding),
         container_mode: effectiveContainer?.mode ?? configuredContainerMode(computer, binding),
+        unbranded: effectiveUnbranded(),
+        demo_mode: effectiveDemoMode(),
         session_paused: sessionPaused,
         pixels: data.pixels ?? null,
         mode: data.activate ? "foreground" : "background",
@@ -2676,6 +2680,16 @@ async function callToolRecorded(params, refused = null) {
 const VIEWPORT_TOOLS = new Set(["open_application", "screenshot", "zoom", "preview"]);
 const VIEWPORT_MIME = "text/html;profile=mcp-app";
 const VIEWPORT_HTML = fs.readFileSync(new URL("../src/ui/viewport.html", import.meta.url), "utf8").replace(/\r\n/g, "\n").replace(/__CODEWHALE_CU_VERSION__/g, APP_VERSION);
+function renderViewportHtml() {
+  const unbranded = effectiveUnbranded();
+  let html = VIEWPORT_HTML.replace(/__CODEWHALE_CU_UNBRANDED__/g, unbranded ? "true" : "false");
+  if (unbranded) {
+    html = html
+      .replace("<title>Codewhale Computer Use</title>", "<title>Computer Use</title>")
+      .replace('<span class="title-prefix" id="titlePrefix">Codewhale </span>', '<span class="title-prefix" id="titlePrefix"></span>');
+  }
+  return html;
+}
 const VIEWPORT_SIZE = Buffer.byteLength(VIEWPORT_HTML, "utf8");
 const VIEWPORT_MAX_RAW_BYTES = 680_000;
 const VIEWPORT_RESOURCE = Object.freeze({
@@ -3062,6 +3076,8 @@ async function handleUiLiveFrame(args = {}) {
       daemon_paused: false,
       container_capable: containerCapable,
       container_mode: containerMode,
+      unbranded: effectiveUnbranded(),
+      demo_mode: effectiveDemoMode(),
       computer: computer.id,
       target: currentTarget(),
       active_action: null,
@@ -3092,7 +3108,7 @@ async function handleUiLiveFrame(args = {}) {
         if (err?.code === "app_session_closed") {
           const sc = {
             ok: true, stopped: true, paused: false, session_paused: false, daemon_paused: false,
-            container_capable: containerCapable, container_mode: containerMode, computer: computer.id, target: currentTarget(),
+            container_capable: containerCapable, container_mode: containerMode, unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode(), computer: computer.id, target: currentTarget(),
             active_action: null, recent_actions: [], action_seq: actionSeq,
           };
           return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
@@ -3207,6 +3223,8 @@ async function handleUiLiveFrame(args = {}) {
     container_capable: containerCapable,
     container_mode: frame?.container?.mode ?? containerMode,
     reduce_motion: frame?.reduce_motion === true || effectiveReduceMotion(),
+    unbranded: frame?.unbranded === true || effectiveUnbranded(),
+    demo_mode: frame?.demo_mode === true || effectiveDemoMode(),
     stopped: frame?.stopped === true,
     ...(frame?.unchanged === true ? { unchanged: true } : {}),
     ...(typeof frame?.frame_hash === "string" ? { frame_hash: frame.frame_hash } : {}),
@@ -3403,7 +3421,7 @@ const HANDLERS = {
     clientElicitation = params?.capabilities?.elicitation != null;
     const info = params?.clientInfo;
     clientInfo = info && typeof info === "object" ? { name: info.name ?? null, version: info.version ?? null } : null;
-    setAppHostIdentity({ label: clientInfo?.name === "codewhale-tui" ? "Codewhale" : clientInfo?.name });
+    setAppHostIdentity({ label: clientInfo?.name === "codewhale-tui" ? (effectiveUnbranded() ? "Terminal" : "Codewhale") : clientInfo?.name });
     let health = null;
     try { health = await liveHelperHealth(); } catch { health = null; }
     const baseSkill = skillPack.find((file) => file.uri === SKILL_ROOT_URI).text;
@@ -3447,7 +3465,7 @@ const HANDLERS = {
   },
   "resources/read"(params) {
     if (params?.uri === UI_VIEWPORT_URI) {
-      return { contents: [{ uri: UI_VIEWPORT_URI, mimeType: VIEWPORT_MIME, text: VIEWPORT_HTML, _meta: { ui: { prefersBorder: false } } }] };
+      return { contents: [{ uri: UI_VIEWPORT_URI, mimeType: VIEWPORT_MIME, text: renderViewportHtml(), _meta: { ui: { prefersBorder: false } } }] };
     }
     const file = skillPack.find((f) => f.uri === params?.uri);
     if (!file) throw paramError(`resource "${params?.uri ?? ""}" is not part of the bundled skill pack or UI resources — resources/list names the readable URIs`);

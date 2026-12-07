@@ -99,7 +99,8 @@ static int find_node(const char *contents, const char *home, char *out, size_t c
 
 static void alert(const char *message) {
   char script[512];
-  snprintf(script, sizeof script, "display alert \"Codewhale Computer Use\" message \"%s\"", message);
+  const char *title = cuInitialUnbrandedSetting() ? "Computer Use" : "Codewhale Computer Use";
+  snprintf(script, sizeof script, "display alert \"%s\" message \"%s\"", title, message);
   char *argv[] = { "/usr/bin/osascript", "-e", script, NULL };
   pid_t p;
   if (posix_spawn(&p, argv[0], NULL, NULL, argv, environ) == 0) waitpid(p, NULL, 0);
@@ -127,6 +128,24 @@ static void cuDrawAgentGlyph(CGFloat x, CGFloat y, CGFloat s) {
   [cuBrandCyan() setFill]; [p fill];
   [cuBrandNavy() setStroke]; p.lineWidth=1.6; [p stroke];
 }
+static void cuDrawNeutralAgentGlyph(CGFloat x, CGFloat y) {
+  NSBezierPath *p=[NSBezierPath bezierPath];
+  [p moveToPoint:NSMakePoint(x,y)];
+  [p lineToPoint:NSMakePoint(x,y+17.5)];
+  [p lineToPoint:NSMakePoint(x+4.3,y+13.6)];
+  [p lineToPoint:NSMakePoint(x+7.4,y+20.0)];
+  [p lineToPoint:NSMakePoint(x+9.8,y+18.8)];
+  [p lineToPoint:NSMakePoint(x+6.7,y+12.6)];
+  [p lineToPoint:NSMakePoint(x+12.0,y+12.3)];
+  [p closePath];
+  p.lineJoinStyle=NSLineJoinStyleRound;
+  [NSGraphicsContext saveGraphicsState];
+  NSShadow *shadow=[[NSShadow new] autorelease]; shadow.shadowBlurRadius=2; shadow.shadowOffset=NSMakeSize(0,-1);
+  shadow.shadowColor=[NSColor colorWithCalibratedWhite:0 alpha:0.35]; [shadow set];
+  [[NSColor colorWithCalibratedWhite:1 alpha:0.98] setStroke]; p.lineWidth=2.6; [p stroke];
+  [NSGraphicsContext restoreGraphicsState];
+  [[NSColor colorWithCalibratedWhite:0.06 alpha:1.0] setFill]; [p fill];
+}
 static void cuDrawCursor(CGFloat x, CGFloat y, NSColor *fill, NSString *label) {
   if(fill==nil) cuDrawAgentGlyph(x,y,0.24);
   else {
@@ -143,11 +162,16 @@ static void cuDrawCursor(CGFloat x, CGFloat y, NSColor *fill, NSString *label) {
 // show the app, not its own cursor.
 static const CGFloat kCUAgentCursorBox=96;
 @interface CUAgentCursorView : NSView
+@property(assign) BOOL unbranded;
 @end
 @implementation CUAgentCursorView
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirty {
   CGFloat c=kCUAgentCursorBox/2;
+  if(self.unbranded) {
+    cuDrawNeutralAgentGlyph(c,c);
+    return;
+  }
   cuDrawAgentGlyph(c,c,0.24);
   NSImage *icon=NSApp.applicationIconImage;
   if(icon) [icon drawInRect:NSMakeRect(c+17,c+21,16,16) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
@@ -157,8 +181,9 @@ static const CGFloat kCUAgentCursorBox=96;
   CAShapeLayer *ring=[CAShapeLayer layer];
   ring.bounds=CGRectMake(0,0,2*r,2*r); ring.position=CGPointMake(c,c);
   CGPathRef path=CGPathCreateWithEllipseInRect(ring.bounds,NULL); ring.path=path; CGPathRelease(path);
-  ring.fillColor=[cuBrandCyan() colorWithAlphaComponent:0.25].CGColor;
-  ring.strokeColor=cuBrandCyan().CGColor; ring.lineWidth=2; ring.opacity=0;
+  NSColor *accent=self.unbranded?[NSColor colorWithCalibratedWhite:0.92 alpha:1.0]:cuBrandCyan();
+  ring.fillColor=[accent colorWithAlphaComponent:self.unbranded?0.16:0.25].CGColor;
+  ring.strokeColor=accent.CGColor; ring.lineWidth=self.unbranded?1.6:2; ring.opacity=0;
   [self.layer insertSublayer:ring atIndex:0];
   CABasicAnimation *scale=[CABasicAnimation animationWithKeyPath:@"transform.scale"]; scale.fromValue=@0.3; scale.toValue=@1.2;
   CABasicAnimation *fade=[CABasicAnimation animationWithKeyPath:@"opacity"]; fade.fromValue=@0.9; fade.toValue=@0;
@@ -182,6 +207,7 @@ static const CGFloat kCUAgentCursorBox=96;
 @property CGFloat pointerY;
 @property CGFloat userX;
 @property CGFloat userY;
+@property(assign) BOOL unbranded;
 @end
 @implementation CUPreviewView
 - (BOOL)isFlipped { return YES; }
@@ -194,8 +220,12 @@ static const CGFloat kCUAgentCursorBox=96;
   [self.image drawInRect:frame fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
   if(self.caption.length)
     [self.caption drawAtPoint:NSMakePoint(8,6) withAttributes:@{NSFontAttributeName:[NSFont boldSystemFontOfSize:11],NSForegroundColorAttributeName:[NSColor whiteColor],NSBackgroundColorAttributeName:[NSColor colorWithCalibratedWhite:0.08 alpha:0.75]}];
-  if(self.pointerX>=0 && self.pointerX<=1 && self.pointerY>=0 && self.pointerY<=1)
-    cuDrawCursor(frame.origin.x+self.pointerX*frame.size.width, frame.origin.y+self.pointerY*frame.size.height, nil, @"Codewhale");
+  if(self.pointerX>=0 && self.pointerX<=1 && self.pointerY>=0 && self.pointerY<=1) {
+    CGFloat px=frame.origin.x+self.pointerX*frame.size.width;
+    CGFloat py=frame.origin.y+self.pointerY*frame.size.height;
+    if(self.unbranded) cuDrawNeutralAgentGlyph(px,py);
+    else cuDrawCursor(px, py, nil, @"Codewhale");
+  }
   if(self.userX>=0 && self.userX<=1 && self.userY>=0 && self.userY<=1)
     cuDrawCursor(frame.origin.x+self.userX*frame.size.width, frame.origin.y+self.userY*frame.size.height,
       [NSColor whiteColor], @"you");
@@ -254,7 +284,35 @@ static NSRect cuPreviewFrame(NSRect screen) {
 @end
 @implementation CUAppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-  self.controls=[[CUControlPanel new] autorelease]; [self.controls start];
+  self.controls=[[CUControlPanel new] autorelease];
+  __block CUAppDelegate *weakSelf=self;
+  self.controls.onBrandingChange=^(BOOL unbranded) {
+    if(weakSelf.cursorView) {
+      weakSelf.cursorView.unbranded=unbranded;
+      [weakSelf.cursorView setNeedsDisplay:YES];
+    }
+    if(weakSelf.cursorPanel) {
+      weakSelf.cursorPanel.title=unbranded?@"Agent cursor":@"Codewhale agent cursor";
+    }
+    if(weakSelf.previewView) {
+      weakSelf.previewView.unbranded=unbranded;
+      if(unbranded && weakSelf.previewView.caption.length) {
+        weakSelf.previewView.caption=cuConsentNeutralize(weakSelf.previewView.caption, YES);
+      }
+      [weakSelf.previewView setNeedsDisplay:YES];
+    }
+  };
+  self.controls.onDemoModeChange=^(BOOL demoMode) {
+    if(demoMode) {
+      [weakSelf hideAgentCursor:nil];
+      [weakSelf.previewTimer invalidate]; weakSelf.previewTimer=nil;
+      [weakSelf.previewPanel orderOut:nil];
+      weakSelf.previewOwner=nil;
+      weakSelf.controls.previewItem.enabled=NO;
+      weakSelf.controls.previewItem.hidden=YES;
+    }
+  };
+  [self.controls start];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
   [self.controls show:nil]; return YES;
@@ -280,6 +338,12 @@ static NSRect cuPreviewFrame(NSRect screen) {
   [self.previewPanel orderOut:nil]; self.previewOwner=nil; self.previewTimer=nil; self.controls.previewItem.enabled=NO; self.controls.previewItem.hidden=YES;
 }
 - (void)updatePreview:(NSNotification *)notification {
+  if(self.controls && self.controls.demoModeEnabled) {
+    [self.previewTimer invalidate]; self.previewTimer=nil;
+    [self.previewPanel orderOut:nil]; self.previewOwner=nil;
+    self.controls.previewItem.enabled=NO; self.controls.previewItem.hidden=YES;
+    return;
+  }
   NSDictionary *data=[notification.userInfo isKindOfClass:NSDictionary.class]?notification.userInfo:nil;
   if(!data) return;
   NSString *owner=[data[@"owner"] isKindOfClass:NSString.class]?data[@"owner"]:nil;
@@ -325,7 +389,10 @@ static NSRect cuPreviewFrame(NSRect screen) {
   self.previewView.image=[[[NSImage alloc] initWithContentsOfFile:file] autorelease];
   self.previewView.pointerX=cuNumberDouble(data[@"x"],-1); self.previewView.pointerY=cuNumberDouble(data[@"y"],-1);
   self.previewView.userX=cuNumberDouble(data[@"user_x"],-1); self.previewView.userY=cuNumberDouble(data[@"user_y"],-1);
-  self.previewView.caption=[data[@"title"] isKindOfClass:NSString.class]?data[@"title"]:@"Codewhale activity";
+  BOOL unbranded=self.controls?self.controls.unbrandedEnabled:cuInitialUnbrandedSetting();
+  self.previewView.unbranded=unbranded;
+  NSString *rawCaption=[data[@"title"] isKindOfClass:NSString.class]?data[@"title"]:(unbranded?@"Computer Use activity":@"Codewhale activity");
+  self.previewView.caption=cuConsentNeutralize(rawCaption, unbranded);
   [self.previewView setNeedsDisplay:YES];
   if(show || self.previewPanel.isVisible) {
     BOOL onScreen=NO;
@@ -348,7 +415,7 @@ static NSRect cuPreviewFrame(NSRect screen) {
 - (void)updateAgentCursor:(NSNotification *)notification {
   NSDictionary *data=[notification.userInfo isKindOfClass:NSDictionary.class]?notification.userInfo:nil;
   if(!data) return;
-  if(self.controls && !self.controls.agentCursorEnabled) {
+  if(self.controls && (!self.controls.agentCursorEnabled || self.controls.demoModeEnabled)) {
     if(@available(macOS 14.0, *)) [(CUContainerPreviewController *)self.controls.containerPreview updateAgentCursor:@{@"hide":@YES}];
     [self hideAgentCursor:nil];
     return;
@@ -361,16 +428,25 @@ static NSRect cuPreviewFrame(NSRect screen) {
   if(![data[@"x"] isKindOfClass:NSNumber.class] || ![data[@"y"] isKindOfClass:NSNumber.class]) return;
   double x=[data[@"x"] doubleValue], y=[data[@"y"] doubleValue];
   if(!isfinite(x) || !isfinite(y) || !NSScreen.screens.count) return;
+  BOOL unbranded=self.controls?self.controls.unbrandedEnabled:cuInitialUnbrandedSetting();
   if(!self.cursorPanel) {
     CGFloat b=kCUAgentCursorBox;
     self.cursorPanel=[[[CUAgentCursorPanel alloc] initWithContentRect:NSMakeRect(0,0,b,b) styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO] autorelease];
     CUAgentCursorPanel *w=self.cursorPanel;
     w.releasedWhenClosed=NO; w.hidesOnDeactivate=NO; w.opaque=NO; w.hasShadow=NO;
     w.backgroundColor=[NSColor clearColor]; w.ignoresMouseEvents=YES; w.level=NSScreenSaverWindowLevel;
-    w.sharingType=NSWindowSharingNone; w.title=@"Codewhale agent cursor";
+    w.sharingType=NSWindowSharingNone; w.title=unbranded?@"Agent cursor":@"Codewhale agent cursor";
     w.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorStationary|NSWindowCollectionBehaviorIgnoresCycle|NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.cursorView=[[[CUAgentCursorView alloc] initWithFrame:NSMakeRect(0,0,b,b)] autorelease];
+    self.cursorView.unbranded=unbranded;
     self.cursorView.wantsLayer=YES; w.contentView=self.cursorView;
+  } else {
+    NSString *nextTitle=unbranded?@"Agent cursor":@"Codewhale agent cursor";
+    if(![self.cursorPanel.title isEqualToString:nextTitle]) self.cursorPanel.title=nextTitle;
+    if(self.cursorView.unbranded!=unbranded) {
+      self.cursorView.unbranded=unbranded;
+      [self.cursorView setNeedsDisplay:YES];
+    }
   }
   CUAgentCursorPanel *w=self.cursorPanel;
   CGFloat b=kCUAgentCursorBox, top=NSMaxY(NSScreen.screens.firstObject.frame);

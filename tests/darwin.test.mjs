@@ -9,6 +9,8 @@ import crypto from 'node:crypto';
 import { create } from '../src/backends/darwin.mjs';
 import { withSignal, currentSignal, runInputLease } from '../src/exec.mjs';
 process.env.CODEWHALE_CU_APPROVAL = "strict";
+process.env.CODEWHALE_CU_DEMO_MODE = "0";
+process.env.CODEWHALE_CU_UNBRANDED = "0";
 
 // Simulate the native lease process: it owns cleanup itself, keeping the
 // original app identity even if the JS backend is rebound before release.

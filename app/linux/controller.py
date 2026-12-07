@@ -1,6 +1,7 @@
 import ctypes
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -102,6 +103,33 @@ gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, GLib, Gtk
 
+def initial_unbranded():
+    raw = os.environ.get('CODEWHALE_CU_UNBRANDED', '').strip().lower()
+    if raw in ('1', 'true'):
+        return True
+    if raw in ('0', 'false'):
+        return False
+    demo_raw = os.environ.get('CODEWHALE_CU_DEMO_MODE', '').strip().lower()
+    demo_explicit_off = False
+    if demo_raw in ('1', 'true'):
+        return True
+    if demo_raw in ('0', 'false'):
+        demo_explicit_off = True
+    state_dir = os.environ.get('CODEWHALE_CU_STATE_DIR') or os.path.join(os.path.expanduser('~'), '.codewhale-cu')
+    try:
+        with open(os.path.join(state_dir, 'settings.json'), 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            return isinstance(data, dict) and (data.get('unbranded') is True or (not demo_explicit_off and data.get('demoMode') is True))
+    except (OSError, ValueError):
+        return False
+
+def neutralize_brand(text, unbranded):
+    if not unbranded or not isinstance(text, str):
+        return text
+    out = re.sub(r'Codewhale Computer Use', 'Computer Use', text, flags=re.IGNORECASE)
+    out = re.sub(r'Codewhale Desktop', 'Desktop', out, flags=re.IGNORECASE)
+    return re.sub(r'Codewhale', 'Computer Use', out, flags=re.IGNORECASE)
+
 class Panel:
     def __init__(self):
         self.control = parent
@@ -114,6 +142,7 @@ class Panel:
         self.minimize_timeout = None
         self.lock = threading.Lock()
         self.mode = 'connecting'
+        self.unbranded = initial_unbranded()
         self.available = policy_ready()
         self.window = Gtk.Window(title='Computer Use')
         self.window.set_default_size(430, 180)
@@ -124,16 +153,17 @@ class Panel:
         self.window.add(box)
         header = Gtk.Box(spacing=14)
         bundle = os.environ.get('CODEWHALE_CU_APP_BUNDLE', '')
-        icon_path = os.path.join(bundle, 'share', 'icons', 'hicolor', '48x48', 'apps', 'net.codewhale.computer-use.png')
-        if os.path.isfile(icon_path):
-            try: self.window.set_icon_from_file(icon_path)
-            except Exception: pass
-            header.pack_start(Gtk.Image.new_from_file(icon_path), False, False, 0)
+        self.icon_path = os.path.join(bundle, 'share', 'icons', 'hicolor', '48x48', 'apps', 'net.codewhale.computer-use.png')
+        self.header_icon = None
+        if os.path.isfile(self.icon_path):
+            self.header_icon = Gtk.Image()
+            header.pack_start(self.header_icon, False, False, 0)
         heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         title = Gtk.Label(label='Computer Use', xalign=0)
         title.get_style_context().add_class('title')
         heading.pack_start(title, False, False, 0)
-        heading.pack_start(Gtk.Label(label='By Codewhale', xalign=0), False, False, 0)
+        self.byline = Gtk.Label(label='By Codewhale', xalign=0)
+        heading.pack_start(self.byline, False, False, 0)
         header.pack_start(heading, False, False, 0)
         box.pack_start(header, False, False, 0)
         self.status = Gtk.Label(label='Connecting to helper…', xalign=0)
@@ -154,6 +184,7 @@ class Panel:
         done.connect('clicked', self.close)
         buttons.pack_start(done, False, False, 0)
         self.window.show_all()
+        self.apply_branding(self.unbranded)
         GLib.io_add_watch(self.control.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.read)
         if self.available:
             self.send({'command':'capabilities','consent':1})
@@ -211,8 +242,29 @@ class Panel:
         self.pause.set_sensitive(False)
         self.stop.set_sensitive(False)
         return False
+    def apply_branding(self, unbranded):
+        self.unbranded = bool(unbranded)
+        self.byline.set_visible(not self.unbranded)
+        if self.unbranded:
+            try: self.window.set_icon_name('computer')
+            except Exception: pass
+            if self.header_icon is not None:
+                self.header_icon.set_from_icon_name('computer', Gtk.IconSize.DIALOG)
+        else:
+            if os.path.isfile(self.icon_path):
+                try: self.window.set_icon_from_file(self.icon_path)
+                except Exception: pass
+                if self.header_icon is not None:
+                    self.header_icon.set_from_file(self.icon_path)
     def update(self, state):
         self.mode = state.get('mode', 'connecting')
+        settings = state.get('settings') if isinstance(state.get('settings'), dict) else {}
+        if isinstance(state.get('unbranded'), bool):
+            next_unbranded = state['unbranded']
+        else:
+            next_demo = state.get('demoMode') if isinstance(state.get('demoMode'), bool) else settings.get('demoMode', False)
+            next_unbranded = bool(settings.get('unbranded', self.unbranded) or next_demo)
+        self.apply_branding(bool(next_unbranded))
         self.status.set_text({'ready':'Ready', 'paused':'Computer use is paused', 'stopped':'Computer use is stopped'}.get(self.mode, 'Connecting to helper…'))
         self.pause.set_label('Pause' if self.mode == 'ready' else 'Resume')
         self.pause.set_sensitive(self.mode in ('ready', 'paused', 'stopped') and not state.get('cleanupPending'))
@@ -234,9 +286,11 @@ class Panel:
             self.send({'command':'consent_decision','consent':self.pending,'decision':'deny','auth':'unsupported'})
             return
         self.window.deiconify()
-        dialog = Gtk.MessageDialog(transient_for=self.window, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE, text=prompt.get('headline','Computer Use asks for access'))
+        headline = neutralize_brand(prompt.get('headline','Computer Use asks for access'), self.unbranded)
+        lines = [neutralize_brand(line, self.unbranded) for line in prompt.get('lines',[])]
+        dialog = Gtk.MessageDialog(transient_for=self.window, modal=True, message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE, text=headline)
         dialog.set_title('Computer Use approval')
-        dialog.format_secondary_text('\n'.join(prompt.get('lines',[]))+'\n\nContinue to authenticate, or deny this request.')
+        dialog.format_secondary_text('\n'.join(lines)+'\n\nContinue to authenticate, or deny this request.')
         dialog.add_button('Deny', Gtk.ResponseType.CANCEL)
         dialog.add_button('Continue', Gtk.ResponseType.OK)
         dialog.set_default_response(Gtk.ResponseType.CANCEL)

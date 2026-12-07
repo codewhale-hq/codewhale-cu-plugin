@@ -21,6 +21,7 @@ import {
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, runtimeFingerprint, socketPath as defaultSocketPath } from "./app-socket.mjs";
 import { approvalMode, isStrict } from "./approval-mode.mjs";
 import * as consent from "./consent.mjs";
+import { effectiveDemoMode, effectiveUnbranded, readSettings, writeSettings } from "./settings.mjs";
 
 function verifyBridgeToken(presented, expectedBuffer) {
   if (!expectedBuffer) return true;
@@ -51,11 +52,18 @@ export function createBridgeServer({
   let startedAt = null;
   let notifyTimer = null;
 
-  const snapshot = () => ({
-    running,
-    ...controlStatus(),
-    pendingConsent: consentController.activePromptPayload(),
-  });
+  const snapshot = () => {
+    const demoMode = effectiveDemoMode();
+    const unbranded = effectiveUnbranded();
+    return {
+      running,
+      ...controlStatus(),
+      settings: { ...readSettings(), unbranded, demoMode },
+      unbranded,
+      demoMode,
+      pendingConsent: consentController.activePromptPayload(),
+    };
+  };
 
   const emitStateChange = () => {
     if (notifyTimer) return;
@@ -83,6 +91,8 @@ export function createBridgeServer({
     hostTrustProtocol: 0,
     managedUpdateProtocol: 0,
     approval: approvalMode(),
+    unbranded: effectiveUnbranded(),
+    demoMode: effectiveDemoMode(),
     controlOwner: true,
     pid: process.pid,
     platform: process.platform,
@@ -170,7 +180,7 @@ export function createBridgeServer({
             reply = consent.withSession(req.sessionId, () => ({
               ok: true,
               ...consent.status("local"),
-              host: { trusted, persisted: false, label: "Codewhale Desktop", revoked: false, exclusions: [] },
+              host: { trusted, persisted: false, label: effectiveUnbranded() ? "Desktop" : "Codewhale Desktop", revoked: false, exclusions: [] },
             }));
           } else if (req.tool === "list_sessions") {
             reply = { ok: true, platform: process.platform, tool: req.tool, data: summarizeSessions({ ownerOf: (id) => leases.get(id)?.owner, self: req.sessionId }) };
@@ -187,7 +197,7 @@ export function createBridgeServer({
             const lease = leases.get(req.sessionId);
             reply = await consent.withSession(req.sessionId, () => liveFrameSession(req.sessionId, { max_dimension: req.max_dimension, if_none_match: req.if_none_match, signal: AbortSignal.any([controller.signal, lease.controller.signal]), onStateChange: emitStateChange }));
             if (reply?.ok) {
-              reply = { ...reply, session_gen: lease.resetGen ?? 0 };
+              reply = { ...reply, session_gen: lease.resetGen ?? 0, unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode() };
               if (lease.stopped && lease.stopReason === "user_stopped_sharing" && reply.stopped) {
                 reply = { ...reply, error_code: "sharing_stopped" };
               }
@@ -419,11 +429,19 @@ export function createBridgeServer({
     return { ...res, state: next };
   }
 
+  function setSettings(patch) {
+    writeSettings(patch);
+    const next = snapshot();
+    onStateChange(next);
+    return next;
+  }
+
   return {
     socketPath,
     start,
     stop,
     status: snapshot,
+    setSettings,
     pause,
     resume,
     focusSession: focusActiveSession,

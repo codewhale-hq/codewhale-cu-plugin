@@ -440,6 +440,30 @@ static BOOL cuVirtualDisplayBlockedByMirror(BOOL isMirrored, NSString *allowEnv)
   return isMirrored && ![allowEnv isEqualToString:@"1"];
 }
 
+static BOOL cuContainerUnbranded(void) {
+  NSString *env = [NSProcessInfo.processInfo.environment objectForKey:@"CODEWHALE_CU_UNBRANDED"];
+  if(env.length) {
+    NSString *lower = [[env stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    if([lower isEqualToString:@"1"] || [lower isEqualToString:@"true"]) return YES;
+    if([lower isEqualToString:@"0"] || [lower isEqualToString:@"false"]) return NO;
+  }
+  NSString *demoEnv = [NSProcessInfo.processInfo.environment objectForKey:@"CODEWHALE_CU_DEMO_MODE"];
+  BOOL demoExplicitOff = NO;
+  if(demoEnv.length) {
+    NSString *lower = [[demoEnv stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    if([lower isEqualToString:@"1"] || [lower isEqualToString:@"true"]) return YES;
+    if([lower isEqualToString:@"0"] || [lower isEqualToString:@"false"]) demoExplicitOff = YES;
+  }
+  NSString *dir = [NSProcessInfo.processInfo.environment objectForKey:@"CODEWHALE_CU_STATE_DIR"];
+  if(!dir.length) dir = [NSHomeDirectory() stringByAppendingPathComponent:@".codewhale-cu"];
+  NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"settings.json"]];
+  if(!data) return NO;
+  NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if(![parsed isKindOfClass:NSDictionary.class]) return NO;
+  return ([parsed[@"unbranded"] isKindOfClass:NSNumber.class] && [parsed[@"unbranded"] boolValue])
+    || (!demoExplicitOff && [parsed[@"demoMode"] isKindOfClass:NSNumber.class] && [parsed[@"demoMode"] boolValue]);
+}
+
 static BOOL cuContainerEnsureDisplay(CGDirectDisplayID *outDid, CGRect *outBounds, NSString **why) {
   cuContainerInit();
   NSString *allowMirror = [NSProcessInfo.processInfo.environment objectForKey:@"CODEWHALE_CU_VIRTUAL_ALLOW_MIRRORED"];
@@ -499,7 +523,7 @@ static BOOL cuContainerEnsureDisplay(CGDirectDisplayID *outDid, CGRect *outBound
       if(serial == 0) serial = 1u;
       BOOL hiDpi = [[NSProcessInfo.processInfo.environment objectForKey:@"CODEWHALE_CU_VIRTUAL_HIDPI"] isEqualToString:@"1"];
       CUVirtualDisplayDescriptorProxy *desc = (CUVirtualDisplayDescriptorProxy *)[descCls new];
-      desc.name = @"Codewhale Container";
+      desc.name = cuContainerUnbranded() ? @"App Container" : @"Codewhale Container";
       desc.maxPixelsWide = hiDpi ? 2880 : 1440;
       desc.maxPixelsHigh = hiDpi ? 1800 : 900;
       desc.sizeInMillimeters = CGSizeMake(344, 215);

@@ -184,7 +184,7 @@ export function buildMac(out, { rebuildLauncher = false, nodeRuntime } = {}) {
     signMacCode(helper, identity);
     const practiceApp = path.join(contents, "Resources", "Practice.app");
     fs.mkdirSync(path.join(practiceApp, "Contents", "MacOS"), { recursive: true });
-    fs.writeFileSync(path.join(practiceApp, "Contents", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${APP_ID}.practice</string><key>CFBundleExecutable</key><string>practice</string><key>CFBundleName</key><string>Codewhale Practice</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>`);
+    fs.writeFileSync(path.join(practiceApp, "Contents", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${APP_ID}.practice</string><key>CFBundleExecutable</key><string>practice</string><key>CFBundleName</key><string>Practice</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>`);
     const practice = path.join(practiceApp, "Contents", "MacOS", "practice");
     const checked = spawnSync("clang", ["-fobjc-arc", "-Os", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=13.0", "-framework", "Cocoa", "-framework", "CoreGraphics", path.join(ROOT, "app", "macos", "practice.m"), "-o", practice], { encoding: "utf8" });
     if (checked.status !== 0) throw new Error(`practice window build failed: ${checked.stderr}`);

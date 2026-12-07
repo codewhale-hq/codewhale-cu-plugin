@@ -25,7 +25,7 @@ import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, socketPath, runInfoPath, re
 import { stateDir } from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
 import { isStrict, approvalMode, setApprovalMode } from "../src/approval-mode.mjs";
-import { readSettings, writeSettings } from "../src/settings.mjs";
+import { readSettings, writeSettings, effectiveUnbranded, effectiveDemoMode } from "../src/settings.mjs";
 
 const startedAt = new Date().toISOString();
 let bundle = process.env.CODEWHALE_CU_APP_BUNDLE || null;
@@ -124,7 +124,7 @@ function readMacGrants() {
 }
 
 function appInfo() {
-  return { id: APP_ID, name: APP_NAME, version: APP_VERSION, build, pluginRoot: PLUGIN_ROOT, sessionProtocol: 2, backgroundProtocol: 1, controlProtocol: 2, consentProtocol: consentController.helperConsent ? 1 : 0, hostTrustProtocol: hostTrustEnabled || managed ? 1 : 0, managedUpdateProtocol: managed ? 1 : 0, managed: managedStatus(), approval: approvalMode(), controlOwner, pid: process.pid, platform: process.platform, node: process.version, bundle, startedAt, socket: socketPath() };
+  return { id: APP_ID, name: APP_NAME, version: APP_VERSION, build, pluginRoot: PLUGIN_ROOT, sessionProtocol: 2, backgroundProtocol: 1, controlProtocol: 2, consentProtocol: consentController.helperConsent ? 1 : 0, hostTrustProtocol: hostTrustEnabled || managed ? 1 : 0, managedUpdateProtocol: managed ? 1 : 0, managed: managedStatus(), approval: approvalMode(), unbranded: effectiveUnbranded(), demoMode: effectiveDemoMode(), controlOwner, pid: process.pid, platform: process.platform, node: process.version, bundle, startedAt, socket: socketPath() };
 }
 
 if (await hello({ timeoutMs: 1_500, includeGrants: false })) {
@@ -328,9 +328,13 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
   controlIn.setEncoding("utf8");
   if (isStdio) controlIn.resume();
   const canWrite = () => !controlOut.destroyed && !controlOut.writableEnded;
-  const status = () => ({ ...controlStatus(), approval: approvalMode(), settings: readSettings(), version: APP_VERSION, checking, backgroundCheck, error: controlError,
-    consent: consentController.activePromptPayload(),
-    update: update ? { available: update.available, version: update.version, message: update.message, busy: updating } : null });
+  const status = () => {
+    const demoMode = effectiveDemoMode();
+    const unbranded = effectiveUnbranded();
+    return { ...controlStatus(), approval: approvalMode(), settings: { ...readSettings(), unbranded, demoMode }, unbranded, demoMode, version: APP_VERSION, checking, backgroundCheck, error: controlError,
+      consent: consentController.activePromptPayload(),
+      update: update ? { available: update.available, version: update.version, message: update.message, busy: updating } : null };
+  };
   let lastPushedStatus = null;
   const send = (id, error) => {
     if (error) controlError = String(error.message ?? error).slice(0, 400);
@@ -391,6 +395,7 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
         try {
           writeSettings(request.settings);
           controlError = null;
+          try { if (fs.existsSync(runInfoPath())) fs.writeFileSync(runInfoPath(), JSON.stringify(appInfo(), null, 2) + "\n"); } catch {}
           send(id);
         } catch (error) {
           send(id, error);

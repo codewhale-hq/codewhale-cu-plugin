@@ -23,6 +23,14 @@ static NSString *cuConsentClean(id value, NSUInteger limit) {
   return trimmed.length>limit?[trimmed substringToIndex:limit]:trimmed;
 }
 
+static NSString *cuConsentNeutralize(NSString *text, BOOL unbranded) {
+  if(!unbranded || !text.length) return text;
+  NSString *out=[text stringByReplacingOccurrencesOfString:@"Codewhale Computer Use" withString:@"Computer Use" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
+  out=[out stringByReplacingOccurrencesOfString:@"Codewhale Desktop" withString:@"Desktop" options:NSCaseInsensitiveSearch range:NSMakeRange(0,out.length)];
+  out=[out stringByReplacingOccurrencesOfString:@"Codewhale" withString:@"Computer Use" options:NSCaseInsensitiveSearch range:NSMakeRange(0,out.length)];
+  return out;
+}
+
 @interface CUConsentPanel : NSObject <NSWindowDelegate>
 @property(retain) NSPanel *panel;
 @property(copy) NSString *promptID;
@@ -38,6 +46,7 @@ static NSString *cuConsentClean(id value, NSUInteger limit) {
 @property(assign) BOOL authenticating;
 @property(assign) BOOL answered;
 @property(assign) BOOL ownsClose;
+@property(assign) BOOL unbranded;
 - (void)handle:(id)prompt;
 @end
 
@@ -70,12 +79,12 @@ static NSString *cuConsentClean(id value, NSUInteger limit) {
   self.host=[prompt[@"host"] isKindOfClass:NSDictionary.class]?prompt[@"host"]:nil;
   self.answered=NO; self.authenticating=NO;
   self.expires=[NSDate dateWithTimeIntervalSince1970:[prompt[@"expiresAt"] doubleValue]/1000.0];
-  NSString *headline=cuConsentClean(prompt[@"headline"],240);
-  NSString *reason=cuConsentClean(prompt[@"reason"],90);
+  NSString *headline=cuConsentNeutralize(cuConsentClean(prompt[@"headline"],240),self.unbranded);
+  NSString *reason=cuConsentNeutralize(cuConsentClean(prompt[@"reason"],90),self.unbranded);
   self.reason=reason.length?reason:@"approve this Computer Use request";
   NSMutableArray *rows=[NSMutableArray array];
   NSArray *lines=[prompt[@"lines"] isKindOfClass:NSArray.class]?prompt[@"lines"]:@[];
-  for(id line in lines) { if(rows.count>=8) break; NSString *clean=cuConsentClean(line,240); if(clean.length) [rows addObject:clean]; }
+  for(id line in lines) { if(rows.count>=8) break; NSString *clean=cuConsentNeutralize(cuConsentClean(line,240),self.unbranded); if(clean.length) [rows addObject:clean]; }
   LAContext *probe=[[LAContext new] autorelease]; NSError *unavailable=nil;
   BOOL canAuthenticate=[probe canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&unavailable];
 

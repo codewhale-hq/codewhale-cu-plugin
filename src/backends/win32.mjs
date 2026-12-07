@@ -9,7 +9,7 @@ import { createBrowser } from "../browser-cdp.mjs";
 import { pngSize } from "../png-size.mjs";
 import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
 import { stateDir } from "../registry.mjs";
-import { effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion } from "../settings.mjs";
+import { effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion, effectiveUnbranded, effectiveDemoMode } from "../settings.mjs";
 import { isStrict } from "../approval-mode.mjs";
 import { findWinCsc } from "../win32-compile.mjs";
 
@@ -597,6 +597,8 @@ Write-Output ('{"x": ' + $p.X + ', "y": ' + $p.Y + '}');`);
       streaming: false,
       mode: foregroundInput ? "foreground" : "background",
       reduce_motion: effectiveReduceMotion(),
+      unbranded: effectiveUnbranded(),
+      demo_mode: effectiveDemoMode(),
       pointer: null,
     };
     if (!useNativeAgent || (!boundApp && !container?.window_id)) return base;

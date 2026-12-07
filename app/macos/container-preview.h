@@ -53,6 +53,50 @@ static CGImageRef cuCodewhaleCursorImage(void) {
   return cached;
 }
 
+static CGImageRef cuNeutralCursorImage(void) {
+  static CGImageRef cached = NULL;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    const size_t pxSide = 64;
+    const CGFloat ptSide = 32.0;
+    const CGFloat pad = 5.0;
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, pxSide, pxSide, 8, pxSide * 4, rgb, (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst));
+    CGColorSpaceRelease(rgb);
+    if(!ctx) return;
+    CGContextScaleCTM(ctx, 2.0, 2.0);
+    CGContextTranslateCTM(ctx, 0, ptSide);
+    CGContextScaleCTM(ctx, 1.0, -1.0);
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathMoveToPoint(path, NULL, pad, pad);
+    CGPathAddLineToPoint(path, NULL, pad, pad + 17.5);
+    CGPathAddLineToPoint(path, NULL, pad + 4.3, pad + 13.6);
+    CGPathAddLineToPoint(path, NULL, pad + 7.4, pad + 20.0);
+    CGPathAddLineToPoint(path, NULL, pad + 9.8, pad + 18.8);
+    CGPathAddLineToPoint(path, NULL, pad + 6.7, pad + 12.6);
+    CGPathAddLineToPoint(path, NULL, pad + 12.0, pad + 12.3);
+    CGPathCloseSubpath(path);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSaveGState(ctx);
+    CGColorRef shadowColor = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.40);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, -1.0), 2.0, shadowColor);
+    CGColorRelease(shadowColor);
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.98);
+    CGContextSetLineWidth(ctx, 2.6);
+    CGContextAddPath(ctx, path);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+    CGContextSetRGBFillColor(ctx, 0.06, 0.06, 0.06, 1.0);
+    CGContextAddPath(ctx, path);
+    CGContextFillPath(ctx);
+    CGPathRelease(path);
+    cached = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+  });
+  return cached;
+}
+
 @interface CUContainerActionButton : NSButton
 @end
 @implementation CUContainerActionButton
@@ -91,10 +135,12 @@ static CGImageRef cuCodewhaleCursorImage(void) {
 @property(assign) BOOL hovering;
 @property(assign) BOOL hasCursor;
 @property(assign) BOOL reduceMotionOverride;
+@property(assign) BOOL unbrandedOverride;
 @property(retain) NSTimer *cursorFade;
 - (void)presentSurface:(IOSurfaceRef)surface size:(CGSize)size;
 - (void)clearVideo;
 - (void)setHoverHintText:(NSString *)text;
+- (void)setUnbrandedMode:(BOOL)unbranded;
 - (void)showCursorAtNormX:(CGFloat)nx normY:(CGFloat)ny click:(BOOL)click clicks:(NSInteger)clicks kind:(NSString *)kind hasFrom:(BOOL)hasFrom fromNormX:(CGFloat)fromNx fromNormY:(CGFloat)fromNy scrollDx:(double)scrollDx scrollDy:(double)scrollDy;
 - (void)showCursorAtNormX:(CGFloat)nx normY:(CGFloat)ny click:(BOOL)click;
 - (void)hideCursor;
@@ -117,7 +163,7 @@ static CGImageRef cuCodewhaleCursorImage(void) {
     self.cursorLayer.bounds = CGRectMake(0, 0, 32, 32);
     self.cursorLayer.anchorPoint = CGPointMake(5.0 / 32.0, 1.0 - 5.0 / 32.0);
     self.cursorLayer.contentsScale = 2.0;
-    self.cursorLayer.contents = (id)cuCodewhaleCursorImage();
+    self.cursorLayer.contents = (id)(cuInitialUnbrandedSetting() ? cuNeutralCursorImage() : cuCodewhaleCursorImage());
     self.cursorLayer.opacity = 0;
     [self.overlayLayer addSublayer:self.cursorLayer];
     self.placeholder = [NSTextField labelWithString:@"Starting live container view…"];
@@ -176,6 +222,13 @@ static CGImageRef cuCodewhaleCursorImage(void) {
   self.toolTip = next;
   [self setAccessibilityLabel:next];
   [self layoutHoverPill];
+}
+- (void)setUnbrandedMode:(BOOL)unbranded {
+  self.unbrandedOverride = unbranded;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  self.cursorLayer.contents = (id)(unbranded ? cuNeutralCursorImage() : cuCodewhaleCursorImage());
+  [CATransaction commit];
 }
 - (void)setHoverPillVisible:(BOOL)visible {
   if(!self.hoverPill) return;
@@ -302,7 +355,7 @@ static CGImageRef cuCodewhaleCursorImage(void) {
   CGPathAddLineToPoint(path, NULL, toPt.x, toPt.y);
   wake.path = path;
   CGPathRelease(path);
-  wake.strokeColor = cuPreviewColor(0x69, 0xDA, 0xE4, 0.5).CGColor;
+  wake.strokeColor = (self.unbrandedOverride ? cuPreviewColor(0xE8, 0xEC, 0xF2, 0.45) : cuPreviewColor(0x69, 0xDA, 0xE4, 0.5)).CGColor;
   wake.fillColor = nil;
   wake.lineWidth = 2.0;
   wake.lineCap = kCALineCapRound;
@@ -325,8 +378,8 @@ static CGImageRef cuCodewhaleCursorImage(void) {
   CGPathAddLineToPoint(path, NULL, toPt.x, toPt.y);
   drag.path = path;
   CGPathRelease(path);
-  drag.strokeColor = cuPreviewColor(0x69, 0xDA, 0xE4, 0.85).CGColor;
-  drag.fillColor = cuPreviewColor(0x69, 0xDA, 0xE4, 0.35).CGColor;
+  drag.strokeColor = (self.unbrandedOverride ? cuPreviewColor(0xE8, 0xEC, 0xF2, 0.78) : cuPreviewColor(0x69, 0xDA, 0xE4, 0.85)).CGColor;
+  drag.fillColor = (self.unbrandedOverride ? cuPreviewColor(0xE8, 0xEC, 0xF2, 0.3) : cuPreviewColor(0x69, 0xDA, 0xE4, 0.35)).CGColor;
   drag.lineWidth = 1.8;
   drag.lineDashPattern = @[@5, @4];
   drag.lineCap = kCALineCapRound;
@@ -366,7 +419,7 @@ static CGImageRef cuCodewhaleCursorImage(void) {
   }
   chev.path = p;
   CGPathRelease(p);
-  chev.strokeColor = cuPreviewColor(0x69, 0xDA, 0xE4, 0.95).CGColor;
+  chev.strokeColor = (self.unbrandedOverride ? cuPreviewColor(0xE8, 0xEC, 0xF2, 0.9) : cuPreviewColor(0x69, 0xDA, 0xE4, 0.95)).CGColor;
   chev.fillColor = nil;
   chev.lineWidth = 2.0;
   chev.lineCap = kCALineCapRound;
@@ -424,7 +477,7 @@ static CGImageRef cuCodewhaleCursorImage(void) {
     if([kind isEqualToString:@"double_click"] && effectiveClicks < 2) effectiveClicks = 2;
     if(effectiveClicks >= 1) {
       BOOL isRight = [kind isEqualToString:@"right_click"] || [kind isEqualToString:@"context"];
-      NSColor *ringColor = isRight ? cuPreviewColor(0xF0, 0xBE, 0x82, 1.0) : cuPreviewColor(0x69, 0xDA, 0xE4, 1.0);
+      NSColor *ringColor = isRight ? cuPreviewColor(0xF0, 0xBE, 0x82, 1.0) : (self.unbrandedOverride ? cuPreviewColor(0xE8, 0xEC, 0xF2, 0.92) : cuPreviewColor(0x69, 0xDA, 0xE4, 1.0));
       [self spawnClickRingAt:pt color:ringColor delay:0.0 maxScale:1.4];
       if(effectiveClicks >= 2) {
         [self spawnClickRingAt:pt color:ringColor delay:0.11 maxScale:1.65];
@@ -502,6 +555,7 @@ API_AVAILABLE(macos(14.0))
 @property(assign) BOOL userHidden;
 @property(assign) BOOL autoShowPreviewPref;
 @property(assign) BOOL reduceMotionPref;
+@property(assign) BOOL unbrandedPref;
 @property(assign) BOOL hasAppliedSettings;
 @property(assign) BOOL panelVisibleFlag;
 @property(assign) BOOL frameDispatchPending;
@@ -525,6 +579,7 @@ API_AVAILABLE(macos(14.0))
   if(self) {
     _sampleQueue = dispatch_queue_create("net.codewhale.computer-use.container-preview", DISPATCH_QUEUE_SERIAL);
     _userHidden = YES;
+    _unbrandedPref = cuInitialUnbrandedSetting();
     _revokedSessionIds = [[NSMutableSet alloc] init];
   }
   return self;
@@ -629,6 +684,22 @@ API_AVAILABLE(macos(14.0))
   btn.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.10].CGColor;
   return btn;
 }
+- (NSImage *)headerBrandImageForUnbranded:(BOOL)unbranded {
+  if(unbranded) {
+    NSImage *sym = [NSImage imageWithSystemSymbolName:@"macwindow" accessibilityDescription:@"Computer Use"];
+    if(!sym) sym = [NSImage imageWithSystemSymbolName:@"desktopcomputer" accessibilityDescription:@"Computer Use"];
+    if(sym) return sym;
+  }
+  NSImage *brandImg = nil;
+  NSString *appIconPath = [NSBundle.mainBundle pathForResource:@"AppIcon" ofType:@"icns"];
+  if(appIconPath.length) brandImg = [[[NSImage alloc] initWithContentsOfFile:appIconPath] autorelease];
+  if(!brandImg) {
+    NSString *menuIconPath = [NSBundle.mainBundle pathForResource:@"MenuBarIcon" ofType:@"png"];
+    if(menuIconPath.length) brandImg = [[[NSImage alloc] initWithContentsOfFile:menuIconPath] autorelease];
+  }
+  if(!brandImg) brandImg = NSApp.applicationIconImage;
+  return brandImg;
+}
 - (void)buildPanel {
   NSScreen *screen = cuPhysicalScreen(nil, [self currentVirtualDisplayId]);
   NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
@@ -639,7 +710,7 @@ API_AVAILABLE(macos(14.0))
                                                      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskResizable
                                                        backing:NSBackingStoreBuffered
                                                          defer:NO] autorelease];
-  self.panel.title = @"Codewhale Container";
+  self.panel.title = self.unbrandedPref ? @"App Container" : @"Codewhale Container";
   self.panel.delegate = self;
   self.panel.opaque = NO;
   self.panel.backgroundColor = NSColor.clearColor;
@@ -683,17 +754,10 @@ API_AVAILABLE(macos(14.0))
   self.headerBottomBorder.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.08].CGColor;
   [self.headerBar addSubview:self.headerBottomBorder];
 
-  NSImage *brandImg = nil;
-  NSString *appIconPath = [NSBundle.mainBundle pathForResource:@"AppIcon" ofType:@"icns"];
-  if(appIconPath.length) brandImg = [[[NSImage alloc] initWithContentsOfFile:appIconPath] autorelease];
-  if(!brandImg) {
-    NSString *menuIconPath = [NSBundle.mainBundle pathForResource:@"MenuBarIcon" ofType:@"png"];
-    if(menuIconPath.length) brandImg = [[[NSImage alloc] initWithContentsOfFile:menuIconPath] autorelease];
-  }
-  if(!brandImg) brandImg = NSApp.applicationIconImage;
   self.brandIconView = [[[NSImageView alloc] initWithFrame:NSMakeRect(10, 12, 16, 16)] autorelease];
   self.brandIconView.imageScaling = NSImageScaleProportionallyUpOrDown;
-  self.brandIconView.image = brandImg;
+  self.brandIconView.image = [self headerBrandImageForUnbranded:self.unbrandedPref];
+  self.brandIconView.contentTintColor = self.unbrandedPref ? cuPreviewColor(0xED, 0xF1, 0xF7, 0.88) : nil;
   [self.headerBar addSubview:self.brandIconView];
 
   self.statusDot = [[[NSView alloc] initWithFrame:NSMakeRect(32, 17, 7, 7)] autorelease];
@@ -702,7 +766,7 @@ API_AVAILABLE(macos(14.0))
   self.statusDot.layer.backgroundColor = cuPreviewColor(0x7F, 0xDF, 0xC8, 1.0).CGColor;
   [self.headerBar addSubview:self.statusDot];
 
-  self.titleLabel = [NSTextField labelWithString:@"Codewhale"];
+  self.titleLabel = [NSTextField labelWithString:self.unbrandedPref ? @"Computer Use" : @"Codewhale"];
   self.titleLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
   self.titleLabel.textColor = cuPreviewColor(0xED, 0xF1, 0xF7, 1.0);
   self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -758,6 +822,7 @@ API_AVAILABLE(macos(14.0))
   self.videoView = [[[CUContainerVideoView alloc] initWithFrame:NSMakeRect(0, 0, w, h - barH)] autorelease];
   self.videoView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   self.videoView.reduceMotionOverride = self.reduceMotionPref;
+  [self.videoView setUnbrandedMode:self.unbrandedPref];
   __block CUContainerPreviewController *weakSelf = self;
   self.videoView.onClickZoom = ^{ [weakSelf focusCurrentSession]; };
   [root addSubview:self.videoView];
@@ -1111,12 +1176,17 @@ API_AVAILABLE(macos(14.0))
   BOOL containerModeOff = settings && [settings[@"containerMode"] isKindOfClass:NSString.class] && [settings[@"containerMode"] isEqual:@"off"];
   BOOL nextAutoShow = settings ? cuNumberBool(settings[@"autoShowPreview"]) : NO;
   BOOL nextReduce = settings ? cuNumberBool(settings[@"reduceMotion"]) : NO;
+  BOOL nextUnbranded = cuStateUnbranded(state);
   BOOL prevAutoShow = self.autoShowPreviewPref;
   BOOL settingsInitialized = self.hasAppliedSettings;
   self.autoShowPreviewPref = nextAutoShow;
   self.reduceMotionPref = nextReduce;
+  self.unbrandedPref = nextUnbranded;
   self.hasAppliedSettings = YES;
-  if(self.videoView) self.videoView.reduceMotionOverride = nextReduce;
+  if(self.videoView) {
+    self.videoView.reduceMotionOverride = nextReduce;
+    [self.videoView setUnbrandedMode:nextUnbranded];
+  }
   if(containerModeOff) {
     [self invalidate];
     return NO;
@@ -1170,9 +1240,12 @@ API_AVAILABLE(macos(14.0))
   BOOL parked = cuNumberBool(target[@"parked"]);
   BOOL foreground = [selected[@"mode"] isEqual:@"foreground"];
   BOOL pending = cuNumberBool(state[@"cleanupPending"]);
-  NSDictionary *headerKey = @{ @"name": name, @"paused": @(paused), @"parked": @(parked), @"foreground": @(foreground), @"pending": @(pending) };
+  NSDictionary *headerKey = @{ @"name": name, @"paused": @(paused), @"parked": @(parked), @"foreground": @(foreground), @"pending": @(pending), @"unbranded": @(nextUnbranded) };
   if(![self.renderedHeader isEqual:headerKey]) {
     self.renderedHeader = headerKey;
+    self.panel.title = nextUnbranded ? @"App Container" : @"Codewhale Container";
+    self.brandIconView.image = [self headerBrandImageForUnbranded:nextUnbranded];
+    self.brandIconView.contentTintColor = nextUnbranded ? cuPreviewColor(0xED, 0xF1, 0xF7, 0.88) : nil;
     self.titleLabel.stringValue = name;
     self.subtitleLabel.stringValue = paused ? @"Paused" : (parked ? @"Virtual container" : (foreground ? @"Foreground" : @"Background"));
     self.subtitleLabel.textColor = paused ? cuPreviewColor(0xF0, 0xBE, 0x82, 0.95) : (foreground ? cuPreviewColor(0xF0, 0xBE, 0x82, 0.95) : cuPreviewColor(0x7F, 0xDF, 0xC8, 0.95));

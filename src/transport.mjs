@@ -8,6 +8,7 @@ import { run, runOk, runInputLease, startAgent, ExecError, currentSignal } from 
 import { ensureApp, appSessionRequest, getLocalSessionEpoch, onAppSessionReconnect } from "./app-socket.mjs";
 import { sshArgv, sshDestination, sshOptions, validateSshTarget } from "./ssh-args.mjs";
 import { PLATFORMS } from "./registry.mjs";
+import { effectiveDemoMode } from "./settings.mjs";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -85,7 +86,8 @@ export function appExec(app, sessionId = SESSION_ID) {
     remote(request, opts = {}) {
       if (sessionId === SESSION_ID && appSessionClosed) throw Object.assign(new ExecError("Computer session was closed; start a new MCP session to use the local helper again"), { code: "app_session_closed" });
       usedApp = true;
-      return appSessionRequest({ ...request, sessionId }, { timeoutMs: opts.timeoutMs ?? 30_000, safeAfterRestart: APP_SAFE_AFTER_RESTART });
+      const demoLong = effectiveDemoMode() && ["type", "set_value", "left_click_drag", "scroll"].includes(request?.tool);
+      return appSessionRequest({ ...request, sessionId }, { timeoutMs: opts.timeoutMs ?? (demoLong ? 120_000 : 30_000), safeAfterRestart: APP_SAFE_AFTER_RESTART });
     },
   };
 }

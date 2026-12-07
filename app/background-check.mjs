@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { handle, closeSession, resolveConsentApp } from "../src/app-handler.mjs";
 import { APP_ID } from "../src/app-socket.mjs";
 import * as consent from "../src/consent.mjs";
+import { effectiveUnbranded } from "../src/settings.mjs";
 
 /** Uses the same daemon backend and cancellation path as connected hosts. */
 export async function runBackgroundCheck({ bundle, demoDirectory, onStateChange } = {}) {
@@ -16,7 +17,8 @@ export async function runBackgroundCheck({ bundle, demoDirectory, onStateChange 
   const sessionId = `setup-${crypto.randomUUID()}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
-  const child = spawn(executable, [], { stdio: ["ignore", "pipe", "pipe"] });
+  const unbranded = effectiveUnbranded();
+  const child = spawn(executable, [], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CODEWHALE_CU_UNBRANDED: unbranded ? "1" : "0" } });
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "cu-setup-capture-"));
   let ready = false, applied = null, latest = null, buffer = "", spawnError = null;
   child.on("error", error => { spawnError = error; });
@@ -72,7 +74,7 @@ export async function runBackgroundCheck({ bundle, demoDirectory, onStateChange 
     const focus = await call("resolve_element", { app_ref: { pid: child.pid }, windowIndex: entry.windowIndex, path: entry.path });
     if (!focus.found) throw new Error("The practice text field changed. Run the check again.");
     await call("left_click", { target: { ...focus.element, type: "element", app_ref: { pid: child.pid } } });
-    const phrase = "Background check complete 🐋";
+    const phrase = unbranded ? "Background check complete" : "Background check complete 🐋";
     await call("type", { text: phrase });
     if (demoDirectory) await call("screenshot", { app_ref: { pid: child.pid }, path: path.join(demoDirectory, "02-entered.png") });
     const button = await call("resolve_element", { app_ref: { pid: child.pid }, windowIndex: apply.windowIndex, path: apply.path });
