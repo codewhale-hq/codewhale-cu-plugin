@@ -23,6 +23,11 @@ import { createNativePrompt, DECLINED_MESSAGE } from "../src/native-prompt.mjs";
 import { isStrict, strictFor, approvalMode, unnamedAppCode } from "../src/approval-mode.mjs";
 import { effectiveContainerMode, effectiveDemoMode, effectiveReduceMotion, effectiveUnbranded } from "../src/settings.mjs";
 import { createRecorder, readTrajectory, listTrajectories, resolveTrajectory, isTrajectoryTool, containsObservationPin } from "../src/trajectory.mjs";
+import { formatMarkdownTree, formatMarkdownDiff } from "../src/observation-format.mjs";
+import { executeBatch } from "../src/batch-engine.mjs";
+import { executeRunScript, validateRunScriptArgs, isRunScriptDisabled } from "../src/script-runner.mjs";
+import { TurnTracker, planFastForward, buildFfmpegFastForwardFilter } from "../src/recordings.mjs";
+import { withStepPacing, pacingFromArgs } from "../src/step-pacing.mjs";
 
 const SERVER_NAME = "codewhale-cu";
 const MAX_STDIN_LINE_BYTES = 1024 * 1024;
@@ -62,6 +67,12 @@ let actionSeq = 0;
 const activeActions = new Map();
 const recentActionsByComputer = new Map();
 const lastActionPointerByComputer = new Map();
+const activeRecordingTrackers = new Map();
+const TURN_TRACK_SKIP = new Set([
+  "recording_start", "recording_stop", "recording_status", "recording_list",
+  "ui_live_frame", "ui_control", "run_actions", "run_script",
+  "computer_list", "consent_status", "list_sessions", "trajectory_status",
+]);
 onLocalSessionReconnect(({ sessionId }) => {
   if (sessionId !== SESSION_ID) return;
   const targets = new Set(["local"]);
@@ -678,6 +689,9 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
   }
   if (interactive) {
     rows = rows.filter(isInteractiveElement);
+    if (!full) {
+      rows = rows.filter((el) => el.focused === true || !el.size || (el.size.w > 1 && el.size.h > 1));
+    }
   }
   if (role) rows = rows.filter((el) => el.role === role);
   if (query) {
@@ -788,6 +802,7 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   const ephemeral = args.ephemeral === true || (bindWhen && (result.found === false || !bindWhen({ matched: filteredPublic.matched, tree_truncated: result.truncated === true })));
   const compact = args.detail === "compact" || args.compact === true;
   const detail = args.detail === "full" ? "full" : compact ? "compact" : "summary";
+  const format = args.format === "markdown" ? "markdown" : "json";
   const options = { detail, window_id: args.window_id ?? null, query: args.query ?? null, role: args.role ?? null,
     interactive: args.interactive === true, exact: args.exact === true,
     limit: args.limit ?? null, offset: args.offset ?? 0, include_ocr: args.include_ocr === true };
@@ -797,11 +812,107 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   const baseline = baseId ? appStates.get(baseId) : null;
   if (baseline && baseline.computerId !== computer.id) throw new ServerError("state_wrong_computer", "since belongs to another computer — observe this computer first");
   const state_id = ephemeral ? null : rememberState(computer, app_ref, result);
+  const elementsWithRefs = filteredPublic.elements.map(element => ({ ...element, ...(state_id ? { ref: `${state_id}:${element.index}` } : {}) }));
+
+  const findFocusedSummary = (visibleList) => {
+    if (ephemeral || !state_id) return null;
+    const raw = result.elements ?? [];
+    const fi = raw.findIndex((el) => el?.focused === true);
+    if (fi === -1) return null;
+    const focusedEl = raw[fi];
+    const idx = focusedEl.index ?? fi;
+    if (visibleList.some((e) => e.index === idx)) return null;
+    const lbl = focusedEl.label != null ? String(focusedEl.label).slice(0, 80) : "";
+    const val = focusedEl.value != null ? String(focusedEl.value).slice(0, 80) : "";
+    return {
+      ref: `${state_id}:${idx}`,
+      role: focusedEl.role,
+      ...(lbl ? { label: lbl } : {}),
+      ...(val ? { value: val } : {}),
+    };
+  };
+
+  if (format === "markdown") {
+    const buildMd = (list, truncatedFlag, extra = {}) => {
+      const rendered = formatMarkdownTree(list, { rawElements: result.elements, stateId: state_id });
+      const out = {
+        ...result,
+        ...filteredPublic,
+        format: "markdown",
+        state_id,
+        tree_markdown: rendered.markdown,
+        returned: rendered.count,
+        truncated: truncatedFlag,
+        detail,
+        tree_truncated: result.truncated === true,
+        ...(rendered.collapsed ? { collapsed_wrappers: rendered.collapsed } : {}),
+        note: ephemeral
+          ? "Ephemeral poll: elements are not bound to a state_id."
+          : "Pass an element ref [s-...:<index>] as target. Refs pin this observation and computer; re-observe after UI changes.",
+        ...extra,
+      };
+      delete out.elements;
+      if (compact && out.ocr && args.include_ocr !== true) delete out.ocr;
+      return out;
+    };
+    let curList = elementsWithRefs;
+    let mdView = buildMd(curList, filteredPublic.truncated === true);
+    if (JSON.stringify(mdView).length > STATE_CHAR_BUDGET && mdView.ocr) {
+      mdView = { ...mdView, ocr: { status: mdView.ocr.status ?? "omitted", omitted: true, reason: "ocr_too_large", note: "OCR omitted so this observation stays readable. Retry include_ocr with ocr_region, query, or a smaller window." }, truncated: true };
+    }
+    while (curList.length > 4 && JSON.stringify(mdView).length > STATE_CHAR_BUDGET) {
+      curList = curList.slice(0, Math.max(4, Math.floor(curList.length / 2)));
+      mdView = buildMd(curList, true, {
+        next_offset: (filteredPublic.offset ?? 0) + curList.length,
+        note: "Observation truncated to keep the transport intact. Pass query, role, limit and offset; do not retry an unfiltered dump.",
+      });
+    }
+    if (mdView.truncated === true && Object.keys(roleCounts).length) {
+      mdView = { ...mdView, role_counts: Object.fromEntries(Object.entries(roleCounts).sort((a, b) => b[1] - a[1]).slice(0, 12)) };
+    }
+    const focusedSummary = findFocusedSummary(curList);
+    if (focusedSummary && !args.since) mdView = { ...mdView, focused_element: focusedSummary };
+    if (!ephemeral) {
+      Object.assign(appStates.get(state_id), {
+        view: {
+          elements: curList.map(({ ref, ...element }) => element),
+          options,
+          identity,
+          truncated: mdView.truncated,
+          treeTruncated: result.truncated === true,
+        },
+      });
+    }
+    if (!args.since || ephemeral) return mdView;
+    const previous = baseline?.view;
+    if (!previous || !isDeepStrictEqual(previous.options, options) || !isDeepStrictEqual(previous.identity, identity) ||
+        previous.truncated || mdView.truncated || previous.treeTruncated || result.truncated === true || args.include_ocr) {
+      return { ...mdView, ...(focusedSummary ? { focused_element: focusedSummary } : {}), delta: false, resync_required: true, note: "Full observation: the baseline expired, changed scope, or was incomplete. Use this state_id for the next since read." };
+    }
+    const diffRes = formatMarkdownDiff(previous.elements, curList, { rawElements: result.elements, stateId: state_id });
+    const current = new Set(curList.map((el) => el.index));
+    const removed_indices = previous.elements.filter((el) => !current.has(el.index)).map((el) => el.index);
+    const { tree_markdown: _tm, ...diffBase } = mdView;
+    return {
+      ...diffBase,
+      tree_diff: diffRes.diff,
+      added: diffRes.added,
+      changed: diffRes.changed,
+      removed: diffRes.removed,
+      returned: diffRes.added + diffRes.changed,
+      delta: true,
+      base_state_id: baseId,
+      removed_indices,
+      unchanged: diffRes.unchanged,
+      note: "Markdown diff (+ added, ~ changed, - removed). Returned refs pin the new observation. Re-observe after UI changes.",
+    };
+  }
+
   const data = {
     ...result,
     ...filteredPublic,
     state_id,
-    elements: filteredPublic.elements.map(element => ({ ...element, ...(state_id ? { ref: `${state_id}:${element.index}` } : {}) })),
+    elements: elementsWithRefs,
     detail,
     tree_truncated: result.truncated === true,
     note: ephemeral
@@ -815,25 +926,7 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   if (view.truncated === true && Object.keys(roleCounts).length) {
     view = { ...view, role_counts: Object.fromEntries(Object.entries(roleCounts).sort((a, b) => b[1] - a[1]).slice(0, 12)) };
   }
-  let focusedSummary = null;
-  if (!ephemeral && state_id) {
-    const raw = result.elements ?? [];
-    const fi = raw.findIndex((el) => el?.focused === true);
-    if (fi !== -1) {
-      const focusedEl = raw[fi];
-      const idx = focusedEl.index ?? fi;
-      if (!view.elements.some((e) => e.index === idx)) {
-        const lbl = focusedEl.label != null ? String(focusedEl.label).slice(0, 80) : "";
-        const val = focusedEl.value != null ? String(focusedEl.value).slice(0, 80) : "";
-        focusedSummary = {
-          ref: `${state_id}:${idx}`,
-          role: focusedEl.role,
-          ...(lbl ? { label: lbl } : {}),
-          ...(val ? { value: val } : {}),
-        };
-      }
-    }
-  }
+  const focusedSummary = findFocusedSummary(view.elements);
   if (focusedSummary && !args.since) view = { ...view, focused_element: focusedSummary };
   if (JSON.stringify(view).length > STATE_CHAR_BUDGET && view.elements.length > 4) {
     view = fitStatePayload(view, STATE_CHAR_BUDGET);
@@ -855,65 +948,6 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
     removed_indices: previous.elements.filter((el) => !current.has(el.index)).map((el) => el.index),
     unchanged: view.elements.length - changed.length,
     note: "Changed rows for the same view; removed_indices left that view. Returned refs pin the new observation. Re-observe after UI changes." };
-}
-
-function batchFinds(find, name, args, computer, index) {
-  if (find === undefined) return {};
-  if (!find || typeof find !== "object" || Array.isArray(find)) throw new ServerError("bad_args", `step ${index} find must be a selector or target-field map`);
-  const fields = Object.hasOwn(find, "query") || Object.hasOwn(find, "role") || Object.hasOwn(find, "exact") || Object.hasOwn(find, "interactive") ? { target: find } : find;
-  if (!Object.keys(fields).length) throw new ServerError("bad_args", `step ${index} find is empty`);
-  let scope;
-  for (const [field, selector] of Object.entries(fields)) {
-    if (!["target", "from_target", "to"].includes(field) || !TOOLS.find(tool => tool.name === name)?.inputSchema.properties[field] || args[field] !== undefined)
-      throw new ServerError("bad_args", `step ${index} find cannot replace or supply ${field}`);
-    if (!selector || typeof selector !== "object" || Array.isArray(selector) || Object.keys(selector).some(key => !["query", "role", "exact", "interactive", "app_ref", "window_id"].includes(key)) ||
-        (selector.query !== undefined && (typeof selector.query !== "string" || !selector.query.trim())) ||
-        (selector.role !== undefined && (typeof selector.role !== "string" || !selector.role.trim())) || (!selector.query && !selector.role))
-      throw new ServerError("bad_args", `step ${index} find needs a nonempty query and/or exact role, with optional exact/interactive/app_ref/window_id`);
-    validateToolArgs(computer, "get_app_state", selector);
-    const current = { app_ref: selector.app_ref, window_id: selector.window_id };
-    if (scope && !isDeepStrictEqual(scope, current)) throw new ServerError("bad_args", `step ${index} named targets must share an app/window scope`);
-    scope = current;
-  }
-  return fields;
-}
-
-function batchSteps(args, computer) {
-  if (!Array.isArray(args.steps) || args.steps.length < 1 || args.steps.length > 20) throw new ServerError("bad_args", "run_actions needs 1..20 steps");
-  // Validate plan shape before input. Runtime argument, consent, route,
-  // target and human-control checks still run per call; batches are not atomic.
-  return args.steps.map((step, i) => {
-    if (!step || typeof step.tool !== "string") throw new ServerError("bad_args", `step ${i} needs a tool name`);
-    if (Object.keys(step).some((key) => !["tool", "arguments", "args", "find"].includes(key))) throw new ServerError("bad_args", `step ${i} accepts tool, arguments (or args), and find`);
-    if (step.arguments !== undefined && step.args !== undefined) throw new ServerError("bad_args", `step ${i} cannot use both arguments and args`);
-    const input = step.arguments !== undefined ? step.arguments : step.args !== undefined ? step.args : {};
-    if (!input || typeof input !== "object" || Array.isArray(input)) throw new ServerError("bad_args", `step ${i} arguments must be an object`);
-    if (input.computer !== undefined && input.computer !== computer.id) throw new ServerError("bad_args", `step ${i} cannot switch computers inside a batch`);
-    if (!TOOL_NAMES.has(step.tool)) throw new ServerError("unknown_tool", `unknown tool "${step.tool}"`);
-    const resolved = resolveTool(step.tool, input);
-    if (resolved.args.computer !== undefined && resolved.args.computer !== computer.id) throw new ServerError("bad_args", `step ${i} cannot select another computer through an alias`);
-    validateToolArgs(computer, resolved.name, resolved.args);
-    if (["run_actions", "trajectory_replay", "ui_live_frame", "ui_control"].includes(resolved.name)) throw new ServerError("bad_args", "run_actions cannot nest, replay, or invoke app-only UI tools");
-    if (isConsentDecision(step.tool, input)) throw new ServerError("bad_args", "consent decisions cannot be a run_actions step — record each one as its own consent call after the user answers");
-    if (isStrict() && needsUserDecision(step.tool, input)) throw new ServerError("consent_needs_user", `${step.tool} needs the user's own approval as its own call, not a run_actions step`);
-    if (GRANT && !GRANT.has(step.tool) && !GRANT.has(resolved.name)) throw new ServerError("not_granted", `step ${i} is outside this session's capability grant`);
-    const finds = batchFinds(step.find, resolved.name, resolved.args, computer, i);
-    for (const field of REQUIRED_ARGS.get(resolved.name) ?? []) {
-      if (resolved.args[field] == null && !Object.hasOwn(finds, field)) throw new ServerError("bad_args", `step ${i} ${step.tool} requires "${field}"`);
-    }
-    return { tool: step.tool, arguments: input, finds };
-  });
-}
-
-const batchInputSent = (body) => body?.action_sent === true || body?.steps?.some((step) => batchInputSent(step.receipt ?? step)) === true;
-
-function compactStepReceipt(body) {
-  if (!body || typeof body !== "object") return body;
-  const out = { ...body };
-  delete out.computer;
-  delete out.ts;
-  if (out.switched === false) delete out.switched;
-  return out;
 }
 
 function parseObserveOption(computer, option, { defaultSince = false, checkGrant = false } = {}) {
@@ -940,74 +974,31 @@ function parseObserveOption(computer, option, { defaultSince = false, checkGrant
   return obs;
 }
 
+function batchCtx() {
+  return {
+    callTool,
+    filterElements,
+    appStates,
+    parseObserveOption,
+    prepareArgs,
+    TOOL_NAMES,
+    TOOLS,
+    REQUIRED_ARGS,
+    GRANT,
+    resolveTool,
+    validateToolArgs,
+    isConsentDecision,
+    needsUserDecision,
+    isStrict,
+    fail,
+    receipt,
+    cancelledCode,
+    ServerError,
+  };
+}
+
 async function runActions(computer, args, switched) {
-  let steps, observe = null;
-  try {
-    steps = batchSteps(args, computer);
-    if (args.observe !== undefined && args.observe !== false) {
-      observe = parseObserveOption(computer, args.observe, { defaultSince: true });
-      await prepareArgs(computer, "get_app_state", observe, null, {});
-    }
-  } catch (error) {
-    return { content: [{ type: "text", text: JSON.stringify(fail(computer, error.code ?? "bad_args", error.message, {
-      tool: "run_actions", switched, plan_valid: false, steps: [], completed_steps: 0, attempted_steps: 0, action_sent: false, outcome_unknown: false,
-    })) }], isError: true };
-  }
-  const results = [];
-  const summary = () => ({ tool: "run_actions", switched, steps: results, completed_steps: results.filter((step) => step.ok).length,
-    attempted_steps: results.length, action_sent: results.some((step) => batchInputSent(step.receipt)) ? true : results.some((step) => step.receipt.outcome_unknown) ? null : false,
-    outcome_unknown: results.some((step) => step.receipt.outcome_unknown === true) });
-  for (const [i, step] of steps.entries()) {
-    const input = { ...step.arguments, computer: computer.id };
-    let body;
-    let isError = false;
-    try {
-      throwIfAborted();
-      const finds = Object.entries(step.finds);
-      if (finds.length) {
-        const selector = finds[0][1];
-        const multiple = finds.length > 1;
-        const lookup = multiple ? { app_ref: selector.app_ref, window_id: selector.window_id } : selector;
-        const found = await callTool({ name: "get_app_state", arguments: { ...lookup, detail: multiple ? "full" : "compact", limit: 5, computer: computer.id } });
-        const state = JSON.parse(found.content[0].text);
-        if (found.isError || state.ok === false) body = state;
-        else for (const [field, query] of finds) {
-          const cached = appStates.get(state.state_id);
-          const matches = multiple && cached
-            ? (() => {
-                const f = filterElements(cached.elements, { ...query, detail: "full", limit: 5 });
-                return { ...f, elements: f.elements.map((el) => ({ ...el, ref: `${state.state_id}:${el.index}` })) };
-              })()
-            : state;
-          if (!cached || cached.computerId !== computer.id || (matches.matched <= 1 && (state.tree_truncated || (!multiple && state.truncated)))) {
-            body = fail(computer, "observation_incomplete", "Named lookup cannot prove uniqueness in an incomplete observation. Narrow the app/window or observe and select a target explicitly.", { target_field: field, candidates: matches.elements, matched: matches.matched });
-          } else if (matches.matched !== 1 || matches.returned !== 1) {
-            body = fail(computer, matches.matched > 1 ? "element_ambiguous" : "element_not_found", "Named batch target must match exactly one element. Narrow query/role or observe the app before acting.", { target_field: field, candidates: matches.elements, matched: matches.matched });
-          } else input[field] = { type: "element", state_id: state.state_id, index: matches.elements[0].index };
-          if (body) break;
-        }
-      }
-      if (!body) {
-        const result = await callTool({ name: step.tool, arguments: input });
-        body = JSON.parse(result.content[0].text);
-        if (result.content.some((block) => block.type === "image")) body.image_omitted ??= { reason: "batch_receipt_only", note: "The capture file and raster receipt are available. Call the capture tool directly when the model needs the image." };
-        isError = result.isError;
-      }
-    } catch (err) {
-      body = fail(computer, err.code === "cancelled" ? cancelledCode() : err.code ?? "step_failed", err.message);
-      isError = true;
-    }
-    const failed = isError || body.ok === false || (step.tool === "wait_for" && body.matched !== true);
-    results.push({ tool: step.tool, ok: !failed, receipt: compactStepReceipt(body) });
-    if (failed) return { content: [{ type: "text", text: JSON.stringify(fail(computer, body.error?.code ?? "condition_not_met", body.error?.message ?? "Batch wait condition was not met", { ...summary(), stopped_at: i })) }], isError: true };
-  }
-  let observation;
-  if (observe) {
-    const result = await callTool({ name: "get_app_state", arguments: observe });
-    observation = JSON.parse(result.content[0].text);
-    if (result.isError || observation.ok === false) return { content: [{ type: "text", text: JSON.stringify(fail(computer, observation.error?.code ?? "observe_failed", observation.error?.message ?? "Final observation failed; completed steps must not be replayed", { ...summary(), observation })) }], isError: true };
-  }
-  return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, ...summary(), ...(observation ? { observation } : {}) })) }] };
+  return executeBatch(computer, args, switched, batchCtx());
 }
 
 /**
@@ -1943,6 +1934,9 @@ async function callTool(params, bindWhen = null) {
     if (name === "run_actions") {
       return await runActions(computer, args, switched);
     }
+    if (name === "run_script") {
+      return await executeRunScript(computer, args, switched, batchCtx());
+    }
     if (name === "find_elements") {
       const st = args.state_id ? appStates.get(args.state_id) : null;
       if (args.state_id && !st) throw new ServerError("unknown_state", `state_id "${args.state_id}" is unknown or expired — call get_app_state again`);
@@ -1964,7 +1958,7 @@ async function callTool(params, bindWhen = null) {
     }
     if ((name === "type" || name === "key") && args.target != null) {
       if (args.target.type === "coordinate") {
-        const clicked = await callTool({ name: "left_click", arguments: { target: args.target, computer: computer.id } });
+        const clicked = await callTool({ name: "left_click", arguments: { target: args.target, computer: computer.id, _step_pacing: "batched" } });
         const clickBody = JSON.parse(clicked.content[0].text);
         if (clicked.isError || clickBody.ok === false) {
           const { ok: _ok, error, computer: _c, ts: _ts, tool: _t, ...extra } = clickBody ?? {};
@@ -1976,7 +1970,7 @@ async function callTool(params, bindWhen = null) {
         if (args.target.type !== "element") {
           throw new ServerError("bad_target", `${name} target must be an element ref or {type:'coordinate',x,y}`);
         }
-        const focused = await callTool({ name: "focus", arguments: { target: args.target, computer: computer.id } });
+        const focused = await callTool({ name: "focus", arguments: { target: args.target, computer: computer.id, _step_pacing: "batched" } });
         const focusBody = JSON.parse(focused.content[0].text);
         if (name === "type" && (focused.isError || focusBody.ok === false)) {
           return { content: [{ type: "text", text: JSON.stringify(fail(computer, focusBody.error?.code ?? "focus_failed", focusBody.error?.message ?? "element could not be focused", { tool: name, stage: "focus" })) }], isError: true };
@@ -2004,6 +1998,15 @@ async function callTool(params, bindWhen = null) {
       if (!Array.isArray(args.region) || args.region.length !== 4) throw new ServerError("bad_args", "zoom needs region [x, y, w, h] in last-raster pixels");
     }
     const sink = { reacquired: false };
+    const beginRecordingSpans = () => {
+      const spans = [];
+      if (!TURN_TRACK_SKIP.has(name)) {
+        for (const entry of activeRecordingTrackers.values()) {
+          if (entry.computerId === computer.id) spans.push([entry.tracker, entry.tracker.begin(name)]);
+        }
+      }
+      return spans;
+    };
 
     if (typeof ex?.remote === "function" && REMOTE_TOOLS.has(backendMethod)) {
       // ssh rides the persistent agent channel when the remote supports
@@ -2045,6 +2048,7 @@ async function callTool(params, bindWhen = null) {
       assertLease(name);
       trackedArgs = wireArgs;
       trackedAction = startActionTelemetry(computer, name, wireArgs);
+      const recordingSpans = beginRecordingSpans();
       inFlight++;
       try {
         dispatched = true;
@@ -2064,6 +2068,7 @@ async function callTool(params, bindWhen = null) {
         trackedResult = data;
       } finally {
         inFlight--;
+        for (const [tracker, span] of recordingSpans) tracker.end(span);
         if (trackedAction) {
           finishActionTelemetry(computer, trackedAction, trackedArgs, trackedResult, trackedOk);
           trackedAction = null;
@@ -2118,18 +2123,21 @@ async function callTool(params, bindWhen = null) {
       if (sessionPaused && !READ_ONLY_TOOLS.has(name)) throw new ServerError("session_paused", "Computer Use is paused from the live viewport. Click Resume in the viewport to continue.");
       assertNoPrompt(name, args);
       assertLease(name);
-      trackedArgs = prepared;
-      trackedAction = startActionTelemetry(computer, name, prepared);
+      const { pacing, cleanArgs: cleanPrepared } = pacingFromArgs(prepared);
+      trackedArgs = cleanPrepared;
+      trackedAction = startActionTelemetry(computer, name, cleanPrepared);
+      const recordingSpans = beginRecordingSpans();
       inFlight++;
       try {
         dispatched = true;
-        data = name === "type"
-          ? await invokeType((tool, a) => backend[BACKEND_METHOD[tool] ?? tool](a), prepared)
-          : await backend[backendMethod](prepared);
+        data = await withStepPacing(pacing, () => (name === "type"
+          ? invokeType((tool, a) => backend[BACKEND_METHOD[tool] ?? tool](a), cleanPrepared)
+          : backend[backendMethod](cleanPrepared)));
         trackedOk = true;
         trackedResult = data;
       } finally {
         inFlight--;
+        for (const [tracker, span] of recordingSpans) tracker.end(span);
         if (trackedAction) {
           finishActionTelemetry(computer, trackedAction, trackedArgs, trackedResult, trackedOk);
           trackedAction = null;
@@ -2145,6 +2153,44 @@ async function callTool(params, bindWhen = null) {
       if (backendMethod === "probe" && computer.transport === "local") {
         // Direct mode: permissions belong to whatever hosts this server. Say so.
         Object.assign(data, { via: "direct", app: null, appHint: ex?.appReason ?? null });
+      }
+    }
+
+    if (name === "recording_start" && data?.id) {
+      activeRecordingTrackers.set(data.id, { id: data.id, computerId: computer.id, tracker: new TurnTracker(Date.now()) });
+    }
+    if (name === "recording_stop" && args.id) {
+      const tracked = activeRecordingTrackers.get(args.id);
+      if (tracked) {
+        activeRecordingTrackers.delete(args.id);
+        const snapshot = tracked.tracker.snapshot(Date.now());
+        const durationMs = Number.isFinite(data?.durationSec) && data.durationSec > 0
+          ? Math.round(data.durationSec * 1000)
+          : snapshot.duration_ms;
+        const plan = planFastForward(snapshot.turns, durationMs);
+        const ffmpegFilter = buildFfmpegFastForwardFilter(plan.segments);
+        const fastForwardPlan = { ...plan, ffmpeg_filter: ffmpegFilter };
+        data.turns_count = snapshot.turns.length;
+        data.dead_air_ms = plan.dead_air_ms;
+        data.fast_forward_plan = fastForwardPlan;
+        const videoFile = data?.file || data?.path;
+        const isLocalFile = computer.transport === "local" || ex?.filesLocal === true;
+        if (isLocalFile && typeof videoFile === "string" && videoFile) {
+          const dir = path.dirname(videoFile);
+          const safeId = path.basename(String(args.id)).replace(/[^a-zA-Z0-9._-]/g, "_") || "recording";
+          const turnsFile = path.join(dir, `${safeId}.turns.json`);
+          try {
+            if (fs.existsSync(dir)) {
+              fs.writeFileSync(turnsFile, JSON.stringify({
+                recording_id: args.id,
+                ...snapshot,
+                duration_ms: durationMs,
+                fast_forward_plan: fastForwardPlan,
+              }, null, 2), { mode: 0o600 });
+              data.turns_file = turnsFile;
+            }
+          } catch {}
+        }
       }
     }
 
@@ -2364,8 +2410,8 @@ async function callTool(params, bindWhen = null) {
     if ((name === "screenshot" && (data?.file || data?.path) && data?.pixels?.w > 0 && data?.pixels?.h > 0) ||
         (name === "browser_screenshot" && !!data?.file) ||
         (name === "browser_snapshot" && data?.url !== undefined) ||
-        (name === "get_app_state" && data?.found !== false && Array.isArray(data?.elements)) ||
-        (name === "open_application" && Array.isArray(data?.observation?.elements))) {
+        (name === "get_app_state" && data?.found !== false && (Array.isArray(data?.elements) || typeof data?.tree_markdown === "string" || typeof data?.tree_diff === "string")) ||
+        (name === "open_application" && (Array.isArray(data?.observation?.elements) || typeof data?.observation?.tree_markdown === "string" || typeof data?.observation?.tree_diff === "string"))) {
       binding.needsObservation = false;
       binding.needsRebindOrObservation = false;
     } else if (name === "open_application" && binding.needsRebindOrObservation) {
@@ -2459,12 +2505,17 @@ async function callTool(params, bindWhen = null) {
 // Shared side-effect-free argument checks. Live targets and backend constraints
 // remain dispatch-time checks, so a batch may retain earlier completed effects.
 function validateToolArgs(computer, name, out) {
+  if (out.post_action_wait != null && !["default", "none"].includes(out.post_action_wait)) {
+    throw new ServerError("bad_args", 'post_action_wait must be "default" or "none"');
+  }
   if (name === "wait_for") validateWaitArgs(out);
+  if (name === "run_script") validateRunScriptArgs(out, ServerError);
   if (name === "get_app_state" || name === "find_elements") {
     if (out.since !== undefined && (typeof out.since !== "string" || !out.since.trim() || out.since.length > 128)) throw new ServerError("bad_args", "since must be latest or an observation state_id");
     const baseline = appStates.get(out.since === "latest" ? latestStateByComputer.get(computer.id) : out.since);
     if (baseline && baseline.computerId !== computer.id) throw new ServerError("state_wrong_computer", "since belongs to another computer — observe this computer first");
     if (out.detail != null && !["summary", "compact", "full"].includes(out.detail)) throw new ServerError("bad_args", "detail must be summary, compact or full");
+    if (out.format != null && !["json", "markdown"].includes(out.format)) throw new ServerError("bad_args", "format must be json or markdown");
     if (out.include_ocr != null && typeof out.include_ocr !== "boolean") throw new ServerError("bad_args", "include_ocr must be true or false");
     if (out.interactive != null && typeof out.interactive !== "boolean") throw new ServerError("bad_args", "interactive must be true or false");
     if (out.exact != null && typeof out.exact !== "boolean") throw new ServerError("bad_args", "exact must be true or false");
@@ -2573,6 +2624,7 @@ async function prepareArgs(computer, name, args, resolve, sink) {
     }
     delete out.root_ref;
     delete out.parent_ref;
+    delete out.format;
     out.compact = out.detail === "compact";
     out.detail = out.detail === "full" ? "full" : "summary";
     if (out.interactive !== true) delete out.interactive;
@@ -2661,7 +2713,7 @@ let singleActions = 0, lastSingleActionAt = 0;
 async function callToolRecorded(params, refused = null) {
   const result = refused ?? await callTool(params);
   const body = tryJson(result?.content?.[0]?.text, null);
-  if (params?.name === "run_actions") singleActions = 0;
+  if (params?.name === "run_actions" || params?.name === "run_script") singleActions = 0;
   else if (!result?.isError && body?.ok === true && body.action_sent === true) {
     const now = Date.now();
     singleActions = now - lastSingleActionAt < 60_000 ? singleActions + 1 : 1;
@@ -2734,7 +2786,7 @@ async function shrinkImageForViewport(input, { isFile = false, maxDim = 960 } = 
 
 const TELEMETRY_SKIP_TOOLS = new Set([
   "ui_live_frame", "ui_control", "preview", "computer_list", "consent_status",
-  "list_sessions", "trajectory_status", "run_actions",
+  "list_sessions", "trajectory_status", "run_actions", "run_script",
 ]);
 const SENSITIVE_ROLE_RE = /secure|password/i;
 const SENSITIVE_LABEL_RE = /pass|secret|token|pin|otp|code|ssn|card/i;
@@ -3448,7 +3500,7 @@ const HANDLERS = {
     // The advertised surface is what every session pays for; merged-away wire
     // names stay callable as aliases but are never listed. A capability grant
     // narrows the listing further, never widens it.
-    const advertised = TOOLS.filter((t) => t.hidden !== true);
+    const advertised = TOOLS.filter((t) => t.hidden !== true && !(t.name === "run_script" && isRunScriptDisabled()));
     if (!GRANT) return { tools: advertised };
     const tools = advertised.filter((t) => t.name === "stop_computer_control" || t.name === "ui_control" || (t.name === "ui_live_frame" && ["screenshot", "zoom", "open_application", "preview"].some((g) => GRANT.has(g))) || GRANT.has(t.name) || (MERGED_EXPANSION[t.name] ?? []).some((wire) => GRANT.has(wire)));
     const batchIndex = tools.findIndex((tool) => tool.name === "run_actions");

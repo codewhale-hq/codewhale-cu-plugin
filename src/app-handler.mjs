@@ -14,6 +14,7 @@ import { stateDir } from "./registry.mjs";
 import { isStrict, unnamedAppCode } from "./approval-mode.mjs";
 import { effectiveContainerMode, effectiveUnbranded, effectiveDemoMode } from "./settings.mjs";
 import { liveMarker, visible, DECLINED_MESSAGE } from "./native-prompt.mjs";
+import { withStepPacing, pacingFromArgs } from "./step-pacing.mjs";
 
 export const ALLOWED = new Set([
   "preview", "platform", "probe", "list_displays", "switch_display", "list_apps", "list_sessions", "list_windows",
@@ -1201,8 +1202,13 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         const { approvalToken: _token, ...rest } = callArgs;
         callArgs = rest;
       }
+      const { pacing, cleanArgs } = pacingFromArgs(callArgs);
+      callArgs = cleanArgs;
       let data;
-      try { data = await fn(callArgs); throwIfAborted(); }
+      try {
+        data = await (pacing ? withStepPacing(pacing, () => fn(callArgs)) : fn(callArgs));
+        throwIfAborted();
+      }
       catch (error) {
         if (promotedFromObserving && !session.target && session.displayTarget) {
           session.displayTarget = { ...session.displayTarget, observedOnly: true };

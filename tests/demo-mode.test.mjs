@@ -20,7 +20,7 @@ import { appRequest, appSessionRequest, hello } from "../src/app-socket.mjs";
 import { createBridgeServer } from "../src/bridge-server.mjs";
 import { createNativePrompt } from "../src/native-prompt.mjs";
 import { create as createDarwin } from "../src/backends/darwin.mjs";
-import { matchesRenderer } from "../src/backends/darwin-chromium.mjs";
+import { matchesRenderer, clearCdpPool } from "../src/backends/darwin-chromium.mjs";
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -657,6 +657,7 @@ test("Demo Mode synchronizes second neutral cursor with Chromium/Electron webvie
   };
 
   t.after(async () => {
+    clearCdpPool();
     fakeLink.alive = false;
     globalThis.WebSocket = savedWs;
     await new Promise((resolve) => server.close(resolve));
@@ -753,6 +754,7 @@ test("Demo Mode synchronizes second neutral cursor with Chromium/Electron webvie
   assert.ok(mouseEvents[2].at - mouseEvents[1].at >= 45, "Demo Mode CDP click should dwell visibly before mouseReleased");
 
   debugPortEnabled = false;
+  clearCdpPool();
   const axFallback = await darwin.left_click({ target: el });
   assert.equal(axFallback.strategy, "a11y");
   assert.equal(axFallback.demo_mode, true);

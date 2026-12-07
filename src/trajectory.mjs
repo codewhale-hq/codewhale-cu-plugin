@@ -24,13 +24,13 @@ export function containsObservationPin(args) {
   if (!args || typeof args !== "object") return false;
   return args.raster_id !== undefined
     || ["target", "from_target", "to"].some(slot => elementRefTarget(args[slot]) !== null || args[slot]?.raster_id !== undefined || args[slot]?.state_id !== undefined)
-    || (Array.isArray(args.steps) && args.steps.some(step => containsObservationPin(step?.arguments) || containsObservationPin(step?.args)));
+    || (Array.isArray(args.steps) && args.steps.some(step => containsObservationPin(step?.arguments) || containsObservationPin(step?.args) || containsObservationPin(step?.click) || containsObservationPin(step?.type) || containsObservationPin(step?.pointer) || containsObservationPin(step?.key)));
 }
 
 /** Argument fields that carry entered text, per tool. */
 const TEXT_FIELDS = {
   type: ["text"], set_value: ["value"], browser_type: ["text"], browser: ["text"],
-  clipboard: ["text"], write_clipboard: ["text"],
+  clipboard: ["text"], write_clipboard: ["text"], run_script: ["code"],
 };
 export const REDACTED = "[redacted]";
 
@@ -51,6 +51,7 @@ export function redactCall(tool, args) {
       out.steps = out.steps.map((step) => step && typeof step === "object" ? { ...step,
         ...(step.arguments !== undefined ? { arguments: scrub(step.tool, step.arguments) } : {}),
         ...(step.args !== undefined ? { args: scrub(step.tool, step.args) } : {}),
+        ...(step.type !== undefined ? { type: scrub("type", step.type) } : {}),
       } : step);
     }
     return out;

@@ -17,9 +17,10 @@ import { isStrict } from "../approval-mode.mjs";
 import { effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion, effectiveUnbranded, effectiveDemoMode } from "../settings.mjs";
 import * as consent from "../consent.mjs";
 import { createBrowser } from "../browser-cdp.mjs";
-import { chromiumPointer } from "./darwin-chromium.mjs";
+import { chromiumPointer, clearCdpPool } from "./darwin-chromium.mjs";
 import { liveMarker, isPromptProcess } from "../native-prompt.mjs";
 import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
+import { withStepPacing, pacingFromArgs, resolveReportMs, resolveGlideCapMs, shouldPaceDemo, noteRecordingActive } from "../step-pacing.mjs";
 
 /** Base64 expands 3 bytes to 4, padded to a multiple of 4. */
 const encodedSize = (bytes) => Math.ceil(bytes / 3) * 4;
@@ -320,7 +321,7 @@ export function create({ exec }) {
     return { x: Math.round(point.x + 145), y: Math.round(point.y + 95) };
   }
   async function demoBeat() {
-    if (!demoActive()) return;
+    if (!demoActive() || !shouldPaceDemo()) return;
     const elapsed = Date.now() - lastDemoActionAt;
     if (lastDemoActionAt > 0 && elapsed < 140) {
       const gap = 110 + Math.floor(Math.random() * 80);
@@ -1054,6 +1055,7 @@ export function create({ exec }) {
       allow_frontmost: _af, focus_lease: _fl, owner_pipe: _op,
       yield_gap_ms: _yg, yield_wait_ms: _yw, agent_pointer: _ap, input_lease: _il,
       demo_mode: _dm, demo_clean_stage: _dcs,
+      _step_pacing: _sp, post_action_wait: _paw,
       ...rest
     } = args;
     return rest;
@@ -1101,6 +1103,7 @@ export function create({ exec }) {
             } else {
               glideMs = AGENT_CURSOR_GLIDE_MS;
             }
+            glideMs = resolveGlideCapMs(glideMs);
           }
           agentPointer = {
             ...point,
@@ -1124,6 +1127,7 @@ export function create({ exec }) {
   }
 
   let nativeCapabilities;
+  const invalidateCapabilitiesCheck = () => { if (nativeCapabilities) nativeCapabilities.checkedAt = 0; };
   async function native(tool, args = {}, opts = {}) {
     assertSharingActive(tool);
     const safeArgs = stripInternalArgs(args);
@@ -1132,16 +1136,27 @@ export function create({ exec }) {
     if (["bg_pointer", "hid_pointer", "bg_key"].includes(tool)) requireFocusControl();
     const effectiveForeground = opts.foreground_input === true || state.foregroundInput;
     if (tool === "type" && !effectiveForeground && isStrict() && (await native("input_capabilities"))?.background_focus_guard !== 1) {
+      invalidateCapabilitiesCheck();
       throw Object.assign(new ExecError("Update the Computer Use helper before background typing; this helper may borrow keyboard focus."), { code: "app_upgrade_required" });
     }
     const agentPointer = await buildAgentPointer(tool, safeArgs);
-    if (safeArgs.observed_window && (await native("input_capabilities"))?.observed_window_input !== 1) throw Object.assign(new ExecError("Update Computer Use before acting on a captured window; this helper cannot preserve its identity"), { code: "app_upgrade_required" });
+    if (safeArgs.observed_window && (await native("input_capabilities"))?.observed_window_input !== 1) {
+      invalidateCapabilitiesCheck();
+      throw Object.assign(new ExecError("Update Computer Use before acting on a captured window; this helper cannot preserve its identity"), { code: "app_upgrade_required" });
+    }
     const helper = await nativeHelper();
     let capabilityKey;
     if (tool === "input_capabilities") {
+      const now = Date.now();
+      if (nativeCapabilities && nativeCapabilities.helper === helper && now - nativeCapabilities.checkedAt < 10_000) {
+        return { ...nativeCapabilities.value };
+      }
       const stat = fs.statSync(helper);
       capabilityKey = `${helper}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
-      if (nativeCapabilities?.key === capabilityKey) return { ...nativeCapabilities.value };
+      if (nativeCapabilities?.key === capabilityKey) {
+        nativeCapabilities.checkedAt = now;
+        return { ...nativeCapabilities.value };
+      }
     }
     const inputTool = GUARDED_TOOLS.has(tool) || (tool === "hit_test" && safeArgs.perform);
     const guarded = inputTool && state.inputApp && !effectiveForeground;
@@ -1181,7 +1196,8 @@ export function create({ exec }) {
     } finally {
       const changes = callChanges.getStore();
       if (armed?.ok) {
-        const reportMs = changes?.length ? Math.min(settleMs, 50) : settleMs;
+        const baseReportMs = changes?.length ? Math.min(settleMs, 50) : settleMs;
+        const reportMs = resolveReportMs(baseReportMs);
         const settled = await link.request("settle", { action: armed.action, report_ms: reportMs }, reportMs + 2000);
         changes?.push(windowChanges(armed, settled));
       } else if (guarded && link) changes?.push({ observed: false });
@@ -1200,7 +1216,7 @@ export function create({ exec }) {
       throw error;
     }
     const result = tryJson(r.stdout, null);
-    if (capabilityKey && result) nativeCapabilities = { key: capabilityKey, value: { ...result } };
+    if (capabilityKey && result) nativeCapabilities = { helper, key: capabilityKey, checkedAt: Date.now(), value: { ...result } };
     if (tool === "get_app_state" || tool === "window_info") {
       assertNotPrompt(result);
       if (tool === "window_info") rememberWindowBounds(result?.points);
@@ -1219,6 +1235,7 @@ export function create({ exec }) {
 
   async function requireBackgroundActions() {
     if ((await native("input_capabilities"))?.background_actions !== 1) {
+      invalidateCapabilitiesCheck();
       throw Object.assign(new ExecError("Update the Computer Use helper to use background focus, selection, context menus and scrolling."), { code: "app_upgrade_required" });
     }
   }
@@ -1379,28 +1396,23 @@ export function create({ exec }) {
     }
   }
 
-  async function runChromiumPointer(steps, binding, caps, { autoBound = null } = {}) {
+  async function runChromiumPointer(steps, binding, caps, { autoBound = null, context: prefetchedContext = null } = {}) {
     const link = await agent();
     if (!link) throw Object.assign(new ExecError("Chromium pointer control needs the resident native guard; update the helper and plugin together."), { code: "app_upgrade_required" });
     const armed = await link.request(state.foregroundInput ? "intent" : "arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds });
     if (!armed?.ok) throw new ExecError("The resident guard could not prepare the Chromium gesture");
     let lease;
     try {
-      lease = await nativeLease("bg_pointer", { steps, ...binding, prepare_only: true });
-      const prepared = lease.receipt;
-      rememberWindowBounds(prepared?.window);
-      const expected = JSON.stringify({ window: prepared.window, web: prepared.web });
-      const observed_window = { pid: prepared.pid, id: prepared.window.id, frame: { x: prepared.window.x, y: prepared.window.y, w: prepared.window.w, h: prepared.window.h } };
-      const useDemo = demoHumanize();
-      const res = await chromiumPointer(prepared, steps, {
-        run: runL,
-        demoMode: useDemo,
-        onReady: async () => {
-          if (useDemo) await demoBeat();
-          const ap = await buildAgentPointer("bg_pointer", { steps });
-          if (ap) await native("agent_cursor", ap, ap.demo_mode ? { demo_mode: true } : {}).catch(() => {});
-        },
-        validate: async () => {
+      let prepared;
+      let validate;
+      if (link.nativeRpc) {
+        prepared = prefetchedContext ?? await native("pointer_context", { steps, ...binding });
+      } else {
+        lease = await nativeLease("bg_pointer", { steps, ...binding, prepare_only: true });
+        prepared = lease.receipt;
+        const expected = JSON.stringify({ window: prepared.window, web: prepared.web });
+        const observed_window = { pid: prepared.pid, id: prepared.window.id, frame: { x: prepared.window.x, y: prepared.window.y, w: prepared.window.w, h: prepared.window.h } };
+        validate = async () => {
           if (caps.pointer_owner_validation === 1) {
             const checked = await lease.send({ validate: true });
             if (checked.validated !== true) throw Object.assign(new ExecError(checked.error ?? "The native pointer owner refused further input"), { code: nativeErrorCode(checked.error) ?? "element_stale" });
@@ -1408,7 +1420,20 @@ export function create({ exec }) {
           }
           const current = await native("pointer_context", { steps, observed_window });
           if (JSON.stringify({ window: current.window, web: current.web }) !== expected) throw new ExecError("The bound web window changed during the gesture; observe before retrying");
+        };
+      }
+      rememberWindowBounds(prepared?.window);
+      const useDemo = demoHumanize();
+      const paceDemo = useDemo && shouldPaceDemo();
+      const res = await chromiumPointer(prepared, steps, {
+        run: runL,
+        demoMode: paceDemo,
+        onReady: async () => {
+          if (paceDemo) await demoBeat();
+          const ap = await buildAgentPointer("bg_pointer", { steps });
+          if (ap) await native("agent_cursor", ap, ap.demo_mode ? { demo_mode: true } : {}).catch(() => {});
         },
+        validate,
       });
       if (useDemo) noteDemoActionDone();
       return { ...res, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
@@ -1416,7 +1441,8 @@ export function create({ exec }) {
       try { await lease?.release(); }
       finally {
         if (!state.foregroundInput) {
-          const settled = await link.request("settle", { action: armed.action, report_ms: settleMs }, settleMs + 2000);
+          const reportMs = resolveReportMs(settleMs);
+          const settled = await link.request("settle", { action: armed.action, report_ms: reportMs }, reportMs + 2000);
           callChanges.getStore()?.push(windowChanges(armed, settled));
         }
       }
@@ -1426,8 +1452,10 @@ export function create({ exec }) {
   async function tryChromiumDemoClick(button, x, y, clicks, binding, autoBound = null) {
     if (!demoHumanize() || !state.inputApp?.pid || state.nonChromiumPids.has(state.inputApp.pid)) return null;
     const caps = await native("input_capabilities");
-    if (caps?.pointer_context !== 1 || caps?.window_record !== 1 || caps?.input_lease !== 1 || !exec.runInputLease) return null;
-    if (!(await agent())) return null;
+    const link = await agent();
+    if (!link) return null;
+    if (caps?.pointer_context !== 1 || caps?.window_record !== 1) return null;
+    if (!link.nativeRpc && (caps?.input_lease !== 1 || !exec.runInputLease)) return null;
     const steps = clickSteps(button, x, y, clicks);
     let context;
     try {
@@ -1442,7 +1470,7 @@ export function create({ exec }) {
     }
     if (!context?.web) return null;
     try {
-      const res = await runChromiumPointer(steps, binding, caps, { autoBound });
+      const res = await runChromiumPointer(steps, binding, caps, { autoBound, context });
       return { ...res, at: { x, y }, button, clicks };
     } catch (err) {
       if (!err?.inputMayHaveBeenSent && err?.code === "chromium_pointer_unavailable") return null;
@@ -1477,25 +1505,27 @@ export function create({ exec }) {
         throw Object.assign(new ExecError("Pointer input needs the window-routed pointer, which this helper cannot resolve; update Computer Use or use an accessibility action. The user's cursor is never used instead."), { code: "bg_dispatch_unavailable" });
       }
       if (!state.foregroundInput && caps?.pid_input !== 1) {
+        invalidateCapabilitiesCheck();
         throw Object.assign(new ExecError("Background pointer input needs a helper that posts to the app's process; update the Codewhale Computer Use app, or use an accessibility action."), { code: "app_upgrade_required" });
       }
       if (caps.pointer_context === 1 && (steps.every(s => s.type === MOUSE_MOVED) || steps.some(s => [6, 7, 27].includes(s.type)))) {
         const context = await native("pointer_context", { steps, ...binding });
         if (context.chromium) {
-          return await runChromiumPointer(steps, binding, caps, { autoBound });
+          return await runChromiumPointer(steps, binding, caps, { autoBound, context });
         } else if (state.inputApp?.pid) {
           state.nonChromiumPids.add(state.inputApp.pid);
         }
       }
       const useDemo = demoHumanize();
-      if (useDemo && state.foregroundInput && canForegroundFallback() && process.env.CODEWHALE_CU_DEMO_HOVER_HID === "1" && steps.every(s => s.type === MOUSE_MOVED) && caps?.hid_pointer === 1) {
+      const paceDemo = useDemo && shouldPaceDemo();
+      if (paceDemo && state.foregroundInput && canForegroundFallback() && process.env.CODEWHALE_CU_DEMO_HOVER_HID === "1" && steps.every(s => s.type === MOUSE_MOVED) && caps?.hid_pointer === 1) {
         await demoBeat();
         const res = await hidPointer(steps, { activate: false, demo_mode: true });
         noteDemoActionDone();
         return res;
       }
-      if (useDemo) await demoBeat();
-      const r = await native("bg_pointer", { steps, ...extra, ...binding }, useDemo ? { demo_mode: true } : {});
+      if (paceDemo) await demoBeat();
+      const r = await native("bg_pointer", { steps, ...extra, ...binding }, paceDemo ? { demo_mode: true } : {});
       if (useDemo) noteDemoActionDone();
       return { action_sent: true, strategy: r.strategy ?? "pid-routed", input_scope: "application-window", pointer_moved: false,
                ...(useDemo || demoActive() ? { demo_mode: true } : {}),
@@ -1853,6 +1883,7 @@ export function create({ exec }) {
       child.once("error", error => resolve({ code: -1, error: error.message }));
       child.once("close", code => resolve({ code, error: stderr.trim() }));
     });
+    completion.finally(() => noteRecordingActive(id, false));
     child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-4000); });
     const recording = { child, completion, pid: child.pid, file, startedAt, mode: "ScreenCaptureKit", display: disp };
     rec.set(id, recording);
@@ -1878,6 +1909,7 @@ export function create({ exec }) {
         completion.then(result => { if (!ready) reject(new ExecError(result.error || "screen recorder exited before capture started")); });
       });
       throwIfAborted();
+      noteRecordingActive(id, true);
       const outFps = Number.isFinite(readyInfo.fps) ? readyInfo.fps : effectiveFps;
       const outScale = Number.isFinite(readyInfo.scale) ? readyInfo.scale : effectiveScale;
       const unobstructed = typeof readyInfo.unobstructed === "boolean" ? readyInfo.unobstructed : (Number.isInteger(targetPid) && targetPid > 0);
@@ -1887,6 +1919,7 @@ export function create({ exec }) {
         mode: "ScreenCaptureKit", startedAt,
         ...(window ? { window: { id: window.window_id ?? null, name: window.name ?? null }, note: "Recording the window's rect as it was at start; it does not track moves or resizes." } : {}) };
     } catch (error) {
+      noteRecordingActive(id, false);
       requestRecordingStop(recording);
       const result = await waitForRecordingStop(recording, 2_000);
       if (result.terminated !== false) rec.delete(id);
@@ -1901,23 +1934,31 @@ export function create({ exec }) {
     const r = rec.get(id);
     if (!r) throw new ExecError(`unknown or already-finished recording "${id}"`);
     requestRecordingStop(r);
-    const result = await waitForRecordingStop(r, 20_000);
-    if (result.code !== 0) throw new ExecError(result.error || "screen recorder failed; partial file retained");
-    const size = fs.existsSync(r.file) ? fs.statSync(r.file).size : 0;
-    if (!size) throw new ExecError("screen recorder produced no video");
-    rec.delete(id);
-    return { id, file: r.file, mp4: null, bytes: size, mode: r.mode, startedAt: r.startedAt, stoppedAt: new Date().toISOString() };
+    try {
+      const result = await waitForRecordingStop(r, 20_000);
+      if (result.code !== 0) throw new ExecError(result.error || "screen recorder failed; partial file retained");
+      const size = fs.existsSync(r.file) ? fs.statSync(r.file).size : 0;
+      if (!size) throw new ExecError("screen recorder produced no video");
+      rec.delete(id);
+      return { id, file: r.file, mp4: null, bytes: size, mode: r.mode, startedAt: r.startedAt, stoppedAt: new Date().toISOString() };
+    } finally {
+      noteRecordingActive(id, false);
+    }
   }
 
   async function closeSession() {
     state.priorFrontApp = null;
     state.lastWindowBounds = null;
     state.nonChromiumPids.clear();
+    clearCdpPool(runL);
     await retirePreview(true).catch(() => {});
     await detachContainer().catch(() => {});
     await browser.close().catch(() => {});
     const owned = [...rec.entries()];
-    for (const [, recording] of owned) requestRecordingStop(recording);
+    for (const [id, recording] of owned) {
+      noteRecordingActive(id, false);
+      requestRecordingStop(recording);
+    }
     const results = await Promise.all(owned.map(async ([id, recording]) => {
       const result = await waitForRecordingStop(recording, 2_000);
       if (result.terminated !== false) rec.delete(id);
@@ -2037,7 +2078,8 @@ export function create({ exec }) {
             await wait(150);
           }
           if (armed?.ok) {
-            const settled = await link.request("settle", { action: armed.action, report_ms: p?.found ? settleMs : 0, ...(p?.found ? { target_pid: p.pid } : {}) }, settleMs + 2000);
+            const reportMs = p?.found ? resolveReportMs(settleMs) : 0;
+            const settled = await link.request("settle", { action: armed.action, report_ms: reportMs, ...(p?.found ? { target_pid: p.pid } : {}) }, reportMs + 2000);
             callChanges.getStore()?.push(windowChanges(armed, settled));
           }
           if (!p?.found) throw Object.assign(new ExecError(`${find.name ?? find.bundle_id} did not start within 10 s of launching`), { code: "app_not_found" });
@@ -2239,7 +2281,7 @@ export function create({ exec }) {
       return r?.control ? { ...r.control, app: state.inputApp ? { ...state.inputApp } : (r.app ?? null) } : null;
     },
     open_application: openApplication,
-    get_app_state: async ({ app_ref, detail, depth, window_id, query, role, interactive, root_window_index, root_path, include_ocr = false, ocr_region } = {}) => {
+    get_app_state: async ({ app_ref, detail, depth, window_id, query, role, interactive, root_window_index, root_path, max_elements, max_depth, timeout_ms, include_hidden, include_ocr = false, ocr_region } = {}) => {
       const t0 = Date.now();
       const t = await native("get_app_state", {
         app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref,
@@ -2249,6 +2291,10 @@ export function create({ exec }) {
         role: role || undefined,
         ...(interactive === true ? { interactive: true } : {}),
         ...(Number.isInteger(root_window_index) && Array.isArray(root_path) ? { root_window_index, root_path } : {}),
+        ...(Number.isInteger(max_elements) ? { max_elements } : {}),
+        ...(Number.isInteger(max_depth) ? { max_depth } : {}),
+        ...(Number.isFinite(timeout_ms) ? { timeout_ms } : {}),
+        ...(include_hidden === true ? { include_hidden: true } : {}),
       });
       if (process.env.CODEWHALE_CU_DEBUG_OBSERVE) console.error(`observe ${Date.now() - t0}ms elements=${t.elements?.length} truncated=${t.truncated}`);
       if (!t.found) throw new ExecError("application not found — call list_apps for exact names/pids");
@@ -2444,7 +2490,7 @@ export function create({ exec }) {
         autoBound = await autoBindPoint(target.x, target.y, target);
       }
       try {
-        if (demoHumanize()) {
+        if (demoHumanize() && shouldPaceDemo()) {
           if (target?.type === "element") assertBoundElement(target);
           const pt = target?.type === "element" ? await demoPointForElement(target) : (Number.isFinite(target?.x) && Number.isFinite(target?.y) ? { x: target.x, y: target.y } : null);
           if (pt) {
@@ -2511,13 +2557,15 @@ export function create({ exec }) {
         if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
       }
       const useDemo = demoHumanize();
-      const effectiveDelivery = useDemo ? "events" : delivery;
+      const paceDemo = useDemo && shouldPaceDemo();
+      const effectiveDelivery = paceDemo ? "events" : delivery;
       const safe = { text, ...(effectiveDelivery !== undefined ? { delivery: effectiveDelivery } : {}), ...(cursorTarget !== undefined ? { target: cursorTarget } : {}) };
       if (effectiveDelivery === "events" && !state.foregroundInput && isStrict() && (await native("input_capabilities"))?.window_text_input !== 1) {
+        invalidateCapabilitiesCheck();
         throw Object.assign(new ExecError("Update Computer Use before requesting confirmed window-routed text events."), { code: "app_upgrade_required" });
       }
-      const demoOpts = useDemo ? { demo_mode: true } : {};
-      if (useDemo) await demoBeat();
+      const demoOpts = paceDemo ? { demo_mode: true } : {};
+      if (paceDemo) await demoBeat();
       if (!state.inputApp && canForegroundFallback()) {
         const res = await native("type", safe, { foreground_input: true, allow_frontmost: true, ...demoOpts });
         if (useDemo) noteDemoActionDone();
@@ -2541,13 +2589,14 @@ export function create({ exec }) {
       const { flags, code, key } = parseChord(text);
       const n = Math.max(1, Math.min(100, repeat));
       const useDemo = demoHumanize();
-      if (useDemo) await demoBeat();
-      const repeatGap = () => (useDemo ? 55 + Math.floor(Math.random() * 35) : 30);
+      const paceDemo = useDemo && shouldPaceDemo();
+      if (paceDemo) await demoBeat();
+      const repeatGap = () => (paceDemo ? 55 + Math.floor(Math.random() * 35) : 30);
       if (!state.inputApp && canForegroundFallback()) {
         let yieldMs = 0;
         let receipt = {};
         for (let i = 0; i < n; i++) {
-          const press = await withPressedKey(code, flags, () => (useDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, allow_frontmost: true }) ?? {};
+          const press = await withPressedKey(code, flags, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, allow_frontmost: true }) ?? {};
           receipt = press;
           if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
           if (i < n - 1) await wait(repeatGap());
@@ -2558,11 +2607,15 @@ export function create({ exec }) {
       const routed = target != null || (!state.foregroundInput && (flags !== 0 || !isStrict()));
       if (routed) requireFocusControl();
       if (routed && !state.foregroundInput && isStrict() && (await native("input_capabilities"))?.pid_input !== 1) {
+        invalidateCapabilitiesCheck();
         throw Object.assign(new ExecError("Update the Codewhale Computer Use app before sending a modified key to a background app."), { code: "app_upgrade_required" });
       }
       if (target != null) {
         assertBoundElement(target);
-        if ((await native("input_capabilities"))?.targeted_keys !== 1) throw Object.assign(new ExecError("Update Computer Use before sending a key to an explicit element"), { code: "app_upgrade_required" });
+        if ((await native("input_capabilities"))?.targeted_keys !== 1) {
+          invalidateCapabilitiesCheck();
+          throw Object.assign(new ExecError("Update Computer Use before sending a key to an explicit element"), { code: "app_upgrade_required" });
+        }
       }
       let yieldMs = 0;
       let receipt = {};
@@ -2577,11 +2630,11 @@ export function create({ exec }) {
             if (!state.foregroundInput && canForegroundFallback() && isRecoverableBackgroundError(error)) {
               usedFallback = true;
               fallbackFrom = error.code ?? "background_unavailable";
-              press = await withPressedKey(code, flags, () => (useDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
+              press = await withPressedKey(code, flags, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
             } else throw error;
           }
         } else {
-          press = await withPressedKey(code, flags, () => (useDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), usedFallback ? { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp } : {});
+          press = await withPressedKey(code, flags, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), usedFallback ? { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp } : {});
         }
         receipt = press ?? {};
         if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
@@ -2614,7 +2667,7 @@ export function create({ exec }) {
           const pt = await demoPointForElement(target);
           if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
         }
-        if (demoHumanize() && typeof value === "string" && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea"].includes(target.role)) {
+        if (demoHumanize() && shouldPaceDemo() && typeof value === "string" && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea"].includes(target.role)) {
           try {
             await demoBeat();
             await requireBackgroundActions();
@@ -2782,14 +2835,19 @@ export function create({ exec }) {
   for (const [name, fn] of Object.entries(api)) {
     if (typeof fn !== "function") continue;
     api[name] = async (...callArgs) => {
-      if (callChanges.getStore()) return fn(...callArgs);
-      const changes = [];
-      const result = await callChanges.run(changes, () => fn(...callArgs));
-      if (changes.length && result && typeof result === "object" && !Array.isArray(result) && !("window_changes" in result)) {
-        result.window_changes = mergeWindowChanges(changes);
-        if (result.menu_holds_key_focus && result.window_changes.key_focus_kept && result.window_changes.key_focus_released) result.menu_holds_key_focus = false;
-      }
-      return result;
+      const { pacing, cleanArgs } = pacingFromArgs(callArgs[0]);
+      const nextArgs = pacing || cleanArgs !== callArgs[0] ? [cleanArgs, ...callArgs.slice(1)] : callArgs;
+      const runCall = async () => {
+        if (callChanges.getStore()) return fn(...nextArgs);
+        const changes = [];
+        const result = await callChanges.run(changes, () => fn(...nextArgs));
+        if (changes.length && result && typeof result === "object" && !Array.isArray(result) && !("window_changes" in result)) {
+          result.window_changes = mergeWindowChanges(changes);
+          if (result.menu_holds_key_focus && result.window_changes.key_focus_kept && result.window_changes.key_focus_released) result.menu_holds_key_focus = false;
+        }
+        return result;
+      };
+      return pacing ? withStepPacing(pacing, runCall) : runCall();
     };
   }
   return api;

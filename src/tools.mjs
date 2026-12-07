@@ -46,12 +46,40 @@ const targetSchema = {
   ],
 };
 
-const batchSelector = { type: "object", properties: {
-  query: { type: "string", minLength: 1 }, role: { type: "string", minLength: 1 },
-  exact: { type: "boolean" }, interactive: { type: "boolean" },
-  app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
-  window_id: { type: "integer", minimum: 0 },
-}, additionalProperties: false };
+const postActionWaitParam = {
+  enum: ["default", "none"],
+};
+
+const batchSelector = {
+  type: "object",
+  properties: {
+    query: { type: "string", minLength: 1 },
+    role: { type: "string", minLength: 1 },
+    exact: { type: "boolean" },
+    interactive: { type: "boolean" },
+    nth: { type: "integer", minimum: 0 },
+    timeout_ms: { type: "integer", minimum: 0, maximum: 10000 },
+    app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
+    window_id: { type: "integer", minimum: 0 },
+  },
+  additionalProperties: false,
+};
+
+const batchCheck = {
+  type: "object",
+  properties: {
+    query: { type: "string", minLength: 1 },
+    role: { type: "string", minLength: 1 },
+    text: { type: "string", minLength: 1 },
+    gone: { type: "boolean" },
+    value: { type: "string" },
+    value_contains: { type: "string" },
+    enabled: { type: "boolean" },
+    focused: { type: "boolean" },
+    timeout_ms: { type: "integer", minimum: 0, maximum: 15000 },
+  },
+  additionalProperties: false,
+};
 
 export const UI_VIEWPORT_URI = "ui://codewhale-cu/viewport.html";
 const VIEWPORT_INLINE_META = {
@@ -233,6 +261,7 @@ export const TOOLS = [
         app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
         window_id: { type: "integer" },
         detail: { enum: ["summary", "compact", "full"], default: "summary" },
+        format: { enum: ["json", "markdown"], default: "json" },
         since: { type: "string", minLength: 1, maxLength: 128, description: "Diff against a state_id or 'latest'." },
         query: { type: "string" },
         exact: { type: "boolean" },
@@ -420,6 +449,7 @@ export const TOOLS = [
         pid: { type: "integer", description: "Exact PID (overrides name/bundle_id; never launches)." },
         activate: { type: "boolean", description: "Bring to foreground (default false = background)." },
         observe: { oneOf: [{ type: "boolean" }, { type: "object" }], description: "Observe app after binding (true = compact limit 20, or get_app_state args)." },
+        post_action_wait: postActionWaitParam,
         computer: computerParam,
       },
       additionalProperties: false,
@@ -428,72 +458,72 @@ export const TOOLS = [
   // ---- pointer ----
   {
     name: "click", description: "Click element ref or raster coordinate: button left/right/middle, clicks 1..3 (left only).",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, button: { enum: ["left", "right", "middle"], default: "left" }, clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 }, strategy: strategyParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, button: { enum: ["left", "right", "middle"], default: "left" }, clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 }, strategy: strategyParam, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "pointer", description: "Raw pointer primitives: move (hover), down, or up (target optional on up). Uses background window input by default without moving the user's cursor; foreground HID requires activate:true.",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["move", "down", "up"] }, target: targetSchema, computer: computerParam }, additionalProperties: false },
+    name: "pointer", description: "Raw pointer primitives: move (hover), down, or up (target optional on up). Background window input by default; foreground HID requires activate:true.",
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["move", "down", "up"] }, target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "left_click", description: "Left-click a coordinate (pixels in the latest raster or screen points) or an element ref. Uses background accessibility/window clicks by default without taking over the user's cursor; foreground HID requires activate:true.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, strategy: strategyParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, strategy: strategyParam, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "double_click", description: "Double-click a target.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "triple_click", description: "Triple-click a target (e.g. select a paragraph).",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "right_click", description: "Right-click a target (context menu).",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "middle_click", description: "Middle-click a target.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "mouse_move", description: "Move the pointer without clicking (hover).",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "left_click_drag", description: "Drag from from_target to to (background-safe on macOS standard mode).",
-    inputSchema: { type: "object", required: ["from_target", "to"], properties: { from_target: targetSchema, to: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["from_target", "to"], properties: { from_target: targetSchema, to: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "left_mouse_down", description: "Press and hold the left button at a target. Release with left_mouse_up.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "left_mouse_up", description: "Release the left button pressed by left_mouse_down.",
-    inputSchema: { type: "object", properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "scroll", description: "Scroll up/down/left/right at a target (prefer an observed scroll-area element).",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, direction: { enum: ["up", "down", "left", "right"] }, amount: { type: "integer", minimum: 1, maximum: 100 }, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, direction: { enum: ["up", "down", "left", "right"] }, amount: { type: "integer", minimum: 1, maximum: 100 }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   // ---- text & keyboard ----
   {
     name: "type", description: "Insert Unicode text at selection (use set_value to replace). Newlines send Return; prefer press_enter:true to send. Pass an element ref or coordinate target to focus/click first.",
-    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, delivery: { enum: ["auto", "events"], description: "auto (default) or macOS window-routed events." }, press_enter: { type: "boolean", description: "Press Return after typing." }, target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, delivery: { enum: ["auto", "events"], description: "auto (default) or macOS window-routed events." }, press_enter: { type: "boolean", description: "Press Return after typing." }, target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "key", description: "Press a key or chord (e.g. return, escape, tab, cmd+c on Mac, ctrl+c on Linux/Win). Optional element/window ref or coordinate target; `duration` holds instead of tapping.",
-    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, repeat: { type: "integer", minimum: 1, maximum: 100 }, duration: { type: "number", minimum: 0.05, maximum: 30, description: "Hold seconds (incompatible with repeat/target)." }, target: targetSchema, computer: computerParam }, additionalProperties: false },
+    name: "key", description: "Press a key or chord (e.g. return, escape, tab, cmd+c on Mac, ctrl+c on Linux/Win). Optional target; `duration` holds instead of tapping.",
+    inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, repeat: { type: "integer", minimum: 1, maximum: 100 }, duration: { type: "number", minimum: 0.05, maximum: 30, description: "Hold seconds (incompatible with repeat/target)." }, target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "hold_key", description: "Hold a key for `duration` seconds (0.05..30).",
-    inputSchema: { type: "object", required: ["text", "duration"], properties: { text: { type: "string" }, duration: { type: "number", minimum: 0.05, maximum: 30 }, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["text", "duration"], properties: { text: { type: "string" }, duration: { type: "number", minimum: 0.05, maximum: 30 }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "set_value", description: "Replace an element's full value and report readback `verified`. Element targets only.",
-    inputSchema: { type: "object", required: ["target", "value"], properties: { target: elementTargetSchema, value: { type: "string" }, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target", "value"], properties: { target: elementTargetSchema, value: { type: "string" }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "focus", description: "Focus an observed element through accessibility.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "get_value", description: "Read the live accessibility value of an element.",
@@ -515,7 +545,7 @@ export const TOOLS = [
     },
   },
   {
-    name: "run_actions", description: "Batch 1..20 related steps with optional final observe:true state/diff. Step `find` resolves unique element refs fresh; drag uses {from_target,to}. Stops on failure; inspect completed_steps/action_sent before retrying.",
+    name: "run_actions", description: "Batch 1..64 steps (tool or click/type/pointer/key/wait_for shorthand) with polling find, wait_for/expect checks, delay_ms, and optional observe. Stops on failure; inspect completed_steps/action_sent.",
     inputSchema: {
       type: "object",
       required: ["steps"],
@@ -523,20 +553,40 @@ export const TOOLS = [
         steps: {
           type: "array",
           minItems: 1,
-          maxItems: 20,
+          maxItems: 64,
           items: {
             type: "object",
-            required: ["tool"],
             properties: {
               tool: { type: "string" },
               arguments: { type: "object" },
-              args: { type: "object", description: "Alias for arguments." },
-              find: { oneOf: [batchSelector, { type: "object", minProperties: 1, properties: { target: batchSelector, from_target: batchSelector, to: batchSelector }, additionalProperties: false }], description: "Fresh unique selector(s) for target or {from_target,to}." },
+              args: { type: "object" },
+              find: { oneOf: [batchSelector, { type: "object", minProperties: 1, properties: { target: { type: "object" }, from_target: { type: "object" }, to: { type: "object" } }, additionalProperties: false }] },
+              wait_for: batchCheck,
+              expect: { oneOf: [{ type: "object" }, { type: "array", minItems: 1, maxItems: 4, items: { type: "object" } }] },
+              click: { type: "object" },
+              type: { type: "object" },
+              pointer: { type: "object" },
+              key: { type: "object" },
             },
             additionalProperties: false,
           },
         },
-        observe: { oneOf: [{ type: "boolean" }, { type: "object" }], description: "Final get_app_state read (true = compact diff limit 20, or args)." },
+        delay_ms: { type: "integer", minimum: 0, maximum: 2000 },
+        observe: { oneOf: [{ type: "boolean" }, { type: "object" }] },
+        computer: computerParam,
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "run_script", description: "Run sandboxed async JS with cu.* (open/state/find/waitFor/click/hover/type/key/scroll/setValue/sleep/call/log/record). No fs/net/process/eval; all calls enforce normal gates.",
+    inputSchema: {
+      type: "object",
+      required: ["code"],
+      properties: {
+        code: { type: "string", minLength: 1, maxLength: 65536 },
+        timeout_ms: { type: "integer", minimum: 100, maximum: 120000 },
+        max_calls: { type: "integer", minimum: 1, maximum: 500 },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -544,11 +594,11 @@ export const TOOLS = [
   },
   {
     name: "select_text", description: "Select [start, length] in an element ref ([0,0] places caret at start).",
-    inputSchema: { type: "object", required: ["target", "text_range"], properties: { target: elementTargetSchema, text_range: { type: "array", items: { type: "integer" }, minItems: 2, maxItems: 2 }, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target", "text_range"], properties: { target: elementTargetSchema, text_range: { type: "array", items: { type: "integer" }, minItems: 2, maxItems: 2 }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "perform_action", description: "Invoke an advertised accessibility action on an element ref (e.g. AXPress, Invoke).",
-    inputSchema: { type: "object", required: ["target", "action"], properties: { target: elementTargetSchema, action: { type: "string" }, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target", "action"], properties: { target: elementTargetSchema, action: { type: "string" }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "invoke_menu", description: "macOS: invoke an app menu item by exact title path (e.g. [\"File\",\"New\"]). For Save use key cmd+s on a window ref; for Close use the window close button.",
@@ -674,12 +724,6 @@ TOOLS.splice(dragTool, 0, { ...TOOLS[dragTool], name: "drag" });
 
 export const TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
 
-const batchArguments = TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.items.properties.arguments;
-batchArguments.properties = {};
-for (const [name, tool] of Object.entries({ target: "click", from_target: "left_click_drag", to: "left_click_drag", value: "set_value", text: "key", delivery: "type", press_enter: "type", path: "invoke_menu", pid: "open_application", bundle_id: "open_application", name: "open_application", activate: "open_application", app_ref: "get_app_state", window_id: "get_app_state", detail: "get_app_state", query: "get_app_state", role: "get_app_state", limit: "get_app_state", text_range: "select_text" })) {
-  batchArguments.properties[name] = JSON.parse(JSON.stringify(TOOLS.find(entry => entry.name === tool).inputSchema.properties[name], (key, value) => key === "description" || key === "default" ? undefined : value));
-}
-
 /** Required argument names per tool, straight from each inputSchema. */
 export const REQUIRED_ARGS = new Map(TOOLS.map((t) => [t.name, t.inputSchema.required ?? []]));
 
@@ -709,7 +753,7 @@ export const REMOTE_TOOLS = new Set([
 
 /** Map public tool name -> backend method name. */
 export const BACKEND_METHOD = Object.fromEntries(
-  TOOLS.filter((t) => !["computer_list", "computer_switch", "computer_register", "computer_spawn", "computer_remove", "consent_status", "consent_allow", "consent_deny", "consent_revoke", "stop_computer_control", "wait", "wait_for", "find_elements", "run_actions", "trajectory_start", "trajectory_stop", "trajectory_status", "trajectory_replay", "ui_live_frame", "ui_control"].includes(t.name))
+  TOOLS.filter((t) => !["computer_list", "computer_switch", "computer_register", "computer_spawn", "computer_remove", "consent_status", "consent_allow", "consent_deny", "consent_revoke", "stop_computer_control", "wait", "wait_for", "find_elements", "run_actions", "run_script", "trajectory_start", "trajectory_stop", "trajectory_status", "trajectory_replay", "ui_live_frame", "ui_control"].includes(t.name))
     .map((t) => [t.name, {
       request_access: "probe",
       recording_start: "recordingStart",
@@ -798,7 +842,7 @@ const TOOL_ANNOTATIONS = {
   right_click: INPUT_ANNOTATION, middle_click: INPUT_ANNOTATION, left_click_drag: INPUT_ANNOTATION,
   left_mouse_down: INPUT_ANNOTATION, left_mouse_up: INPUT_ANNOTATION,
   type: INPUT_ANNOTATION, key: INPUT_ANNOTATION, hold_key: INPUT_ANNOTATION, invoke_menu: INPUT_ANNOTATION,
-  perform_action: INPUT_ANNOTATION, run_actions: INPUT_ANNOTATION,
+  perform_action: INPUT_ANNOTATION, run_actions: INPUT_ANNOTATION, run_script: INPUT_ANNOTATION,
   // Scripting — acts on apps through their own dictionaries, not through input.
   app_script: INPUT_ANNOTATION,
   mouse_move: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
@@ -849,12 +893,12 @@ export const OBSERVATION_TOOLS = new Set(TOOLS.filter((t) => t.annotations.readO
  * Tools refused with `computer_busy_human_driving` while a person holds the
  * control lease (src/lease.mjs). Derived fail-closed: every tool that is not
  * an observation and acts on the world is gated unless it is listed here as
- * session bookkeeping. run_actions and trajectory_replay are gated per step
- * (they re-enter callTool); browser_stop only detaches in attach mode.
+ * session bookkeeping. run_actions, run_script and trajectory_replay are gated
+ * per step (they re-enter callTool); browser_stop only detaches in attach mode.
  */
 const LEASE_EXEMPT = new Set([
   "computer", "computer_switch", "computer_register", "computer_spawn", "computer_remove",
-  "trajectory_replay", "run_actions", "browser_stop",
+  "trajectory_replay", "run_actions", "run_script", "browser_stop",
 ]);
 export const LEASE_GATED_TOOLS = new Set(TOOLS.filter((t) =>
   !OBSERVATION_TOOLS.has(t.name) && !READ_ONLY_TOOLS.has(t.name) && !LEASE_EXEMPT.has(t.name)
@@ -881,7 +925,7 @@ for (const tool of TOOLS) {
   if (HIDDEN_FROM_LIST.has(tool.name)) tool.hidden = true;
 }
 TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.items.properties.tool.enum = TOOLS
-  .filter(tool => !tool.hidden && !(Array.isArray(tool._meta?.ui?.visibility) && !tool._meta.ui.visibility.includes("model")) && !["run_actions", "app_script", "consent"].includes(tool.name)).map(tool => tool.name);
+  .filter(tool => !tool.hidden && !(Array.isArray(tool._meta?.ui?.visibility) && !tool._meta.ui.visibility.includes("model")) && !["run_actions", "run_script", "app_script", "consent"].includes(tool.name)).map(tool => tool.name);
 
 
 /**

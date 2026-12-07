@@ -137,3 +137,158 @@ export function recordingsOutputPath(file) {
   if (stat?.isSymbolicLink()) throw badPath("output path must not be a symlink");
   return resolved;
 }
+
+export class TurnTracker {
+  constructor(startedAtMs = Date.now()) {
+    this.startedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
+    this.turns = [];
+  }
+
+  begin(tool, nowMs = Date.now()) {
+    const startMs = Math.max(0, Math.round(nowMs - this.startedAtMs));
+    return { tool: String(tool ?? ""), start_ms: startMs };
+  }
+
+  end(span, nowMs = Date.now()) {
+    if (!span || typeof span !== "object") return null;
+    const endMs = Math.max(span.start_ms, Math.round(nowMs - this.startedAtMs));
+    const entry = { tool: span.tool, start_ms: span.start_ms, end_ms: endMs };
+    this.turns.push(entry);
+    return entry;
+  }
+
+  record(tool, startMs, endMs) {
+    const s = Math.max(0, Math.round(Number(startMs) || 0));
+    const e = Math.max(s, Math.round(Number(endMs) || s));
+    const entry = { tool: String(tool ?? ""), start_ms: s, end_ms: e };
+    this.turns.push(entry);
+    return entry;
+  }
+
+  snapshot(nowMs = Date.now()) {
+    return {
+      started_at_ms: this.startedAtMs,
+      duration_ms: Math.max(0, Math.round(nowMs - this.startedAtMs)),
+      turns: this.turns.map((t) => ({ ...t })),
+    };
+  }
+}
+
+export function planFastForward(turns, durationMs, opts = {}) {
+  const mode = opts.mode === "trim" ? "trim" : "speedup";
+  const preTurnMs = Math.max(0, Number(opts.preTurnMs ?? 300) || 0);
+  const postTurnMs = Math.max(0, Number(opts.postTurnMs ?? 1500) || 0);
+  const minSkipMs = Math.max(0, Number(opts.minSkipMs ?? 1000) || 0);
+  const skipOutputMs = Math.max(1, Number(opts.skipOutputMs ?? 600) || 600);
+  const totalMs = Math.max(0, Math.round(Number(durationMs) || 0));
+
+  if (totalMs <= 0) {
+    return { mode, total_ms: 0, output_ms: 0, dead_air_ms: 0, saved_ms: 0, segments: [] };
+  }
+
+  const normalized = (Array.isArray(turns) ? turns : [])
+    .map((t) => {
+      const s = Math.max(0, Math.min(totalMs, Math.round(Number(t?.start_ms) || 0)));
+      const e = Math.max(s, Math.min(totalMs, Math.round(Number(t?.end_ms) || s)));
+      return { start_ms: s, end_ms: e };
+    })
+    .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+
+  if (normalized.length === 0) {
+    if (mode === "speedup" && totalMs >= minSkipMs) {
+      const outMs = Math.min(totalMs, skipOutputMs);
+      const speed = Number((totalMs / outMs).toFixed(3));
+      return {
+        mode,
+        total_ms: totalMs,
+        output_ms: outMs,
+        dead_air_ms: totalMs,
+        saved_ms: Math.max(0, totalMs - outMs),
+        segments: [{ kind: "skip", start_ms: 0, end_ms: totalMs, duration_ms: totalMs, speed, output_ms: outMs }],
+      };
+    }
+    return {
+      mode,
+      total_ms: totalMs,
+      output_ms: totalMs,
+      dead_air_ms: 0,
+      saved_ms: 0,
+      segments: [{ kind: "keep", start_ms: 0, end_ms: totalMs, duration_ms: totalMs, speed: 1, output_ms: totalMs }],
+    };
+  }
+
+  const expanded = normalized.map((t) => ({
+    start_ms: Math.max(0, t.start_ms - preTurnMs),
+    end_ms: Math.min(totalMs, t.end_ms + postTurnMs),
+  }));
+
+  const keeps = [expanded[0]];
+  for (let i = 1; i < expanded.length; i += 1) {
+    const prev = keeps[keeps.length - 1];
+    const cur = expanded[i];
+    if (cur.start_ms - prev.end_ms < minSkipMs) {
+      prev.end_ms = Math.max(prev.end_ms, cur.end_ms);
+    } else {
+      keeps.push({ ...cur });
+    }
+  }
+
+  if (keeps[0].start_ms > 0 && keeps[0].start_ms < minSkipMs) {
+    keeps[0].start_ms = 0;
+  }
+  const lastKeep = keeps[keeps.length - 1];
+  if (totalMs - lastKeep.end_ms > 0 && totalMs - lastKeep.end_ms < minSkipMs) {
+    lastKeep.end_ms = totalMs;
+  }
+
+  const makeSkip = (startMs, endMs) => {
+    const dur = endMs - startMs;
+    if (mode === "trim") {
+      return { kind: "skip", start_ms: startMs, end_ms: endMs, duration_ms: dur, speed: null, output_ms: 0 };
+    }
+    const outMs = Math.min(dur, skipOutputMs);
+    return { kind: "skip", start_ms: startMs, end_ms: endMs, duration_ms: dur, speed: Number((dur / outMs).toFixed(3)), output_ms: outMs };
+  };
+
+  const segments = [];
+  let cursor = 0;
+  for (const k of keeps) {
+    if (k.start_ms > cursor) segments.push(makeSkip(cursor, k.start_ms));
+    const dur = k.end_ms - k.start_ms;
+    if (dur > 0) segments.push({ kind: "keep", start_ms: k.start_ms, end_ms: k.end_ms, duration_ms: dur, speed: 1, output_ms: dur });
+    cursor = k.end_ms;
+  }
+  if (cursor < totalMs) segments.push(makeSkip(cursor, totalMs));
+
+  const deadAirMs = segments.filter((s) => s.kind === "skip").reduce((acc, s) => acc + s.duration_ms, 0);
+  const outputMs = segments.reduce((acc, s) => acc + s.output_ms, 0);
+  return {
+    mode,
+    total_ms: totalMs,
+    output_ms: outputMs,
+    dead_air_ms: deadAirMs,
+    saved_ms: Math.max(0, totalMs - outputMs),
+    segments,
+  };
+}
+
+export function buildFfmpegFastForwardFilter(segments) {
+  const list = Array.isArray(segments) ? segments : (Array.isArray(segments?.segments) ? segments.segments : []);
+  const emitted = list.filter((s) => s && s.end_ms > s.start_ms && (s.kind === "keep" || (s.kind === "skip" && s.output_ms > 0 && s.speed > 0)));
+  if (!emitted.length) return "";
+  const chains = [];
+  const labels = [];
+  for (let i = 0; i < emitted.length; i += 1) {
+    const seg = emitted[i];
+    const startSec = (seg.start_ms / 1000).toFixed(3);
+    const endSec = (seg.end_ms / 1000).toFixed(3);
+    const pts = seg.kind === "skip" && seg.speed > 1
+      ? `(PTS-STARTPTS)/${Number(seg.speed).toFixed(3)}`
+      : "PTS-STARTPTS";
+    chains.push(`[0:v]trim=start=${startSec}:end=${endSec},setpts=${pts}[v${i}]`);
+    labels.push(`[v${i}]`);
+  }
+  chains.push(`${labels.join("")}concat=n=${emitted.length}:v=1:a=0[vout]`);
+  return chains.join(";");
+}
+

@@ -113,12 +113,12 @@ test("the advertised list is the merged surface; aliases are not listed", () => 
   const advertised = modelTools.map((t) => t.name);
   const appOnly = listed.filter((t) => Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === "app").map((t) => t.name);
   const hidden = TOOLS.filter((t) => t.hidden === true).map((t) => t.name);
-  assert.equal(advertised.length, 37, `advertised surface is ${advertised.length}`);
+  assert.equal(advertised.length, 38, `advertised surface is ${advertised.length}`);
   assert.deepEqual(appOnly.sort(), ["ui_control", "ui_live_frame"]);
   assert.equal(hidden.length, 41, `hidden aliases are ${hidden.length}`);
   assert.ok(JSON.stringify(modelTools).length <= 32_000, "model-visible advertised schemas fit <= 32KB budget");
   for (const merged of ["click", "pointer", "drag", "clipboard", "recording", "computer", "browser", "trajectory", "consent"]) assert.ok(advertised.includes(merged), merged);
-  for (const straight of ["list_sessions", "kill_app", "set_window_frame"]) assert.ok(advertised.includes(straight), straight);
+  for (const straight of ["list_sessions", "kill_app", "set_window_frame", "run_script"]) assert.ok(advertised.includes(straight), straight);
   for (const gone of ["left_click", "double_click", "triple_click", "right_click", "middle_click", "mouse_move",
     "left_click_drag", "find_elements", "left_mouse_down", "left_mouse_up", "read_clipboard", "write_clipboard",
     "recording_start", "recording_stop", "recording_status", "recording_list",
@@ -181,10 +181,10 @@ test("tools/list serves exactly the advertised union, validated shapes included"
   const modelTools = tools.filter((t) => !(Array.isArray(t._meta?.ui?.visibility) && !t._meta.ui.visibility.includes("model")));
   const appOnly = tools.filter((t) => Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === "app");
   const names = modelTools.map((t) => t.name);
-  assert.equal(names.length, 37);
+  assert.equal(names.length, 38);
   assert.deepEqual(appOnly.map((t) => t.name).sort(), ["ui_control", "ui_live_frame"]);
   assert.ok(names.includes("click") && names.includes("pointer") && names.includes("clipboard") && names.includes("recording") && names.includes("computer") && names.includes("consent"));
-  assert.ok(names.includes("list_sessions") && names.includes("kill_app") && names.includes("browser") && names.includes("set_window_frame") && names.includes("trajectory"));
+  assert.ok(names.includes("list_sessions") && names.includes("kill_app") && names.includes("browser") && names.includes("set_window_frame") && names.includes("trajectory") && names.includes("run_script"));
   assert.ok(!names.includes("left_click") && !names.includes("hold_key") && !names.includes("read_clipboard") && !names.includes("consent_allow"));
 });
 

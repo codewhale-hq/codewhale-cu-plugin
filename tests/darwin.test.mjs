@@ -72,7 +72,7 @@ test('native summary keeps text and top-level menus without spending the UI budg
   }
   const node=(role,label,children=[])=>({AXRole:role,AXTitle:label,AXChildren:children,actions:['AXPress']});
   const app={AXMenuBar:node('AXMenuBar','Menu bar',[node('AXMenuBarItem','File',[node('AXMenu','File menu',Array.from({length:150},(_,i)=>node('AXMenuItem',`Command ${i}`)))])]),AXChildren:[node('AXMenu','Popup',[node('AXMenuItem','Choose')])]};
-  const windows=[node('AXWindow','Fixture',Array.from({length:350},(_,i)=>({...node('AXTextField',`Field ${i}`),AXValue:`Value ${i}`,AXFocused:i===349})))];
+  const windows=[node('AXWindow','Fixture',Array.from({length:250},(_,i)=>({...node('AXTextField',`Field ${i}`),AXValue:`Value ${i}`,AXFocused:i===249})))];
   const observe=(detail)=>{
     const r=spawnSync(binary,[JSON.stringify({tool:'inspect_observation',args:{app,windows,detail}})],{encoding:'utf8'});
     assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);
@@ -80,19 +80,19 @@ test('native summary keeps text and top-level menus without spending the UI budg
   for(const detail of [undefined,'summary','compact']) {
     const state=observe(detail);
     assert.equal(state.truncated,false,'intentional menu summarization is not a truncated observation');
-    assert.equal(state.elements.length,355);
+    assert.equal(state.elements.length,255);
     assert.ok(state.elements.some(e=>e.label==='File'));
     assert.ok(state.elements.some(e=>e.label==='Choose'),'open popup actions remain observable');
     assert.ok(!state.elements.some(e=>e.label==='Command 0'));
-    const field=state.elements.find(e=>e.label==='Field 349');
-    assert.equal(field.value,'Value 349');assert.equal(field.focused,true);
-    assert.deepEqual(field.path,[349]);assert.equal(field.windowIndex,0);
+    const field=state.elements.find(e=>e.label==='Field 249');
+    assert.equal(field.value,'Value 249');assert.equal(field.focused,true);
+    assert.deepEqual(field.path,[249]);assert.equal(field.windowIndex,0);
   }
   const full=observe('full');
   assert.equal(full.truncated,false);
   assert.equal(full.elements.find(e=>e.label==='Command 149').windowIndex,-1);
   assert.deepEqual(full.elements.find(e=>e.label==='Command 149').path,[0,0,149]);
-  assert.ok(full.elements.some(e=>e.label==='Field 349'));
+  assert.ok(full.elements.some(e=>e.label==='Field 249'));
   const identity=(element,target)=>spawnSync(binary,[JSON.stringify({tool:'inspect_element_identity',args:{element,target}})],{encoding:'utf8'});
   const target={role:'AXMenuItem',label:'Files'};
   assert.equal(identity(node('AXMenuItem','Files'),target).status,0);

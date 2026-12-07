@@ -978,22 +978,68 @@ static NSDictionary *geometry(id v, BOOL size) {
   else { CGPoint p; if (AXValueGetValue((__bridge AXValueRef)v,kAXValueCGPointType,&p)) return @{ @"x":@(p.x), @"y":@(p.y) }; }
   return nil;
 }
+static double cuNow(void);
+#ifdef CU_TEST
+static NSUInteger cuTestActionReads = 0;
+static NSUInteger cuTestTitleUIFallbacks = 0;
+static useconds_t cuTestWalkDelayUs = 0;
+#endif
 static CFArrayRef cuInfoAttrNames(void) {
   static CFArrayRef names = NULL;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    names = CFBridgingRetain(@[@"AXRole",@"AXSubrole",@"AXValue",@"AXEnabled",@"AXFocused",@"AXTitle",@"AXDescription",@"AXPosition",@"AXSize"]);
+    names = CFBridgingRetain(@[@"AXRole",@"AXSubrole",@"AXValue",@"AXEnabled",@"AXFocused",@"AXTitle",@"AXDescription",@"AXPosition",@"AXSize",@"AXChildren"]);
   });
   return names;
 }
-static NSDictionary *info(AXUIElementRef el, NSInteger index, NSInteger win, NSArray *path) {
+static CFArrayRef cuTitleUIElementAttrNames(void) {
+  static CFArrayRef names = NULL;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    names = CFBridgingRetain(@[@"AXValue",@"AXTitle"]);
+  });
+  return names;
+}
+static BOOL cuIsBlankString(id v) {
+  if(![v isKindOfClass:NSString.class]) return YES;
+  return [[v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] == 0;
+}
+static BOOL cuIsPassiveWrapperMeta(NSDictionary *row) {
+  static NSSet *wrapperRoles = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    wrapperRoles = [NSSet setWithArray:@[@"AXGroup", @"AXSplitGroup", @"AXGenericElement", @"AXScrollArea", @"AXLayoutArea", @"AXUnknown"]];
+  });
+  NSString *role = [row[@"role"] isKindOfClass:NSString.class] ? row[@"role"] : @"";
+  if(![wrapperRoles containsObject:role]) return NO;
+  if([row[@"focused"] boolValue]) return NO;
+  for(NSString *k in @[@"label", @"title", @"description"]) {
+    if(!cuIsBlankString(row[k])) return NO;
+  }
+  id val = row[@"value"];
+  if(val && val != NSNull.null) {
+    if([val isKindOfClass:NSString.class]) {
+      if(!cuIsBlankString(val)) return NO;
+    } else return NO;
+  }
+  return YES;
+}
+static BOOL cuIsCollapsedNode(NSDictionary *row) {
+  if([row[@"focused"] boolValue]) return NO;
+  NSDictionary *sz = [row[@"size"] isKindOfClass:NSDictionary.class] ? row[@"size"] : nil;
+  if(!sz) return NO;
+  return [sz[@"w"] doubleValue] <= 1.0 || [sz[@"h"] doubleValue] <= 1.0;
+}
+static NSMutableDictionary *cuInfoEx(AXUIElementRef el, NSInteger index, NSInteger win, NSArray *path, BOOL lazyActions, BOOL skipCollapsed, NSArray * __autoreleasing *outChildren, BOOL *outSkippedEarly) {
   NSMutableDictionary *d = [@{@"index":@(index), @"windowIndex":@(win), @"path":path} mutableCopy];
   static NSArray<NSString *> *keys = nil;
   static NSArray<NSString *> *attrKeys = nil;
+  static NSSet *titleFallbackRoles = nil;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     keys = @[@"role",@"subrole",@"value",@"enabled",@"focused"];
     attrKeys = @[@"AXRole",@"AXSubrole",@"AXValue",@"AXEnabled",@"AXFocused"];
+    titleFallbackRoles = [NSSet setWithArray:@[@"AXCheckBox",@"AXSwitch",@"AXRadioButton",@"AXButton",@"AXTextField",@"AXPopUpButton",@"AXSlider",@"AXComboBox"]];
   });
   BOOL isFake = NO;
 #ifdef CU_TEST
@@ -1004,9 +1050,10 @@ static NSDictionary *info(AXUIElementRef el, NSInteger index, NSInteger win, NSA
     CFArrayRef values = NULL;
     if(AXUIElementCopyMultipleAttributeValues(el, cuInfoAttrNames(), 0, &values) == kAXErrorSuccess && values) {
       NSArray *arr = CFBridgingRelease(values);
-      if(arr.count == 9) batched = arr;
+      if(arr.count == 10) batched = arr;
     }
   }
+  NSArray *kids = nil;
   if(batched) {
     for(NSUInteger i = 0; i < 5; i++) {
       id v = batched[i];
@@ -1019,6 +1066,8 @@ static NSDictionary *info(AXUIElementRef el, NSInteger index, NSInteger win, NSA
     if([label isKindOfClass:NSString.class]) d[@"label"] = label;
     id p = geometry(batched[7], NO), s = geometry(batched[8], YES);
     if(p) d[@"position"] = p; if(s) d[@"size"] = s;
+    id rawKids = batched[9];
+    if([rawKids isKindOfClass:NSArray.class]) kids = rawKids;
   } else {
     for(NSUInteger i = 0; i < 5; i++) {
       id v = attr(el, attrKeys[i]);
@@ -1030,15 +1079,61 @@ static NSDictionary *info(AXUIElementRef el, NSInteger index, NSInteger win, NSA
     if ([label isKindOfClass:NSString.class]) d[@"label"] = label;
     id p=geometry(attr(el,@"AXPosition"),NO), s=geometry(attr(el,@"AXSize"),YES);
     if(p) d[@"position"]=p; if(s) d[@"size"]=s;
+    if(outChildren != NULL || lazyActions) {
+      id rawKids = attr(el, @"AXChildren");
+      if([rawKids isKindOfClass:NSArray.class]) kids = rawKids;
+    }
   }
+  if(outChildren != NULL) *outChildren = kids;
+  if(cuIsBlankString(d[@"label"]) && [titleFallbackRoles containsObject:d[@"role"] ?: @""]) {
+    id titleEl = attr(el, @"AXTitleUIElement");
+    if(titleEl) {
+      NSString *fallbackLabel = nil;
+#ifdef CU_TEST
+      if(isFake && [titleEl isKindOfClass:NSDictionary.class]) {
+        cuTestTitleUIFallbacks++;
+        id tv = titleEl[@"AXValue"];
+        id tt = titleEl[@"AXTitle"];
+        if(!cuIsBlankString(tv)) fallbackLabel = tv;
+        else if(!cuIsBlankString(tt)) fallbackLabel = tt;
+      } else
+#endif
+      if(!isFake && CFGetTypeID((__bridge CFTypeRef)titleEl) == AXUIElementGetTypeID()) {
+        CFArrayRef tVals = NULL;
+        if(AXUIElementCopyMultipleAttributeValues((__bridge AXUIElementRef)titleEl, cuTitleUIElementAttrNames(), 0, &tVals) == kAXErrorSuccess && tVals) {
+          NSArray *tArr = CFBridgingRelease(tVals);
+          if(tArr.count == 2) {
+            if(!cuIsBlankString(tArr[0])) fallbackLabel = tArr[0];
+            else if(!cuIsBlankString(tArr[1])) fallbackLabel = tArr[1];
+          }
+        }
+      }
+      if(fallbackLabel) {
+        d[@"label"] = fallbackLabel.length > 12000 ? [fallbackLabel substringToIndex:12000] : fallbackLabel;
+      }
+    }
+  }
+  BOOL earlyPassive = lazyActions && cuIsPassiveWrapperMeta(d) && (kids.count > 0 || [d[@"subrole"] isEqual:@"AXEmptyGroup"]);
+  BOOL earlyCollapsed = skipCollapsed && cuIsCollapsedNode(d);
+  if(earlyPassive || earlyCollapsed) {
+    d[@"actions"] = @[];
+    if(outSkippedEarly != NULL) *outSkippedEarly = YES;
+    return d;
+  }
+  if(outSkippedEarly != NULL) *outSkippedEarly = NO;
   CFArrayRef actions=NULL;
 #ifdef CU_TEST
-  if(isFake) d[@"actions"]=attr(el,@"actions")?:@[];
-  else
+  if(isFake) {
+    cuTestActionReads++;
+    d[@"actions"]=attr(el,@"actions")?:attr(el,@"AXActions")?:@[];
+  } else
 #endif
   if(AXUIElementCopyActionNames(el,&actions)==kAXErrorSuccess) d[@"actions"]=CFBridgingRelease(actions);
   else d[@"actions"]=@[];
   return d;
+}
+static NSDictionary *info(AXUIElementRef el, NSInteger index, NSInteger win, NSArray *path) {
+  return cuInfoEx(el, index, win, path, NO, NO, NULL, NULL);
 }
 static NSArray *cuProcessInstance(pid_t pid) {
   struct proc_bsdinfo info={0};
@@ -1063,26 +1158,12 @@ static void cuValidateElementIdentity(AXUIElementRef el, NSDictionary *target) {
   }
 }
 static BOOL cuIsPassiveWrapper(NSDictionary *row, BOOL hasChildren) {
-  static NSSet *wrapperRoles = nil;
   static NSSet *passiveActions = nil;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    wrapperRoles = [NSSet setWithArray:@[@"AXGroup", @"AXSplitGroup", @"AXGenericElement", @"AXScrollArea", @"AXLayoutArea", @"AXUnknown"]];
     passiveActions = [NSSet setWithArray:@[@"AXShowMenu", @"AXScrollToVisible"]];
   });
-  NSString *role = [row[@"role"] isKindOfClass:NSString.class] ? row[@"role"] : @"";
-  if(![wrapperRoles containsObject:role]) return NO;
-  if([row[@"focused"] boolValue]) return NO;
-  for(NSString *k in @[@"label", @"title", @"description"]) {
-    id v = row[k];
-    if([v isKindOfClass:NSString.class] && [[v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] > 0) return NO;
-  }
-  id val = row[@"value"];
-  if(val && val != NSNull.null) {
-    if([val isKindOfClass:NSString.class]) {
-      if([[val stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] > 0) return NO;
-    } else return NO;
-  }
+  if(!cuIsPassiveWrapperMeta(row)) return NO;
   if(hasChildren || [row[@"subrole"] isEqual:@"AXEmptyGroup"]) return YES;
   NSArray *actions = [row[@"actions"] isKindOfClass:NSArray.class] ? row[@"actions"] : nil;
   for(id act in actions) {
@@ -1090,21 +1171,25 @@ static BOOL cuIsPassiveWrapper(NSDictionary *row, BOOL hasChildren) {
   }
   return YES;
 }
-static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger depth, NSInteger limit, NSInteger max, BOOL depthIsTruncation, BOOL interactiveOnly, NSMutableArray *out, BOOL *truncated, NSMutableDictionary *refs, NSString *snapshotId) {
+static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger depth, NSInteger limit, NSInteger max, NSUInteger maxVisited, double deadline, BOOL depthIsTruncation, BOOL interactiveOnly, BOOL skipCollapsed, NSMutableArray *out, BOOL *truncated, NSMutableDictionary *refs, NSString *snapshotId) {
   // Breadth first keeps a long file listing from hiding its dialog buttons.
   NSMutableArray *queue=[NSMutableArray arrayWithObject:@{@"el":(__bridge id)el,@"path":path,@"depth":@(depth)}];
-  NSUInteger maxVisited = interactiveOnly ? (NSUInteger)max * 8 : (NSUInteger)max;
   NSUInteger visited = 0;
   for(NSUInteger cursor=0;cursor<queue.count;cursor++) {
-    if(out.count>=max || visited>=maxVisited){ *truncated=YES; break; }
+    if(out.count>=(NSUInteger)max || visited>=maxVisited){ *truncated=YES; break; }
+    if(visited>0 && (visited & 15)==0 && cuNow()>=deadline){ *truncated=YES; break; }
     visited++;
+#ifdef CU_TEST
+    if(cuTestWalkDelayUs>0) usleep(cuTestWalkDelayUs);
+#endif
     NSDictionary *item=queue[cursor];
     AXUIElementRef current=(__bridge AXUIElementRef)item[@"el"];
     NSArray *currentPath=item[@"path"];
     NSInteger currentDepth=[item[@"depth"] integerValue];
-    NSArray *kids=attr(current,@"AXChildren");
-    NSMutableDictionary *row=[info(current,out.count,win,currentPath) mutableCopy];
-    BOOL skipEmit = interactiveOnly && cuIsPassiveWrapper(row, kids.count > 0);
+    NSArray *kids=nil;
+    BOOL skippedEarly=NO;
+    NSMutableDictionary *row=cuInfoEx(current,(NSInteger)out.count,win,currentPath,interactiveOnly,skipCollapsed,&kids,&skippedEarly);
+    BOOL skipEmit = skippedEarly || (interactiveOnly && cuIsPassiveWrapper(row, kids.count > 0)) || (skipCollapsed && cuIsCollapsedNode(row));
     if(!skipEmit) {
       if(refs) {
         NSString *ref=[NSString stringWithFormat:@"%@:%lu",snapshotId,(unsigned long)out.count];
@@ -1123,37 +1208,64 @@ static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger dept
 static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *args, BOOL listWindows, BOOL *truncated) {
   NSMutableArray *out=[NSMutableArray array];
   NSMutableDictionary *refs=listWindows?nil:[NSMutableDictionary dictionary];
-#ifdef CU_TEST
-  if([(__bridge id)app isKindOfClass:NSDictionary.class]) refs=nil;
-#endif
-  NSString *snapshotId=refs?NSUUID.UUID.UUIDString:nil;
-  BOOL full=[args[@"detail"] isEqual:@"full"];
-  BOOL interactiveOnly=[args[@"interactive"] boolValue];
-  BOOL hasRoot = !listWindows && [args[@"root_window_index"] isKindOfClass:NSNumber.class] && [args[@"root_path"] isKindOfClass:NSArray.class];
-  BOOL deep=full||interactiveOnly||hasRoot||args[@"query"]||args[@"role"];
-  NSInteger limit=deep?36:16, max=deep?1600:900;
-  if(!listWindows && !args[@"window_id"] && !hasRoot) {
-    // Open popup menus remain useful. Hidden menu-bar descendants belong in
-    // the full view; summary reserves their budget for the app's actual UI.
-    NSInteger menuMax=max/4;
-    NSArray *children=attr(app,@"AXChildren");
-    for(NSUInteger i=0;i<children.count;i++) {
-      NSString *role=attr((__bridge AXUIElementRef)children[i],@"AXRole");
-      if([role isEqual:@"AXMenu"]) walk((__bridge AXUIElementRef)children[i],-2,@[@(i)],0,limit,menuMax/2,YES,interactiveOnly,out,truncated,refs,snapshotId);
-    }
-    id menu=attr(app,@"AXMenuBar");
-    if(menu) walk((__bridge AXUIElementRef)menu,-1,@[],0,full?limit:1,menuMax,full,interactiveOnly,out,truncated,refs,snapshotId);
-  }
   pid_t obsPid=0;
   BOOL isFakeApp=NO;
 #ifdef CU_TEST
   if([(__bridge id)app isKindOfClass:NSDictionary.class]) {
     isFakeApp=YES;
+    refs=nil;
     id fakePid=((__bridge NSDictionary *)app)[@"pid"];
     if([fakePid isKindOfClass:NSNumber.class]) obsPid=[fakePid intValue];
   }
 #endif
-  if(!isFakeApp && app) AXUIElementGetPid(app,&obsPid);
+  if(!isFakeApp && app) {
+    AXUIElementSetMessagingTimeout(app, 1.5f);
+    AXUIElementGetPid(app,&obsPid);
+  }
+  NSString *snapshotId=refs?NSUUID.UUID.UUIDString:nil;
+  BOOL full=[args[@"detail"] isEqual:@"full"];
+  BOOL interactiveOnly=[args[@"interactive"] boolValue];
+  BOOL hasRoot = !listWindows && [args[@"root_window_index"] isKindOfClass:NSNumber.class] && [args[@"root_path"] isKindOfClass:NSArray.class];
+  BOOL hasFilter = (args[@"query"] != nil && args[@"query"] != NSNull.null) || (args[@"role"] != nil && args[@"role"] != NSNull.null);
+  BOOL includeHidden = [args[@"include_hidden"] boolValue];
+  BOOL skipCollapsed = interactiveOnly && !includeHidden && !full;
+  NSInteger limit=16, max=300;
+  NSUInteger maxVisited=300;
+  double timeoutSec=1.5;
+  if(full) {
+    limit=36; max=1500; maxVisited=3000; timeoutSec=3.0;
+  } else if(hasFilter) {
+    limit=32; max=1200; maxVisited=3200; timeoutSec=2.5;
+  } else if(interactiveOnly) {
+    limit=28; max=500; maxVisited=2400; timeoutSec=2.0;
+  } else if(hasRoot) {
+    limit=28; max=500; maxVisited=1000; timeoutSec=2.0;
+  }
+  if([args[@"max_elements"] isKindOfClass:NSNumber.class]) {
+    max=MIN(2000, MAX(1, [args[@"max_elements"] integerValue]));
+    if(maxVisited < (NSUInteger)max) maxVisited = (NSUInteger)max;
+  }
+  if([args[@"max_depth"] isKindOfClass:NSNumber.class]) {
+    limit=MIN(40, MAX(1, [args[@"max_depth"] integerValue]));
+  }
+  if([args[@"timeout_ms"] isKindOfClass:NSNumber.class]) {
+    timeoutSec=MIN(10.0, MAX(0.2, [args[@"timeout_ms"] doubleValue] / 1000.0));
+  }
+  double deadline = cuNow() + timeoutSec;
+  if(!listWindows && !args[@"window_id"] && !hasRoot) {
+    // Open popup menus remain useful. Hidden menu-bar descendants belong in
+    // the full view; summary reserves their budget for the app's actual UI.
+    NSInteger menuMax=MAX(1, max/4);
+    NSUInteger menuVisited=MAX((NSUInteger)menuMax, maxVisited/4);
+    NSArray *children=attr(app,@"AXChildren");
+    for(NSUInteger i=0;i<children.count;i++) {
+      if(cuNow()>=deadline){ *truncated=YES; break; }
+      NSString *role=attr((__bridge AXUIElementRef)children[i],@"AXRole");
+      if([role isEqual:@"AXMenu"]) walk((__bridge AXUIElementRef)children[i],-2,@[@(i)],0,limit,MAX(1,menuMax/2),MAX((NSUInteger)1,menuVisited/2),deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId);
+    }
+    id menu=attr(app,@"AXMenuBar");
+    if(menu && cuNow()<deadline) walk((__bridge AXUIElementRef)menu,-1,@[],0,full?limit:1,menuMax,menuVisited,deadline,full,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId);
+  }
   NSInteger selectedWinIndex=NSNotFound;
   if(args[@"window_id"]) selectedWinIndex=cuResolveWindowIndex(ws,obsPid,args[@"window_id"]);
   if(hasRoot) {
@@ -1167,12 +1279,12 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
       if(idx>=kids.count) { rootEl=nil; break; }
       rootEl=kids[idx];
     }
-    if(rootEl) walk((__bridge AXUIElementRef)rootEl,rwi,rpath,0,limit,max,YES,interactiveOnly,out,truncated,refs,snapshotId);
+    if(rootEl) walk((__bridge AXUIElementRef)rootEl,rwi,rpath,0,limit,max,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId);
   } else if(listWindows) {
     for(NSUInteger i=0;i<ws.count;i++) {
       if(args[@"window_id"] && (NSInteger)i!=selectedWinIndex) continue;
       AXUIElementRef winRef=(__bridge AXUIElementRef)ws[i];
-      NSMutableDictionary *d=[info(winRef,i,i,@[]) mutableCopy];
+      NSMutableDictionary *d=[info(winRef,(NSInteger)i,(NSInteger)i,@[]) mutableCopy];
       d[@"title"]=d[@"label"]?:@"";
       uint32_t cgWid=cuWindowIdForAX(ws[i],obsPid);
       BOOL isParked=cgWid>0 && cuIsWindowParkedForPid(cgWid,obsPid);
@@ -1212,8 +1324,9 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
       }
     }
     for(NSNumber *idxNum in order) {
+      if(cuNow()>=deadline){ *truncated=YES; break; }
       NSUInteger i=idxNum.unsignedIntegerValue;
-      walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,max,YES,interactiveOnly,out,truncated,refs,snapshotId);
+      walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,max,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId);
     }
   }
   if(refs) {
@@ -2636,7 +2749,23 @@ static id execute(NSDictionary *p) {
   }
   if([tool isEqual:@"inspect_observation"]) {
     BOOL truncated=NO;
-    NSArray *elements=observeElements((__bridge AXUIElementRef)args[@"app"],args[@"windows"]?:@[],args,[args[@"list_windows"] boolValue],&truncated);
+    cuTestActionReads=0;
+    cuTestTitleUIFallbacks=0;
+    if([args[@"test_node_delay_us"] isKindOfClass:NSNumber.class]) {
+      int delayVal = [args[@"test_node_delay_us"] intValue];
+      cuTestWalkDelayUs = (useconds_t)(delayVal > 0 ? MIN(100000, delayVal) : 0);
+    } else {
+      cuTestWalkDelayUs = 0;
+    }
+    NSArray *elements = nil;
+    @try {
+      elements=observeElements((__bridge AXUIElementRef)args[@"app"],args[@"windows"]?:@[],args,[args[@"list_windows"] boolValue],&truncated);
+    } @finally {
+      cuTestWalkDelayUs = 0;
+    }
+    if([args[@"include_stats"] boolValue]) {
+      return @{@"elements":elements,@"truncated":@(truncated),@"action_reads":@(cuTestActionReads),@"title_ui_fallbacks":@(cuTestTitleUIFallbacks),@"info_attr_names":(__bridge NSArray *)cuInfoAttrNames()};
+    }
     return @{@"elements":elements,@"truncated":@(truncated)};
   }
   if([tool isEqual:@"inspect_ordered_windows"]) {
@@ -3961,7 +4090,9 @@ static void cuWatchStart(pid_t target, pid_t front, NSSet *ids, uint64_t epoch, 
 }
 static void cuAgentSettle(NSDictionary *req, void (^reply)(NSDictionary *)) {
   NSString *aid = req[@"action"];
-  double report = req[@"report_ms"] ? [req[@"report_ms"] doubleValue] / 1000.0 : 0.3;
+  NSNumber *reportArg = [req[@"report_ms"] isKindOfClass:NSNumber.class] ? req[@"report_ms"] : nil;
+  BOOL immediate = reportArg != nil && [reportArg doubleValue] <= 0.0;
+  double report = reportArg ? fmax(0.0, [reportArg doubleValue] / 1000.0) : 0.3;
   dispatch_async(cuAgentQ, ^{ @autoreleasepool {
     NSMutableDictionary *a;
     @synchronized(cuAgentLock) { a = cuAgentActions[aid]; if(a) [cuAgentActions removeObjectForKey:aid]; }
@@ -3970,43 +4101,57 @@ static void cuAgentSettle(NSDictionary *req, void (^reply)(NSDictionary *)) {
     NSSet *ids = a[@"ids"];
     uint64_t epoch = [a[@"epoch"] unsignedLongLongValue];
     BOOL order = ![a[@"above"] boolValue];
-    double deadline = cuNow() + report;
     NSArray *fresh = @[];
     NSArray *lastWindows = nil;
     BOOL allParked = NO;
     pid_t nowFront = front;
-    BOOL reverted = NO, restored = NO;
-    do {
-      if(report > 0) usleep(60000);
+    if(immediate) {
       uint64_t current;
       @synchronized(cuAgentLock) { current = cuEpoch; }
       lastWindows = cuAgentWindows();
       allParked = cuTargetAllWindowsParked(target, lastWindows);
       if(current == epoch) {
-        if(!reverted) reverted = cuRevertActivation(target, front);
-        if(order && !restored && !allParked) restored = cuRestoreFrontIfRaised(target, front, lastWindows);
+        (void)cuRevertActivation(target, front);
+        if(order && !allParked) (void)cuRestoreFrontIfRaised(target, front, lastWindows);
       }
       fresh = cuNewWindows(ids, lastWindows);
       nowFront = cuAgentFrontPid();
-      if(fresh.count) break;
-    } while(cuNow() < deadline);
+    } else {
+      double deadline = cuNow() + report;
+      BOOL reverted = NO, restored = NO;
+      do {
+        if(report > 0) usleep(60000);
+        uint64_t current;
+        @synchronized(cuAgentLock) { current = cuEpoch; }
+        lastWindows = cuAgentWindows();
+        allParked = cuTargetAllWindowsParked(target, lastWindows);
+        if(current == epoch) {
+          if(!reverted) reverted = cuRevertActivation(target, front);
+          if(order && !restored && !allParked) restored = cuRestoreFrontIfRaised(target, front, lastWindows);
+        }
+        fresh = cuNewWindows(ids, lastWindows);
+        nowFront = cuAgentFrontPid();
+        if(fresh.count) break;
+      } while(cuNow() < deadline);
+    }
     pid_t keyNow = cuAgentKeyFocusPid();
-    NSDictionary *result;
+    NSMutableDictionary *result;
     @synchronized(cuAgentLock) {
       pid_t leased = [a[@"target"] intValue];
       if(leased > 0) {
         NSMutableDictionary *g = cuGuards[@(leased)];
         if(g) { g[@"leases"] = @(MAX(0, [g[@"leases"] intValue] - 1)); g[@"until"] = @(cuNow() + 3.0); }
       }
-      result = @{ @"ok": @YES, @"new_windows": fresh, @"front_pid_before": @(front), @"front_pid_after": @(nowFront),
-                  @"foreground_changed": @(front && nowFront && front != nowFront),
-                  @"key_focus_released": @(cuReleased - [a[@"released"] unsignedLongLongValue]),
-                  @"key_focus_missed": @(cuMissed - [a[@"missed"] unsignedLongLongValue]),
-                  @"self_activation_reverted": @(cuReverted - [a[@"reverted"] unsignedLongLongValue]),
-                  @"window_order_restored": @(cuRestored - [a[@"restored"] unsignedLongLongValue]),
-                  @"key_focus_pid": @(keyNow),
-                  @"earlier_new_windows": a[@"earlier"] ?: @[] };
+      result = [@{ @"ok": @YES, @"new_windows": fresh, @"front_pid_before": @(front), @"front_pid_after": @(nowFront),
+                   @"foreground_changed": @(front && nowFront && front != nowFront),
+                   @"key_focus_released": @(cuReleased - [a[@"released"] unsignedLongLongValue]),
+                   @"key_focus_missed": @(cuMissed - [a[@"missed"] unsignedLongLongValue]),
+                   @"self_activation_reverted": @(cuReverted - [a[@"reverted"] unsignedLongLongValue]),
+                   @"window_order_restored": @(cuRestored - [a[@"restored"] unsignedLongLongValue]),
+                   @"key_focus_pid": @(keyNow),
+                   @"earlier_new_windows": a[@"earlier"] ?: @[] } mutableCopy];
     }
+    if(immediate) result[@"deferred"] = @YES;
     reply(result);
     uint64_t tail;
     @synchronized(cuAgentLock) { tail = cuTailGen; }
