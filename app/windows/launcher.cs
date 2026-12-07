@@ -177,6 +177,7 @@ namespace CodewhaleComputerUseApp {
 
     public static Button MakeButton(string text, bool primary, bool danger) {
       Button btn = new Button();
+      btn.UseMnemonic = false;
       btn.Text = text;
       btn.FlatStyle = FlatStyle.Flat;
       btn.Height = 32;
@@ -551,6 +552,7 @@ namespace CodewhaleComputerUseApp {
       statusDot.BackColor = Theme.AccentCyan;
 
       titleLabel = new Label();
+      titleLabel.UseMnemonic = false;
       titleLabel.Text = "Codewhale Computer Use";
       titleLabel.ForeColor = Theme.TextPrimary;
       titleLabel.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
@@ -811,6 +813,7 @@ namespace CodewhaleComputerUseApp {
       Padding = new Padding(20);
 
       Label head = new Label();
+      head.UseMnemonic = false;
       head.Text = prompt.Headline ?? "Allow Computer Use access?";
       head.Font = new Font("Segoe UI", 11.5f, FontStyle.Bold);
       head.ForeColor = Theme.TextPrimary;
@@ -913,7 +916,7 @@ namespace CodewhaleComputerUseApp {
       StartPosition = FormStartPosition.CenterScreen;
       BackColor = Theme.BgCanvas;
       ForeColor = Theme.TextPrimary;
-      ClientSize = new Size(490, 510);
+      ClientSize = new Size(524, 540);
 
       Panel root = new Panel();
       root.Dock = DockStyle.Fill;
@@ -926,6 +929,7 @@ namespace CodewhaleComputerUseApp {
       header.BackColor = Color.Transparent;
 
       Label title = new Label();
+      title.UseMnemonic = false;
       title.Text = "Codewhale Computer Use";
       title.Font = new Font("Segoe UI", 13.5f, FontStyle.Bold);
       title.ForeColor = Theme.TextPrimary;
@@ -933,6 +937,7 @@ namespace CodewhaleComputerUseApp {
       title.AutoSize = true;
 
       versionLabel = new Label();
+      versionLabel.UseMnemonic = false;
       versionLabel.Text = "Windows Desktop Helper";
       versionLabel.Font = new Font("Segoe UI", 9f);
       versionLabel.ForeColor = Theme.TextMuted;
@@ -940,34 +945,44 @@ namespace CodewhaleComputerUseApp {
       versionLabel.AutoSize = true;
 
       statusBadge = new Label();
+      statusBadge.UseMnemonic = false;
       statusBadge.Text = "Connecting\u2026";
       statusBadge.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
       statusBadge.ForeColor = Theme.AccentCyan;
       statusBadge.BackColor = Theme.AccentCyanDim;
       statusBadge.AutoSize = true;
       statusBadge.Padding = new Padding(10, 4, 10, 4);
-      statusBadge.Location = new Point(350, 12);
+      statusBadge.Location = new Point(386, 12);
       statusBadge.Anchor = AnchorStyles.Top | AnchorStyles.Right;
 
       header.Controls.Add(title);
       header.Controls.Add(versionLabel);
       header.Controls.Add(statusBadge);
 
-      Panel controlsCard = MakeCard(104);
+      Panel controlsCard = MakeCard(110);
       Label secTitle = MakeSectionTitle("Live Session & Controls");
-      secTitle.Location = new Point(14, 10);
+      secTitle.Location = new Point(14, 11);
+
+      previewBtn = Theme.MakeButton("Mini preview", false, false);
+      previewBtn.Height = 25;
+      previewBtn.Font = new Font("Segoe UI", 8.5f);
+      previewBtn.Padding = new Padding(8, 0, 8, 0);
+      previewBtn.Location = new Point(368, 7);
+      previewBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+      previewBtn.Click += delegate { if (this.togglePreview != null) this.togglePreview(); };
 
       sessionSummaryLabel = new Label();
+      sessionSummaryLabel.UseMnemonic = false;
       sessionSummaryLabel.Text = "Ready \u2014 waiting for an MCP host to connect.";
       sessionSummaryLabel.ForeColor = Theme.TextMuted;
       sessionSummaryLabel.Font = new Font("Segoe UI", 9f);
-      sessionSummaryLabel.Location = new Point(14, 34);
-      sessionSummaryLabel.Size = new Size(424, 20);
+      sessionSummaryLabel.Location = new Point(14, 38);
+      sessionSummaryLabel.Size = new Size(458, 20);
       sessionSummaryLabel.AutoEllipsis = true;
 
       FlowLayoutPanel actionRow = new FlowLayoutPanel();
-      actionRow.Location = new Point(12, 60);
-      actionRow.Size = new Size(430, 36);
+      actionRow.Location = new Point(11, 64);
+      actionRow.Size = new Size(466, 36);
       actionRow.FlowDirection = FlowDirection.LeftToRight;
       actionRow.WrapContents = false;
       actionRow.BackColor = Color.Transparent;
@@ -999,28 +1014,26 @@ namespace CodewhaleComputerUseApp {
         this.sendCommand(new Dictionary<string, object> { { "command", "stop" } });
       };
 
-      previewBtn = Theme.MakeButton("Mini preview", false, false);
-      previewBtn.Click += delegate { if (this.togglePreview != null) this.togglePreview(); };
-
       actionRow.Controls.Add(focusBtn);
       actionRow.Controls.Add(backgroundBtn);
       actionRow.Controls.Add(pauseBtn);
       actionRow.Controls.Add(stopBtn);
-      actionRow.Controls.Add(previewBtn);
 
       controlsCard.Controls.Add(secTitle);
+      controlsCard.Controls.Add(previewBtn);
       controlsCard.Controls.Add(sessionSummaryLabel);
       controlsCard.Controls.Add(actionRow);
 
-      Panel settingsCard = MakeCard(248);
+      Panel settingsCard = MakeCard(254);
       Label settingsTitle = MakeSectionTitle("Quick Settings");
       settingsTitle.Location = new Point(14, 10);
 
       Label modeLbl = new Label();
+      modeLbl.UseMnemonic = false;
       modeLbl.Text = "Background mode";
       modeLbl.ForeColor = Theme.TextPrimary;
       modeLbl.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-      modeLbl.Location = new Point(14, 38);
+      modeLbl.Location = new Point(14, 40);
       modeLbl.AutoSize = true;
 
       modeCombo = new ComboBox();
@@ -1028,8 +1041,8 @@ namespace CodewhaleComputerUseApp {
       modeCombo.BackColor = Theme.BgCanvas;
       modeCombo.ForeColor = Theme.TextPrimary;
       modeCombo.FlatStyle = FlatStyle.Flat;
-      modeCombo.Location = new Point(176, 35);
-      modeCombo.Width = 260;
+      modeCombo.Location = new Point(182, 37);
+      modeCombo.Width = 290;
       modeCombo.Items.Add("Background Window (Recommended)");
       modeCombo.Items.Add("Direct (No Container)");
       modeCombo.SelectedIndex = 0;
@@ -1043,17 +1056,19 @@ namespace CodewhaleComputerUseApp {
       };
 
       modeDescLabel = new Label();
+      modeDescLabel.UseMnemonic = false;
       modeDescLabel.Text = "Streams and captures windows behind your active app with instant click-to-focus.";
       modeDescLabel.ForeColor = Theme.TextMuted;
       modeDescLabel.Font = new Font("Segoe UI", 8.5f);
-      modeDescLabel.Location = new Point(14, 65);
-      modeDescLabel.Size = new Size(424, 30);
+      modeDescLabel.Location = new Point(14, 67);
+      modeDescLabel.Size = new Size(458, 30);
 
       Label apprLbl = new Label();
+      apprLbl.UseMnemonic = false;
       apprLbl.Text = "Approval mode";
       apprLbl.ForeColor = Theme.TextPrimary;
       apprLbl.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-      apprLbl.Location = new Point(14, 102);
+      apprLbl.Location = new Point(14, 104);
       apprLbl.AutoSize = true;
 
       approvalCombo = new ComboBox();
@@ -1061,8 +1076,8 @@ namespace CodewhaleComputerUseApp {
       approvalCombo.BackColor = Theme.BgCanvas;
       approvalCombo.ForeColor = Theme.TextPrimary;
       approvalCombo.FlatStyle = FlatStyle.Flat;
-      approvalCombo.Location = new Point(176, 99);
-      approvalCombo.Width = 260;
+      approvalCombo.Location = new Point(182, 101);
+      approvalCombo.Width = 290;
       approvalCombo.Items.Add("Standard (No per-app prompt)");
       approvalCombo.Items.Add("Strict (Prompt per app)");
       approvalCombo.SelectedIndex = 0;
@@ -1073,13 +1088,14 @@ namespace CodewhaleComputerUseApp {
       };
 
       approvalDescLabel = new Label();
+      approvalDescLabel.UseMnemonic = false;
       approvalDescLabel.Text = "Standard: starts without prompting per app. Pause or Stop ends access immediately.";
       approvalDescLabel.ForeColor = Theme.TextMuted;
       approvalDescLabel.Font = new Font("Segoe UI", 8.5f);
-      approvalDescLabel.Location = new Point(14, 129);
-      approvalDescLabel.Size = new Size(424, 30);
+      approvalDescLabel.Location = new Point(14, 131);
+      approvalDescLabel.Size = new Size(458, 30);
 
-      cursorCheck = MakeCheck("Show Codewhale cursor overlay", 166);
+      cursorCheck = MakeCheck("Show Codewhale cursor overlay", 168);
       cursorCheck.CheckedChanged += delegate {
         if (suppressControlEvents) return;
         this.sendCommand(new Dictionary<string, object> {
@@ -1088,7 +1104,7 @@ namespace CodewhaleComputerUseApp {
         });
       };
 
-      reduceMotionCheck = MakeCheck("Hold still (reduce motion & ripples)", 192);
+      reduceMotionCheck = MakeCheck("Hold still (reduce motion & ripples)", 194);
       reduceMotionCheck.CheckedChanged += delegate {
         if (suppressControlEvents) return;
         this.sendCommand(new Dictionary<string, object> {
@@ -1097,7 +1113,7 @@ namespace CodewhaleComputerUseApp {
         });
       };
 
-      autoPreviewCheck = MakeCheck("Auto-show floating mini preview", 218);
+      autoPreviewCheck = MakeCheck("Auto-show floating mini preview", 220);
       autoPreviewCheck.CheckedChanged += delegate {
         if (suppressControlEvents) return;
         this.sendCommand(new Dictionary<string, object> {
@@ -1118,6 +1134,7 @@ namespace CodewhaleComputerUseApp {
       settingsCard.Controls.Add(autoPreviewCheck);
 
       errorLabel = new Label();
+      errorLabel.UseMnemonic = false;
       errorLabel.Text = "";
       errorLabel.ForeColor = Theme.AccentCoral;
       errorLabel.Font = new Font("Segoe UI", 8.5f);
@@ -1130,23 +1147,24 @@ namespace CodewhaleComputerUseApp {
       footer.BackColor = Color.Transparent;
 
       updateLabel = new Label();
-      updateLabel.Text = "Closing this window keeps Computer Use in the system tray.";
+      updateLabel.UseMnemonic = false;
+      updateLabel.Text = "Closing hides to system tray.";
       updateLabel.ForeColor = Theme.TextMuted;
-      updateLabel.Font = new Font("Segoe UI", 8f);
-      updateLabel.Location = new Point(0, 10);
-      updateLabel.Size = new Size(276, 18);
+      updateLabel.Font = new Font("Segoe UI", 8.5f);
+      updateLabel.Location = new Point(0, 9);
+      updateLabel.Size = new Size(300, 18);
       updateLabel.AutoEllipsis = true;
 
       updateBtn = Theme.MakeButton("Updates", false, false);
       updateBtn.Height = 28;
-      updateBtn.Location = new Point(282, 4);
+      updateBtn.Location = new Point(316, 4);
       updateBtn.Click += delegate {
         this.sendCommand(new Dictionary<string, object> { { "command", "updates" } });
       };
 
       Button quitBtn = Theme.MakeButton("Quit", false, true);
       quitBtn.Height = 28;
-      quitBtn.Location = new Point(386, 4);
+      quitBtn.Location = new Point(416, 4);
       quitBtn.Click += delegate { if (this.quitApp != null) this.quitApp(); };
 
       footer.Controls.Add(updateLabel);
@@ -1164,6 +1182,9 @@ namespace CodewhaleComputerUseApp {
       root.Controls.Add(header);
       root.Controls.Add(footer);
       Controls.Add(root);
+
+      Shown += delegate { ActiveControl = null; };
+      Activated += delegate { if (ActiveControl == modeCombo || ActiveControl == approvalCombo) ActiveControl = null; };
     }
 
     protected override void OnHandleCreated(EventArgs e) {
@@ -1172,7 +1193,7 @@ namespace CodewhaleComputerUseApp {
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e) {
-      if (!AllowExit && e.CloseReason == CloseReason.UserClosing) {
+      if (!AllowExit && e.CloseReason != CloseReason.WindowsShutDown && e.CloseReason != CloseReason.ApplicationExitCall) {
         e.Cancel = true;
         Hide();
         return;
@@ -1195,6 +1216,7 @@ namespace CodewhaleComputerUseApp {
 
     private static Label MakeSectionTitle(string text) {
       Label l = new Label();
+      l.UseMnemonic = false;
       l.Text = text;
       l.ForeColor = Theme.AccentCyan;
       l.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
@@ -1204,6 +1226,7 @@ namespace CodewhaleComputerUseApp {
 
     private static CheckBox MakeCheck(string text, int y) {
       CheckBox c = new CheckBox();
+      c.UseMnemonic = false;
       c.Text = text;
       c.ForeColor = Theme.TextPrimary;
       c.Font = new Font("Segoe UI", 9f);
@@ -1265,6 +1288,7 @@ namespace CodewhaleComputerUseApp {
         pauseBtn.Enabled = !state.CleanupPending && (state.Mode == "ready" || state.Mode == "paused" || state.Mode == "stopped");
         stopBtn.Enabled = !state.CleanupPending && state.Mode != "stopped";
         previewBtn.Text = previewVisible ? "Hide preview" : "Mini preview";
+        previewBtn.Left = previewBtn.Parent.Width - previewBtn.Width - 12;
 
         modeCombo.SelectedIndex = state.ContainerMode == "off" ? 1 : 0;
         modeDescLabel.Text = state.ContainerMode == "off"
@@ -1721,6 +1745,8 @@ namespace CodewhaleComputerUseApp {
     private void ShowControlPanel() {
       if (!controlPanel.Visible) controlPanel.Show();
       if (controlPanel.WindowState == FormWindowState.Minimized) controlPanel.WindowState = FormWindowState.Normal;
+      controlPanel.TopMost = true;
+      controlPanel.TopMost = false;
       controlPanel.Activate();
       controlPanel.BringToFront();
     }

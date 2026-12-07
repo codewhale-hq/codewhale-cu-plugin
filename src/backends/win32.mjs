@@ -874,7 +874,12 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
       if (res?.killed === true && boundApp) {
         const killedPid = Number.isInteger(res.pid) ? res.pid : pid;
         const killedName = String(res.name ?? name ?? "").replace(/\.exe$/i, "").toLowerCase();
-        if ((killedPid != null && boundApp.pid === killedPid) || (killedName && String(boundApp.name ?? "").replace(/\.exe$/i, "").toLowerCase() === killedName)) {
+        const boundName = String(boundApp.name ?? "").replace(/\.exe$/i, "").toLowerCase();
+        const killedWindowIds = Array.isArray(res.window_ids) ? res.window_ids : [];
+        const windowMatched = container?.window_id > 0 && killedWindowIds.includes(container.window_id);
+        const nameMatched = Boolean(killedName && boundName && killedName === boundName);
+        const pidMatched = !res.uwp_host && killedPid != null && boundApp.pid === killedPid && (!killedName || !boundName || nameMatched);
+        if (windowMatched || nameMatched || pidMatched) {
           clearBinding();
         }
       }
@@ -883,9 +888,12 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
     get_app_state: async (args = {}) => {
       if (useNativeAgent) {
         const targetAppRef = args.app_ref === undefined ? boundApp ?? undefined : args.app_ref;
+        const targetWindowId = args.window_id !== undefined
+          ? args.window_id
+          : (args.app_ref === undefined && container?.window_id > 0 ? container.window_id : undefined);
         const j = await agentCall("get_app_state", {
           ...(targetAppRef ? { app_ref: targetAppRef } : {}),
-          ...(args.window_id !== undefined ? { window_id: args.window_id } : {}),
+          ...(targetWindowId !== undefined ? { window_id: targetWindowId } : {}),
           ...(args.detail ? { detail: args.detail } : {}),
           ...(args.query ? { query: args.query } : {}),
           ...(args.role ? { role: args.role } : {}),
@@ -949,10 +957,13 @@ Write-Output ($result | ConvertTo-Json -Depth 6 -Compress);`, { timeoutMs: 60_00
     resolve_element: async ({ app_ref, windowIndex, window_id, path: pathArr, runtime_id, window_runtime_id, role, label } = {}) => {
       if (!useNativeAgent) throw Object.assign(new ExecError("resolve_element requires the native Windows agent"), { code: "unsupported_on_platform" });
       const targetAppRef = app_ref === undefined ? boundApp ?? undefined : app_ref;
+      const targetWindowId = window_id !== undefined
+        ? window_id
+        : (app_ref === undefined && container?.window_id > 0 ? container.window_id : undefined);
       const r = await agentCall("resolve_element", {
         ...(targetAppRef ? { app_ref: targetAppRef } : {}),
         ...(windowIndex !== undefined ? { windowIndex } : {}),
-        ...(window_id !== undefined ? { window_id } : {}),
+        ...(targetWindowId !== undefined ? { window_id: targetWindowId } : {}),
         ...(Array.isArray(pathArr) ? { path: pathArr } : {}),
         ...(Array.isArray(runtime_id) ? { runtime_id } : {}),
         ...(Array.isArray(window_runtime_id) ? { window_runtime_id } : {}),

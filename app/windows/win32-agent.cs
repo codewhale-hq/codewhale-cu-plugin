@@ -29,6 +29,9 @@ namespace CodewhaleComputerUse {
     public const uint MOUSEEVENTF_HWHEEL = 0x1000;
     public const uint KEYEVENTF_KEYUP = 0x0002;
     public const uint KEYEVENTF_UNICODE = 0x0004;
+    public const uint WM_CLOSE = 0x0010;
+    public const ushort VK_TAB = 0x09;
+    public const ushort VK_RETURN = 0x0D;
 
     public const int SW_SHOWNORMAL = 1;
     public const int SW_SHOWNOACTIVATE = 4;
@@ -179,6 +182,9 @@ namespace CodewhaleComputerUse {
     public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
     [DllImport("user32.dll")]
+    public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
     public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
     [DllImport("kernel32.dll")]
@@ -250,20 +256,35 @@ namespace CodewhaleComputerUse {
       SendChecked(new INPUT[] { KeyInput(vk, 0, flags) });
     }
 
+    private static void SendKeyPair(INPUT down, INPUT up) {
+      try {
+        SendChecked(new INPUT[] { down, up });
+      } catch (InputDeliveryException failure) {
+        if (failure.Inserted == 1) {
+          try { SendChecked(new INPUT[] { up }); } catch (Exception cleanup) {
+            throw new AggregateException("Key input failed: " + failure.Message + "; key-up recovery failed: " + cleanup.Message, failure, cleanup);
+          }
+        }
+        throw;
+      }
+    }
+
     public static void SendString(string text) {
       for (int i = 0; i < text.Length; i++) {
         char c = text[i];
-        INPUT up = KeyInput(0, c, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
-        try {
-          SendChecked(new INPUT[] { KeyInput(0, c, KEYEVENTF_UNICODE), up });
-        } catch (InputDeliveryException failure) {
-          if (failure.Inserted == 1) {
-            try { SendChecked(new INPUT[] { up }); } catch (Exception cleanup) {
-              throw new AggregateException("Unicode input failed: " + failure.Message + "; key-up recovery failed: " + cleanup.Message, failure, cleanup);
-            }
-          }
-          throw;
+        if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n') continue;
+        if (c == '\r' || c == '\n') {
+          SendKeyPair(KeyInput(VK_RETURN, 0, 0), KeyInput(VK_RETURN, 0, KEYEVENTF_KEYUP));
+          Thread.Sleep(5);
+          continue;
         }
+        if (c == '\t') {
+          SendKeyPair(KeyInput(VK_TAB, 0, 0), KeyInput(VK_TAB, 0, KEYEVENTF_KEYUP));
+          Thread.Sleep(5);
+          continue;
+        }
+        SendKeyPair(KeyInput(0, c, KEYEVENTF_UNICODE), KeyInput(0, c, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        if (!Char.IsHighSurrogate(c)) Thread.Sleep(5);
       }
     }
   }
@@ -300,6 +321,51 @@ namespace CodewhaleComputerUse {
       "Codewhale Computer Use",
       "win32-agent",
     };
+    private static readonly Dictionary<string, string[]> AppAliases = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase) {
+      { "calc", new string[] { "Calculator", "CalculatorApp" } },
+      { "calculator", new string[] { "Calculator", "CalculatorApp" } },
+      { "wt", new string[] { "WindowsTerminal" } },
+      { "terminal", new string[] { "WindowsTerminal" } },
+      { "windows terminal", new string[] { "WindowsTerminal" } },
+      { "mspaint", new string[] { "Paint", "mspaint" } },
+      { "paint", new string[] { "Paint", "mspaint" } },
+      { "snippingtool", new string[] { "Snipping Tool", "SnippingTool" } },
+      { "notepad", new string[] { "Notepad" } },
+      { "explorer", new string[] { "File Explorer", "explorer" } },
+    };
+
+    private static bool IsUwpHostProcess(string processName) {
+      return String.Equals(NormalizeAppName(processName), "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool MatchesTargetLoosely(WindowEntry win, string target) {
+      if (win == null || String.IsNullOrEmpty(target)) return false;
+      string[] candidates = ExpandTargetNames(target);
+      string normProc = NormalizeAppName(win.ProcessName);
+      for (int i = 0; i < candidates.Length; i++) {
+        string c = candidates[i];
+        if (String.Equals(normProc, c, StringComparison.OrdinalIgnoreCase)
+            || String.Equals(win.Title, c, StringComparison.OrdinalIgnoreCase)) {
+          return true;
+        }
+        if (c.Length >= 3) {
+          if (!String.IsNullOrEmpty(normProc) && normProc.IndexOf(c, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+          if (!String.IsNullOrEmpty(win.Title) && win.Title.IndexOf(c, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+      }
+      return false;
+    }
+
+    private static string[] ExpandTargetNames(string name) {
+      string norm = NormalizeAppName(name);
+      if (String.IsNullOrEmpty(norm)) return new string[0];
+      List<string> names = new List<string> { norm };
+      string[] aliases;
+      if (AppAliases.TryGetValue(norm, out aliases)) {
+        for (int i = 0; i < aliases.Length; i++) names.Add(aliases[i]);
+      }
+      return names.ToArray();
+    }
 
     private static HashSet<int> LoadProtectedPids() {
       HashSet<int> set = new HashSet<int>();
@@ -821,15 +887,30 @@ namespace CodewhaleComputerUse {
         }
       }
       WindowEntry fallback = null;
-      string normName = NormalizeAppName(name);
+      string[] candidates = ExpandTargetNames(name);
       for (int i = 0; i < wins.Count; i++) {
         WindowEntry w = wins[i];
         bool match = false;
         if (pid.HasValue) {
           match = (w.Pid == pid.Value);
-        } else if (!String.IsNullOrEmpty(normName)) {
-          match = String.Equals(NormalizeAppName(w.ProcessName), normName, StringComparison.OrdinalIgnoreCase)
-            || String.Equals(w.Title, name, StringComparison.OrdinalIgnoreCase);
+          if (match && candidates.Length > 0 && String.Equals(w.ProcessName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase)) {
+            match = false;
+            for (int c = 0; c < candidates.Length; c++) {
+              if (String.Equals(w.Title, candidates[c], StringComparison.OrdinalIgnoreCase)) {
+                match = true;
+                break;
+              }
+            }
+          }
+        } else if (candidates.Length > 0) {
+          string normProc = NormalizeAppName(w.ProcessName);
+          for (int c = 0; c < candidates.Length; c++) {
+            if (String.Equals(normProc, candidates[c], StringComparison.OrdinalIgnoreCase)
+                || String.Equals(w.Title, candidates[c], StringComparison.OrdinalIgnoreCase)) {
+              match = true;
+              break;
+            }
+          }
         }
         if (!match) continue;
         if (w.Capturable) return w;
@@ -876,7 +957,10 @@ namespace CodewhaleComputerUse {
           throw new AgentException("protected_application", "The Computer Use controls belong to the user and cannot be operated by this plugin.");
         }
         resolvedPid = existing.Pid;
-        resolvedName = String.IsNullOrEmpty(existing.ProcessName) ? target : existing.ProcessName;
+        bool isUwpHost = String.Equals(existing.ProcessName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
+        resolvedName = isUwpHost && !String.IsNullOrEmpty(existing.Title)
+          ? existing.Title
+          : (String.IsNullOrEmpty(existing.ProcessName) ? target : existing.ProcessName);
       } else if (wantPid.HasValue && String.IsNullOrEmpty(target)) {
         string pname = SafeProcessName(wantPid.Value);
         if (String.IsNullOrEmpty(pname)) {
@@ -891,6 +975,10 @@ namespace CodewhaleComputerUse {
         if (ProtectedNames.Contains(NormalizeAppName(target))) {
           throw new AgentException("protected_application", "The Computer Use controls belong to the user and cannot be operated by this plugin.");
         }
+        List<WindowEntry> beforeList = EnumerateWindows(true);
+        HashSet<long> beforeHwnds = new HashSet<long>();
+        for (int i = 0; i < beforeList.Count; i++) beforeHwnds.Add(beforeList[i].HwndId);
+
         ProcessStartInfo psi = new ProcessStartInfo();
         psi.FileName = target;
         if (!String.IsNullOrEmpty(urlArg)) {
@@ -910,7 +998,8 @@ namespace CodewhaleComputerUse {
           if (started != null) {
             try { startedPid = started.Id; } catch { }
           }
-          DateTime deadline = DateTime.UtcNow.AddMilliseconds(6000);
+          DateTime startedAt = DateTime.UtcNow;
+          DateTime deadline = startedAt.AddMilliseconds(6000);
           while (DateTime.UtcNow < deadline) {
             if (startedPid > 0) {
               win = FindBestWindowFor(startedPid, null, null);
@@ -918,12 +1007,32 @@ namespace CodewhaleComputerUse {
             if (win == null) {
               win = FindBestWindowFor(null, target, null);
             }
+            if (win == null) {
+              bool stubExited = (started == null);
+              if (started != null) {
+                try { stubExited = started.HasExited; } catch { stubExited = true; }
+              }
+              if (stubExited && (DateTime.UtcNow - startedAt).TotalMilliseconds >= 400) {
+                List<WindowEntry> curWins = EnumerateWindows(true);
+                for (int i = 0; i < curWins.Count; i++) {
+                  WindowEntry cand = curWins[i];
+                  if (beforeHwnds.Contains(cand.HwndId) || !cand.Capturable) continue;
+                  if (MatchesTargetLoosely(cand, target)) {
+                    win = cand;
+                    break;
+                  }
+                }
+              }
+            }
             if (win != null) break;
             Thread.Sleep(120);
           }
           if (win != null) {
             resolvedPid = win.Pid;
-            resolvedName = String.IsNullOrEmpty(win.ProcessName) ? NormalizeAppName(target) : win.ProcessName;
+            bool isUwpHost = String.Equals(win.ProcessName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
+            resolvedName = isUwpHost && !String.IsNullOrEmpty(win.Title)
+              ? win.Title
+              : (String.IsNullOrEmpty(win.ProcessName) ? NormalizeAppName(target) : win.ProcessName);
           } else if (startedPid > 0) {
             string pname = SafeProcessName(startedPid);
             resolvedPid = startedPid;
@@ -1257,7 +1366,8 @@ namespace CodewhaleComputerUse {
       WindowEntry win = ResolveTargetWindow(args);
       if (win != null) AssertNotProtectedPid(win.Pid, win.ProcessName);
       if (win == null) {
-        if (wantPid.HasValue && String.IsNullOrEmpty(SafeProcessName(wantPid.Value))) {
+        if ((wantPid.HasValue && String.IsNullOrEmpty(SafeProcessName(wantPid.Value)))
+            || (wantWid.HasValue && wantWid.Value > 0 && !Win32Native.IsWindow(new IntPtr(wantWid.Value)))) {
           return new Dictionary<string, object> { { "target_exited", true } };
         }
         return new Dictionary<string, object> { { "data", null }, { "streaming", false } };
@@ -1449,6 +1559,49 @@ namespace CodewhaleComputerUse {
       };
     }
 
+    private static Dictionary<string, object> CloseUwpWindows(string targetName, bool force) {
+      if (String.IsNullOrEmpty(targetName) || IsUwpHostProcess(targetName)) return null;
+      string[] candidates = ExpandTargetNames(targetName);
+      List<WindowEntry> all = EnumerateWindows(true);
+      List<WindowEntry> matches = new List<WindowEntry>();
+      for (int i = 0; i < all.Count; i++) {
+        WindowEntry w = all[i];
+        if (!IsUwpHostProcess(w.ProcessName)) continue;
+        for (int c = 0; c < candidates.Length; c++) {
+          if (String.Equals(w.Title, candidates[c], StringComparison.OrdinalIgnoreCase)) {
+            matches.Add(w);
+            break;
+          }
+        }
+      }
+      if (matches.Count == 0) return null;
+      List<long> closedIds = new List<long>();
+      for (int i = 0; i < matches.Count; i++) {
+        Win32Native.PostMessage(matches[i].Hwnd, Win32Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        closedIds.Add(matches[i].HwndId);
+      }
+      bool allClosed = false;
+      for (int wait = 0; wait < 20; wait++) {
+        Thread.Sleep(100);
+        allClosed = true;
+        for (int i = 0; i < matches.Count; i++) {
+          if (Win32Native.IsWindow(matches[i].Hwnd) && Win32Native.IsWindowVisible(matches[i].Hwnd)) {
+            allClosed = false;
+            break;
+          }
+        }
+        if (allClosed) break;
+      }
+      return new Dictionary<string, object> {
+        { "killed", allClosed },
+        { "pid", matches[0].Pid },
+        { "name", matches[0].Title },
+        { "force", force },
+        { "uwp_host", true },
+        { "window_ids", closedIds }
+      };
+    }
+
     private static Dictionary<string, object> HandleKillApp(Dictionary<string, object> args) {
       int? pid = GetNullableInt(args, "pid");
       string name = GetString(args, "name");
@@ -1457,6 +1610,7 @@ namespace CodewhaleComputerUse {
       string targetName = NormalizeAppName(!String.IsNullOrEmpty(name) ? name : bundleId);
 
       List<Process> targets = new List<Process>();
+      bool routeByName = false;
       if (pid.HasValue) {
         try {
           Process p = Process.GetProcessById(pid.Value);
@@ -1464,27 +1618,56 @@ namespace CodewhaleComputerUse {
             p.Dispose();
             throw new AgentException("protected_application", "cannot kill Codewhale Computer Use");
           }
-          targets.Add(p);
+          if (IsUwpHostProcess(p.ProcessName)) {
+            p.Dispose();
+            if (!String.IsNullOrEmpty(targetName) && !IsUwpHostProcess(targetName)) {
+              routeByName = true;
+            } else {
+              throw new AgentException("protected_application", "cannot kill shared ApplicationFrameHost process by pid; specify the UWP app name instead");
+            }
+          } else {
+            targets.Add(p);
+          }
         } catch (ArgumentException) {
           throw new AgentException("app_not_found", "process pid " + pid.Value + " is not running");
         }
-      } else if (!String.IsNullOrEmpty(targetName)) {
+      } else {
+        routeByName = true;
+      }
+
+      if (routeByName) {
+        if (String.IsNullOrEmpty(targetName)) {
+          throw new AgentException("bad_args", "kill_app needs pid or name");
+        }
         if (ProtectedNames.Contains(targetName)) {
           throw new AgentException("protected_application", "cannot kill Codewhale Computer Use");
         }
-        Process[] byName = Process.GetProcessesByName(targetName);
-        for (int i = 0; i < byName.Length; i++) {
-          if (IsProtectedProcess(byName[i].Id, byName[i].ProcessName)) {
-            byName[i].Dispose();
-            continue;
+        if (IsUwpHostProcess(targetName)) {
+          throw new AgentException("protected_application", "cannot kill shared ApplicationFrameHost process; specify the UWP app name instead");
+        }
+        if (!force) {
+          Dictionary<string, object> uwpClosed = CloseUwpWindows(targetName, false);
+          if (uwpClosed != null) return uwpClosed;
+        }
+        string[] killNames = ExpandTargetNames(targetName);
+        HashSet<int> seenPids = new HashSet<int>();
+        for (int n = 0; n < killNames.Length; n++) {
+          Process[] byName = Process.GetProcessesByName(killNames[n]);
+          for (int i = 0; i < byName.Length; i++) {
+            if (IsProtectedProcess(byName[i].Id, byName[i].ProcessName)
+                || IsUwpHostProcess(byName[i].ProcessName)
+                || !seenPids.Add(byName[i].Id)) {
+              byName[i].Dispose();
+              continue;
+            }
+            targets.Add(byName[i]);
           }
-          targets.Add(byName[i]);
         }
         if (targets.Count == 0) {
+          Dictionary<string, object> uwpClosed = CloseUwpWindows(targetName, force);
+          if (uwpClosed != null) return uwpClosed;
           throw new AgentException("app_not_found", "application \"" + targetName + "\" is not running");
         }
-      } else {
-        throw new AgentException("bad_args", "kill_app needs pid or name");
       }
 
       int killedPid = 0;
@@ -1587,12 +1770,27 @@ namespace CodewhaleComputerUse {
         int? wantPid = GetNullableInt(appRef, "pid");
         string wantName = GetString(appRef, "name");
         if (wantPid.HasValue) {
-          AssertNotProtectedPid(wantPid.Value, SafeProcessName(wantPid.Value));
+          string wantProc = SafeProcessName(wantPid.Value);
+          AssertNotProtectedPid(wantPid.Value, wantProc);
+          bool wantIsUwpHost = IsUwpHostProcess(wantProc);
+          string[] nameCandidates = ExpandTargetNames(wantName);
           List<AutomationElement> pidMatches = new List<AutomationElement>();
           for (int i = 0; i < children.Count; i++) {
             AutomationElement el = children[i];
             try {
-              if (el.Current.ProcessId == wantPid.Value) pidMatches.Add(el);
+              if (el.Current.ProcessId != wantPid.Value) continue;
+              if (wantIsUwpHost && nameCandidates.Length > 0) {
+                string elTitle = el.Current.Name ?? "";
+                bool titleMatch = false;
+                for (int c = 0; c < nameCandidates.Length; c++) {
+                  if (String.Equals(elTitle, nameCandidates[c], StringComparison.OrdinalIgnoreCase)) {
+                    titleMatch = true;
+                    break;
+                  }
+                }
+                if (!titleMatch) continue;
+              }
+              pidMatches.Add(el);
             } catch { }
           }
           if (pidMatches.Count > 0) {
@@ -1604,11 +1802,20 @@ namespace CodewhaleComputerUse {
           return null;
         }
         if (!String.IsNullOrEmpty(wantName)) {
+          string[] nameCandidates = ExpandTargetNames(wantName);
           List<AutomationElement> exactTitle = new List<AutomationElement>();
           for (int i = 0; i < children.Count; i++) {
             AutomationElement el = children[i];
             try {
-              if (String.Equals(el.Current.Name, wantName, StringComparison.OrdinalIgnoreCase)) {
+              string elTitle = el.Current.Name ?? "";
+              bool titleMatch = false;
+              for (int c = 0; c < nameCandidates.Length; c++) {
+                if (String.Equals(elTitle, nameCandidates[c], StringComparison.OrdinalIgnoreCase)) {
+                  titleMatch = true;
+                  break;
+                }
+              }
+              if (titleMatch) {
                 int ep = el.Current.ProcessId;
                 if (IsProtectedProcess(ep, SafeProcessName(ep))) continue;
                 exactTitle.Add(el);
@@ -1631,7 +1838,15 @@ namespace CodewhaleComputerUse {
               int ep = el.Current.ProcessId;
               string pname = SafeProcessName(ep);
               if (IsProtectedProcess(ep, pname)) continue;
-              if (!String.IsNullOrEmpty(pname) && String.Equals(NormalizeAppName(pname), normName, StringComparison.OrdinalIgnoreCase)) {
+              string normProc = NormalizeAppName(pname);
+              bool procMatch = false;
+              for (int c = 0; c < nameCandidates.Length; c++) {
+                if (!String.IsNullOrEmpty(normProc) && String.Equals(normProc, nameCandidates[c], StringComparison.OrdinalIgnoreCase)) {
+                  procMatch = true;
+                  break;
+                }
+              }
+              if (procMatch) {
                 procMatches.Add(el);
               }
             } catch { }

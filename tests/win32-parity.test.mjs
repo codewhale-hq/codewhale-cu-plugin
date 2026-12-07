@@ -172,11 +172,17 @@ test("win32 native agent path supports background capture, liveFrame ETag, focus
       if (tool === "focus_window") return { focused: true, frontmost: true, window_id: 90001, pid: 7777, name: "Notepad", prior_hwnd: 5555 };
       if (tool === "park_window") return { parked: false, backgrounded: true, returned_focus: true, restored_app: { pid: 1234, name: "Code" }, window_id: 90001 };
       if (tool === "set_window_frame") return { before: { x: 100, y: 80, w: 800, h: 600 }, after: args.frame, verified: true, window_id: 90001, pid: 7777 };
+      if (tool === "get_app_state") return { found: true, name: "Notepad", window_id: args.window_id ?? 90001, truncated: false, elements: [] };
       if (tool === "focus_element") return { action_sent: true, strategy: "a11y", focused: true, x: 300, y: 200 };
       if (tool === "get_value") return { value: "hello", role: "Edit", label: "Editor" };
       if (tool === "resolve_element") return { found: true, element: { path: [0, 1], runtime_id: [1, 2], window_runtime_id: [1], role: "Edit", x: 300, y: 200 }, reason: null };
       if (tool === "click") return { ok: true };
-      if (tool === "kill_app") return { killed: true, pid: 7777, name: "Notepad", force: false };
+      if (tool === "kill_app") {
+        if (args.name === "OtherUwp") {
+          return { killed: true, pid: 7777, name: "OtherUwp", force: false, uwp_host: true, window_ids: [99999] };
+        }
+        return { killed: true, pid: 7777, name: "Notepad", force: false };
+      }
       return { ok: true };
     },
     async close() {},
@@ -203,6 +209,12 @@ test("win32 native agent path supports background capture, liveFrame ETag, focus
   assert.equal(shot.source, "print_window");
   assert.equal(shot.window_id, 90001);
   assert.equal(shot.app_ref.pid, 7777);
+
+  const state = await backend.get_app_state();
+  assert.equal(state.found, true);
+  const stateCall = calls.find((c) => c.tool === "get_app_state");
+  assert.equal(stateCall.args.window_id, 90001);
+  assert.equal(stateCall.args.app_ref.pid, 7777);
 
   await backend.left_click({ target: { x: 500, y: 380 } });
   assert.equal(cursorEvents.length, 1);
@@ -235,6 +247,9 @@ test("win32 native agent path supports background capture, liveFrame ETag, focus
 
   const resolved = await backend.resolve_element({ path: [0, 1] });
   assert.equal(resolved.found, true);
+  const resolveCall = calls.find((c) => c.tool === "resolve_element");
+  assert.equal(resolveCall.args.window_id, 90001);
+  assert.equal(resolveCall.args.app_ref.pid, 7777);
 
   const fRes = await backend.focus({ target: resolved.element });
   assert.equal(fRes.focused, true);
@@ -249,6 +264,10 @@ test("win32 native agent path supports background capture, liveFrame ETag, focus
   assert.equal(exitedFrame.target, null);
 
   await backend.open_application({ name: "notepad", activate: false });
+  const otherKilled = await backend.kill_app({ name: "OtherUwp" });
+  assert.equal(otherKilled.killed, true);
+  const stillBoundShot = await backend.screenshot();
+  assert.equal(stillBoundShot.window_id, 90001, "killing an unrelated UWP app sharing a host PID must not clear the bound window");
   const killed = await backend.kill_app({ pid: 7777 });
   assert.equal(killed.killed, true);
 
@@ -323,6 +342,7 @@ test("Windows native C# agent and launcher compile cleanly with built-in csc.exe
   assert.equal(Number.isFinite(cur.y), true);
 
   await assert.rejects(() => backend.kill_app({ pid: process.pid }), (err) => err.code === "protected_application");
+  await assert.rejects(() => backend.kill_app({ name: "ApplicationFrameHost" }), (err) => err.code === "protected_application");
 
   const customOut = path.join(dir, "standalone-agent.exe");
   compileCSharp({ source: path.join(root, "app/windows/win32-agent.cs"), output: customOut, target: "exe", uia: true });

@@ -205,14 +205,16 @@ export async function installApp({ dist = path.join(ROOT, "dist"), login = false
   const impl = BY_PLATFORM[platform];
   if (!impl) throw new Error(`no desktop app layout for ${platform}`);
   let replaced = null;
-  if (open && platform === "win32") {
+  let stopChecked = false;
+  if (platform === "win32" && process.platform === "win32" && fs.existsSync(winPaths().dest)) {
     replaced = await stopRunningApp();
+    stopChecked = true;
   }
   const r = impl.install({ dist, login });
   writeRegistration({ id: APP_ID, path: r.path, launch: r.launch });
   let running = null;
   if (open) {
-    if (!replaced) replaced = await stopRunningApp();
+    if (!stopChecked) replaced = await stopRunningApp();
     const deadline = Date.now() + 20_000;
     let nextLaunch = 0;
     while (!running && Date.now() < deadline) {
