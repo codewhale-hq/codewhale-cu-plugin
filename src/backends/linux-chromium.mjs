@@ -24,7 +24,7 @@ function socketInodesForPid(procFs, pid) {
   try { entries = procFs.readdirSync(`/proc/${pid}/fd`); } catch { return inodes; }
   for (const name of entries) {
     try {
-      const target = procFs.readlinkSync(path.join(`/proc/${pid}/fd`, name));
+      const target = procFs.readlinkSync(path.posix.join(`/proc/${pid}/fd`, name));
       const m = /^socket:\[(\d+)\]$/.exec(target);
       if (m) inodes.add(m[1]);
     } catch {}

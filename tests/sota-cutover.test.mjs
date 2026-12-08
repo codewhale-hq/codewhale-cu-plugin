@@ -847,7 +847,10 @@ test("Slice 2: get_app_state include_screenshot/max_dimension, GRANT enforcement
     CODEWHALE_CU_GRANT: "get_app_state,click",
   });
   await grantSrv.rpc("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "test", version: "1" } });
-  const denied = await grantSrv.tool("get_app_state", { include_screenshot: true });
+  const denied = await grantSrv.tool("get_app_state", {
+    app_ref: { name: "DemoApp", bundle_id: "com.demo.app" },
+    include_screenshot: true,
+  });
   assert.equal(denied.ok, false);
   assert.equal(denied.error.code, "not_granted");
 });
@@ -1353,6 +1356,7 @@ test("Slice 4: recoveryHint unit and MCP end-to-end, GRANT filtering, current_st
   });
   await noShotGrantSrv.rpc("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "test", version: "1" } });
   const obsInc = await noShotGrantSrv.tool("run_actions", {
+    app_ref: { name: "DemoApp", bundle_id: "com.demo.app" },
     steps: [{ click: { find: { role: "button", timeout_ms: 500 } } }],
   });
   assert.equal(obsInc.ok, false);
