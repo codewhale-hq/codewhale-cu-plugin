@@ -21,7 +21,9 @@
 //   the compositor's.
 import path from "node:path";
 import url from "node:url";
-import { ExecError, tryJson, throwIfAborted, currentSignal, withSignal } from "../exec.mjs";
+import { ExecError, tryJson, throwIfAborted, currentSignal, withSignal, wait } from "../exec.mjs";
+import { currentStepPacing, shouldPaceDemo, resolveReportMs } from "../step-pacing.mjs";
+import { effectiveDemoMode } from "../settings.mjs";
 
 const HELPER = path.join(path.dirname(url.fileURLToPath(import.meta.url)), "wayland-input.py");
 const ownerUnknown = (message) => Object.assign(new ExecError(message), { code: "input_owner_unknown" });
@@ -317,14 +319,16 @@ export function createWayland({ run, need, tools, keyName, fs, inputClient }) {
       const to = await moveStep(x, y);
       const nudge = [...to];
       nudge[1] += to[1] + 1 < to[3] ? 1 : -1;
-      await input.request([to, ["sleep", 30], nudge, to]);
+      const fastBatched = currentStepPacing().batched && !(effectiveDemoMode() && shouldPaceDemo());
+      await input.request([to, ["sleep", fastBatched ? 8 : 30], nudge, to]);
     },
     async click(button, clicks) {
       const code = BUTTONS[button] ?? BUTTONS[1];
+      const dwell = effectiveDemoMode() && shouldPaceDemo();
       const steps = [];
       for (let i = 0; i < clicks; i++) {
         if (i) steps.push(["sleep", 80]);
-        steps.push(["button", code, 1], ["button", code, 0]);
+        steps.push(["button", code, 1], ...(dwell ? [["sleep", 60]] : []), ["button", code, 0]);
       }
       await input.request(steps);
     },
@@ -337,10 +341,11 @@ export function createWayland({ run, need, tools, keyName, fs, inputClient }) {
     async scroll({ direction, amount }) {
       const n = Math.max(1, Math.min(30, Number(amount) || 3));
       const [axis, sign] = { down: [0, 1], up: [0, -1], right: [1, 1], left: [1, -1] }[direction] ?? [0, 1];
+      const fastBatched = currentStepPacing().batched && !(effectiveDemoMode() && shouldPaceDemo());
       const steps = [];
       // One notch per frame, paced like a wheel: Chromium registered 2 of 30
       // notches sent in one burst.
-      for (let i = 0; i < n; i++) steps.push(...(i ? [["sleep", 16]] : []), ["axis", axis, 15 * sign, sign]);
+      for (let i = 0; i < n; i++) steps.push(...(i ? [["sleep", fastBatched ? 8 : 16]] : []), ["axis", axis, 15 * sign, sign]);
       await input.request(steps);
     },
     displays,
@@ -375,6 +380,37 @@ export function createWayland({ run, need, tools, keyName, fs, inputClient }) {
       if (c === "sway" && /^\d+$/.test(id)) return (await run("swaymsg", [`[con_id=${id}]`, "focus"], { timeoutMs: 3_000 })).code === 0;
       if (c === "hyprland" && /^0x[0-9a-f]+$/i.test(id)) return (await run("hyprctl", ["dispatch", "focuswindow", `address:${id}`], { timeoutMs: 3_000 })).code === 0;
       return false;
+    },
+    async setWindowFrame(win, frame) {
+      const c = await compositor();
+      const ix = Math.round(frame.x);
+      const iy = Math.round(frame.y);
+      const iw = Math.round(frame.w);
+      const ih = Math.round(frame.h);
+      const before = win.position && win.size ? { x: win.position.x, y: win.position.y, w: win.size.w, h: win.size.h } : null;
+      if (c === "sway" && /^\d+$/.test(String(win.id))) {
+        const r = await run("swaymsg", [`[con_id=${win.id}]`, `floating enable, move absolute position ${ix} ${iy}, resize set ${iw} ${ih}`], { timeoutMs: 5_000 });
+        if (r.code !== 0) throw new ExecError(`swaymsg set_window_frame failed: ${r.stderr.trim().slice(0, 160)}`, r);
+      } else if (c === "hyprland" && /^0x[0-9a-f]+$/i.test(String(win.id))) {
+        const batch = `dispatch setfloating address:${win.id}; dispatch movewindowpixel exact ${ix} ${iy},address:${win.id}; dispatch resizewindowpixel exact ${iw} ${ih},address:${win.id}`;
+        const r = await run("hyprctl", ["--batch", batch], { timeoutMs: 5_000 });
+        if (r.code !== 0) throw new ExecError(`hyprctl set_window_frame failed: ${r.stderr.trim().slice(0, 160)}`, r);
+      } else {
+        throw Object.assign(new ExecError("set_window_frame on Wayland requires sway or Hyprland"), { code: "unsupported_on_platform" });
+      }
+      const settle = resolveReportMs(60);
+      if (settle > 0) await wait(settle);
+      const updated = (await compositorWindows().catch(() => null))?.find((w) => w.id === win.id);
+      const after = updated ? { x: updated.rect.x, y: updated.rect.y, w: updated.rect.w, h: updated.rect.h } : null;
+      const requested = { x: ix, y: iy, w: iw, h: ih };
+      const verified = Boolean(
+        after
+        && Math.abs(after.x - requested.x) <= 12
+        && Math.abs(after.y - requested.y) <= 36
+        && Math.abs(after.w - requested.w) <= 12
+        && Math.abs(after.h - requested.h) <= 36
+      );
+      return { id: win.id, title: win.title, before, after, requested, verified };
     },
     clipboardRead: () => ["wl-paste", "--no-newline"],
     clipboardWrite: () => ["wl-copy"],

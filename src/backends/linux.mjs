@@ -1,7 +1,8 @@
-// Linux backend — X11 first (xdotool/wmctrl/scrot/xclip). Wayland sessions on
-// sway and Hyprland go through linux-wayland.mjs (grim, wl-clipboard,
-// swaymsg/hyprctl, wayland-input.py). The accessibility tree comes from
-// AT-SPI via python3+pyatspi when installed.
+// Linux backend — X11 first (resident native X11/AT-SPI agent with
+// xdotool/wmctrl/scrot/xclip fallbacks). Wayland sessions on sway and
+// Hyprland go through linux-wayland.mjs (grim, wl-clipboard, swaymsg/hyprctl,
+// wayland-input.py). Chromium/Electron apps with a loopback debugging port
+// route pointer and text input through the pooled CDP engine.
 // Everything probes at call time and fails closed with the missing tool named.
 import fs from "node:fs";
 import os from "node:os";
@@ -9,12 +10,17 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { run as nativeRun, ExecError, tryJson, have as nativeHave, withSignal, throwIfAborted, wait } from "../exec.mjs";
+import { run as nativeRun, startAgent as nativeStartAgent, ExecError, tryJson, have as nativeHave, withSignal, currentSignal, throwIfAborted, wait } from "../exec.mjs";
 import { pngSize } from "../png-size.mjs";
 import { createBrowser } from "../browser-cdp.mjs";
 import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
 import { createWayland } from "./linux-wayland.mjs";
 import { windowClientPid } from "../x11-res.mjs";
+import { effectiveDemoMode, effectiveUnbranded, effectiveReduceMotion } from "../settings.mjs";
+import { withStepPacing, pacingFromArgs, currentStepPacing, resolveReportMs, resolveGlideCapMs, shouldPaceDemo, noteRecordingActive } from "../step-pacing.mjs";
+import { linuxChromiumPointer, linuxChromiumInsertText, clearLinuxCdpPool } from "./linux-chromium.mjs";
+
+const LINUX_AGENT_SCRIPT = fileURLToPath(new URL("./linux-agent.py", import.meta.url));
 
 const XKEYS = {
   return: "Return", enter: "Return", tab: "Tab", escape: "Escape", esc: "Escape",
@@ -81,7 +87,7 @@ function outputPath(file) {
  * yuv420p needs even dimensions, so the rectangle is trimmed to even sizes.
  * stdin stays open: 'q' on it is how the recorder finishes the file.
  */
-export function x11GrabArgs({ display, rect, fps, file, durationSec = null }) {
+export function x11GrabArgs({ display, rect, fps, file, durationSec = null, demoMode = false }) {
   const w = rect[2] - (rect[2] % 2);
   const h = rect[3] - (rect[3] % 2);
   if (w < 2 || h < 2) throw Object.assign(new ExecError("the recording area must be at least 2x2 pixels"), { code: "bad_args" });
@@ -90,7 +96,10 @@ export function x11GrabArgs({ display, rect, fps, file, durationSec = null }) {
     "-f", "x11grab", "-framerate", String(fps), "-video_size", `${w}x${h}`,
     "-i", `${display}+${rect[0]},${rect[1]}`,
     ...(durationSec ? ["-t", String(durationSec)] : []),
-    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", demoMode ? "18" : "23",
+    "-pix_fmt", "yuv420p",
+    ...(demoMode ? ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"] : []),
+    "-movflags", "+faststart",
     file,
   ];
 }
@@ -98,6 +107,12 @@ export function x11GrabArgs({ display, rect, fps, file, durationSec = null }) {
 export function create({ exec } = {}) {
   const run = exec?.run ?? nativeRun;
   const have = exec?.have ?? nativeHave;
+  const hasCustomRun = Boolean(exec && exec.run && exec.run !== nativeRun);
+  const startAgentFn = typeof exec?.startAgent === "function"
+    ? exec.startAgent
+    : (!hasCustomRun ? nativeStartAgent : null);
+  const allowAgent = Boolean(startAgentFn) && process.env.CODEWHALE_CU_AGENT !== "off";
+  const allowCdp = exec?.chromiumCdp === true || (!hasCustomRun && process.env.CODEWHALE_CU_LINUX_CDP !== "off");
   const browser = createBrowser({ platform: "linux" });
   function requireInputOwner() {
     if (exec?.persistentInputOwner !== true) throw Object.assign(new ExecError(
@@ -106,6 +121,7 @@ export function create({ exec } = {}) {
   }
 
   const tools = {};
+  let pythonBin = "python3";
   let session = null; // "x11" | "wayland"
   let sessionReason = null;
   let probed = false;
@@ -113,31 +129,125 @@ export function create({ exec } = {}) {
   let rasters = new Map();
   let activeDisplay = null;
   let mouseHeld = false;
-  const heldKeys = new Set();
+  let mouseHeldByAgent = false;
+  const heldKeys = new Map();
   let lastTypedAt = 0;
+  let lastClickAt = 0;
+  let lastCursor = null;
   const recordings = new Map(); // id -> { child, file, rect, fps, startedAt, stderr }
+  const pidCache = new Map();
+  let agentLink = null;
+  let agentInit = null;
+  let atspiBusReady = null;
+  let agentCaps = { x11: false, xtest: false, pyatspi: false, atspi_ready: false };
   const wl = createWayland({ run, need, tools, fs, keyName: (k) => xdotoolKey(k), inputClient: exec?.waylandInput });
 
+  async function ensureAgent() {
+    if (!allowAgent || !tools.python3) return null;
+    if (agentLink?.alive) return agentLink;
+    if (agentInit) return agentInit;
+    agentInit = (async () => {
+      try {
+        const link = startAgentFn(pythonBin, ["-B", LINUX_AGENT_SCRIPT]);
+        if (!link) return null;
+        const pong = await link.request("ping", {}, 5_000);
+        if (!pong?.ok) {
+          try { link.close(); } catch {}
+          return null;
+        }
+        agentLink = link;
+        const hasAtspiBus = pong.atspi_ready === true || (pong.pyatspi === true && atspiBusReady === true);
+        agentCaps = {
+          x11: pong.x11 === true,
+          xtest: pong.xtest === true,
+          pyatspi: hasAtspiBus,
+          atspi_ready: hasAtspiBus,
+        };
+        if (hasAtspiBus) tools.pyatspi = true;
+        return link;
+      } catch {
+        return null;
+      } finally {
+        agentInit = null;
+      }
+    })();
+    return agentInit;
+  }
+
+  async function agentCall(cmd, body = {}, timeoutMs = 10_000) {
+    const link = await ensureAgent();
+    if (!link?.alive) return null;
+    const res = await link.request(cmd, body, timeoutMs, { signal: currentSignal() });
+    throwIfAborted();
+    if (res === null) {
+      agentLink = null;
+      agentCaps = { x11: false, xtest: false, pyatspi: false, atspi_ready: false };
+    }
+    return res;
+  }
+
+  function closeAgent() {
+    if (agentLink) {
+      const cur = agentLink;
+      agentLink = null;
+      agentCaps = { x11: false, xtest: false, pyatspi: false, atspi_ready: false };
+      try { cur.close(); } catch {}
+    }
+  }
+
+  function isDemoPacing() {
+    return effectiveDemoMode() && shouldPaceDemo();
+  }
+
+  function computeGlideMs(x, y) {
+    if (!isDemoPacing() || effectiveReduceMotion()) return 0;
+    const from = lastCursor;
+    const dist = from ? Math.hypot(x - from.x, y - from.y) : 260;
+    const raw = Math.round(Math.max(120, Math.min(380, 110 + Math.sqrt(Math.max(0, dist)) * 11)));
+    return resolveGlideCapMs(raw);
+  }
+
   async function settleAfterTyping() {
+    const budget = resolveReportMs(300);
+    if (budget <= 0) return;
     const since = Date.now() - lastTypedAt;
-    if (lastTypedAt && since < 300) await wait(300 - since);
+    if (lastTypedAt && since < budget) await wait(budget - since);
   }
 
   async function releaseMouse() {
     if (!mouseHeld) return;
-    await withSignal(null, () => session === "x11" ? xdotool(["mouseup", "1"], { timeoutMs: 2_000 }) : wl.mouseUp());
+    const viaAgent = mouseHeldByAgent;
+    mouseHeldByAgent = false;
+    await withSignal(null, async () => {
+      if (session === "x11") {
+        if (viaAgent && agentLink?.alive) {
+          const r = await agentLink.request("x11_button", { button: 1, down: false }, 2_000);
+          if (r?.ok) return;
+        }
+        await xdotool(["mouseup", "1"], { timeoutMs: 2_000 });
+      } else {
+        await wl.mouseUp();
+      }
+    });
     mouseHeld = false;
   }
 
   async function releaseKey(key) {
     if (!heldKeys.has(key)) return;
-    await withSignal(null, () => xdotool(["keyup", key], { timeoutMs: 2_000 }));
+    const viaAgent = heldKeys.get(key) === "agent";
+    await withSignal(null, async () => {
+      if (viaAgent && agentLink?.alive) {
+        const r = await agentLink.request("x11_key", { text: key, up_only: true }, 2_000);
+        if (r?.ok) return;
+      }
+      await xdotool(["keyup", key], { timeoutMs: 2_000 });
+    });
     heldKeys.delete(key);
   }
 
   async function releaseInput() {
     await releaseMouse();
-    for (const key of heldKeys) await releaseKey(key);
+    for (const key of [...heldKeys.keys()]) await releaseKey(key);
   }
 
   async function probeSession() {
@@ -164,9 +274,28 @@ export function create({ exec } = {}) {
     for (const t of ["xdotool", "wmctrl", "scrot", "import", "grim", "slurp", "wtype", "ydotool", "wf-recorder", "ffmpeg", "magick", "convert", "xclip", "xsel", "xmodmap", "wl-copy", "wl-paste", "python3", "xrandr", "swaymsg", "hyprctl"]) {
       tools[t] = await have(t);
     }
-    tools.pyatspi = tools.python3 && (await run("python3", ["-c", "import pyatspi"], { timeoutMs: 10_000 })).code === 0;
+    tools.pyatspi = false;
+    if (tools.python3) {
+      const primary = await run("python3", ["-c", "import pyatspi"], { timeoutMs: 10_000 });
+      if (primary.code === 0) {
+        tools.pyatspi = true;
+      } else if (!hasCustomRun && fs.existsSync("/usr/bin/python3")) {
+        const sysPy = await run("/usr/bin/python3", ["-c", "import pyatspi"], { timeoutMs: 10_000 });
+        if (sysPy.code === 0) {
+          pythonBin = "/usr/bin/python3";
+          tools.pyatspi = true;
+        }
+      }
+      if (tools.pyatspi && !hasCustomRun) {
+        const bus = await run(pythonBin, ["-c", "import pyatspi; pyatspi.Registry.getDesktop(0).childCount"], { timeoutMs: 5_000 });
+        atspiBusReady = bus.code === 0;
+      }
+    }
     throwIfAborted();
     probed = true;
+    if (allowAgent && tools.python3) {
+      await ensureAgent();
+    }
     return session;
   }
 
@@ -196,6 +325,15 @@ export function create({ exec } = {}) {
     try { return fs.readFileSync(`/proc/${pid}/comm`, "utf8").trim() || null; } catch { return null; }
   }
 
+  async function cachedWindowClientPid(id) {
+    const cached = pidCache.get(id);
+    if (cached && Date.now() < cached.expiresAt) return cached.pid;
+    const pid = (await windowClientPid(id)) ?? 0;
+    pidCache.set(id, { pid, expiresAt: Date.now() + 10_000 });
+    if (pidCache.size > 256) pidCache.clear();
+    return pid;
+  }
+
   function parseFrameExtents(text) {
     const m = /_NET_FRAME_EXTENTS\(CARDINAL\) = ([\d,\s-]+)/.exec(text);
     const v = m ? m[1].split(",").map((s) => Number(s.trim()) || 0) : [0, 0, 0, 0];
@@ -213,8 +351,28 @@ export function create({ exec } = {}) {
     return { x: Number(x[1]), y: Number(y[1]), w: Number(w[1]), h: Number(h[1]), viewable: map ? map[1] === "IsViewable" : true };
   }
 
+  async function x11Snapshot() {
+    if (!agentCaps.x11) return null;
+    const snap = await agentCall("x11_snapshot", {}, 5_000);
+    if (!snap?.ok) return null;
+    if (snap.cursor) lastCursor = snap.cursor;
+    if (Array.isArray(snap.windows)) {
+      for (const w of snap.windows) {
+        if (!(w.pid > 0) && session === "x11") {
+          w.pid = await cachedWindowClientPid(w.id);
+          if (w.pid > 0 && !w.comm) w.comm = procComm(w.pid);
+        }
+      }
+    }
+    return snap;
+  }
+
   /** Every managed window with its owner (wmctrl -lpx), in no particular order. */
   async function wmctrlWindows() {
+    const snap = await x11Snapshot();
+    if (snap?.has_ewmh && Array.isArray(snap.windows)) {
+      return snap.windows.map((w) => ({ id: w.id, pid: w.pid, wm_class: w.wm_class, name: w.name || w.wm_class, title: w.title }));
+    }
     const out = [];
     for (const line of (await softRun("wmctrl", ["-lpx"])).split("\n")) {
       const m = /^(0x[0-9a-f]+)\s+(-?\d+)\s+(\d+)\s+(\S+)\s+\S+\s+(.*)$/i.exec(line.trim());
@@ -230,6 +388,11 @@ export function create({ exec } = {}) {
 
   /** Managed windows bottom to top: id, owner (wm class, process, pid), client and frame rectangles. Null without a window manager. */
   async function x11Windows({ requireMetadata = false } = {}) {
+    const snap = await x11Snapshot();
+    if (snap) {
+      if (!snap.has_ewmh || !Array.isArray(snap.windows)) return null;
+      return snap.windows;
+    }
     const stack = await softRun("xprop", ["-root", "_NET_CLIENT_LIST_STACKING"]);
     if (!/_NET_CLIENT_LIST_STACKING\(WINDOW\)/.test(stack)) return null;
     const order = [...stack.matchAll(/0x[0-9a-f]+/gi)].map((m) => normWindowId(m[0])).filter(Boolean);
@@ -246,7 +409,7 @@ export function create({ exec } = {}) {
       } : null;
       windows.push({
         id, ...meta, name: meta.wm_class.split(".")[0] || meta.wm_class,
-        comm: procComm(meta.pid), viewable: client?.viewable ?? false, frame,
+        comm: procComm(meta.pid), viewable: client?.viewable ?? false, client, extents: ext, frame,
       });
     }
     return windows;
@@ -266,6 +429,12 @@ export function create({ exec } = {}) {
       if (candidate.id === win.id) continue;
       if (!candidate.frame) throw ownerUnknown("a window's geometry could not be read while checking for an open dialog; observe the desktop and retry");
       if (!candidate.viewable) continue;
+      if (candidate.transient_for !== undefined) {
+        if (candidate.transient_for === win.id && candidate.is_dialog) {
+          throw Object.assign(new ExecError("A related dialog is open. Interact with the dialog, or close it before interacting with its parent window."), { code: "window_blocked_by_dialog" });
+        }
+        continue;
+      }
       const result = await run("xprop", ["-id", candidate.id, "WM_TRANSIENT_FOR", "_NET_WM_WINDOW_TYPE"], { timeoutMs: 5_000 });
       throwIfAborted();
       if (result.code !== 0) throw ownerUnknown("a window changed while checking for an open dialog; observe the desktop and retry");
@@ -278,7 +447,7 @@ export function create({ exec } = {}) {
 
   async function assertPointerWindowReady(x, y) {
     await probeSession();
-    if (session !== "x11") return;
+    if (session !== "x11") return null;
     const windows = await x11Windows({ requireMetadata: true });
     if (!windows) throw ownerUnknown("the window manager's stacking order or window metadata could not be read; observe the desktop and retry");
     let win = null;
@@ -289,16 +458,35 @@ export function create({ exec } = {}) {
       if (x >= f.x && y >= f.y && x < f.x + f.w && y < f.y + f.h) { win = candidate; break; }
     }
     await assertNoRelatedDialog(win, windows);
+    return win;
+  }
+
+  async function activeX11Window() {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const snap = await x11Snapshot();
+      if (snap) {
+        if (!snap.has_ewmh || !Array.isArray(snap.windows)) return { snap, windows: null, win: null };
+        const win = snap.active ? snap.windows.find((w) => w.id === snap.active) : null;
+        if (win || Date.now() - lastClickAt >= 250 || attempt === 5) return { snap, windows: snap.windows, win };
+        await wait(25);
+        continue;
+      }
+      const windows = await x11Windows({ requireMetadata: true });
+      if (!windows) return { snap: null, windows: null, win: null };
+      const active = normWindowId((await softRun("xdotool", ["getactivewindow"])).trim());
+      const win = active ? windows.find((w) => w.id === active) : null;
+      if (win || Date.now() - lastClickAt >= 250 || attempt === 5) return { snap: null, windows, win };
+      await wait(25);
+    }
+    return { snap: null, windows: null, win: null };
   }
 
   /** The app whose window has keyboard focus. Fails closed: never guesses. */
   async function keyboardOwner() {
     await probeSession();
     if (session !== "x11") return wl.keyboardOwner();
-    const windows = await x11Windows();
+    const { windows, win } = await activeX11Window();
     if (!windows) throw ownerUnknown("the window manager does not publish its stacking order, so Codewhale cannot tell which app would receive keys");
-    const active = normWindowId((await softRun("xdotool", ["getactivewindow"])).trim());
-    const win = active ? windows.find((w) => w.id === active) : null;
     if (!win) throw ownerUnknown("no managed application window has keyboard focus; click the target app's window first, then retry");
     return identityOf(win, windows);
   }
@@ -322,6 +510,8 @@ export function create({ exec } = {}) {
   async function cursorPoint() {
     await probeSession();
     if (session !== "x11") return wl.cursorPoint();
+    const snap = await x11Snapshot();
+    if (snap?.cursor) return snap.cursor;
     const out = await xdotool(["getmouselocation"]);
     const m = /x:(-?\d+)\s+y:(-?\d+)/.exec(out);
     if (!m) throw ownerUnknown(`could not read the pointer location (${out.slice(0, 80)})`);
@@ -355,41 +545,55 @@ export function create({ exec } = {}) {
     if (!owner || !name) return false;
     if (sameName(owner.name, name) || sameName(owner.comm, name)) return true;
     if (!(owner.pid > 0) || !tools.pyatspi) return false;
-    const r = await run("python3", ["-c", PYATSPI_APP_PID, name], { timeoutMs: 10_000 });
+    if (agentCaps.pyatspi) {
+      const res = await agentCall("atspi_app_pid", { app_name: name }, 10_000);
+      if (res?.ok) return res.pid === owner.pid;
+    }
+    const r = await run(pythonBin, ["-c", PYATSPI_APP_PID, name], { timeoutMs: 10_000 });
     throwIfAborted();
     return tryJson(r.stdout.trim().split("\n").pop() ?? "", null)?.pid === owner.pid;
   }
 
   /** Refuse keystrokes when an open menu would take them, or when the element's window is not the active one. */
   async function assertKeyboardReady({ target, allowEscape = false } = {}) {
+    let activeWin = null;
+    let owner = null;
     if (session === "x11") {
-      const windows = await x11Windows({ requireMetadata: true });
+      const { windows, win } = await activeX11Window();
       if (!windows) throw ownerUnknown("the window manager's stacking order or window metadata could not be read; observe the desktop and retry");
-      const active = normWindowId((await softRun("xdotool", ["getactivewindow"])).trim());
-      const win = windows.find((w) => w.id === active);
       if (!win?.frame || !win.viewable) throw ownerUnknown("no readable, visible managed application window has keyboard focus; click the target app's window first, then retry");
       await assertNoRelatedDialog(win, windows);
+      activeWin = win;
+      owner = identityOf(win, windows);
     }
     if (target?.app_ref?.name) {
-      const owner = await keyboardOwner();
+      owner = owner ?? await keyboardOwner();
       if (!(await ownerIsApp(owner, target.app_ref.name))) {
         throw Object.assign(new ExecError(`the keystrokes would go to "${owner.name}", not "${target.app_ref.name}" — the element is focused but its window is not the active one. Bring the app forward (open_application activate:true needs foreground consent) or ask the user to focus it, then retry.`), { code: "window_not_active" });
       }
     }
-    if (allowEscape || !tools.pyatspi) return;
+    if (allowEscape || !tools.pyatspi) return { owner, activeWin };
     // Without an owner the server already refused this keystroke, so there
     // is no menu to probe for.
-    const owner = await keyboardOwner().catch(() => null);
-    if (!owner) return;
-    const r = await run("python3", ["-c", PYATSPI_POPUP, owner.name, String(owner.pid > 0 ? owner.pid : 0)], { timeoutMs: 10_000 });
-    throwIfAborted();
-    const out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
+    owner = owner ?? await keyboardOwner().catch(() => null);
+    if (!owner) return { owner: null, activeWin };
+    let out = null;
+    if (agentCaps.pyatspi) {
+      const res = await agentCall("atspi_popup", { app_name: owner.name, pid: owner.pid > 0 ? owner.pid : 0 }, 10_000);
+      if (res?.ok) out = res;
+    }
+    if (!out) {
+      const r = await run(pythonBin, ["-c", PYATSPI_POPUP, owner.name, String(owner.pid > 0 ? owner.pid : 0)], { timeoutMs: 10_000 });
+      throwIfAborted();
+      out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
+    }
     // An app with no AT-SPI presence has no menus to see (found:false); a
     // probe that did not answer cannot vouch that no menu is open.
     if (!out) throw Object.assign(new ExecError(`could not check ${owner.name} for an open menu (the AT-SPI probe did not answer), so keystrokes are refused; retry, or send Escape first`), { code: "popup_unknown" });
     if (out.popup) {
       throw Object.assign(new ExecError(`a ${out.popup.role}${out.popup.label ? ` "${out.popup.label}"` : ""} is open in ${owner.name}, and keystrokes would go into it. Send key Escape (allowed while a menu is open), observe the app, then retry.`), { code: "popup_open" });
     }
+    return { owner, activeWin };
   }
 
   async function shotTool() {
@@ -578,33 +782,88 @@ while queue and control is None and seen < 2000:
         queue.append((child, depth + 1))
 print(json.dumps({"found": True, "control": control, "visited": seen}))`;
 
-  const PYATSPI_WALK = `import json, sys, pyatspi
+  const PYATSPI_WALK = `import collections, json, sys, time, pyatspi
 ${PYATSPI_APP}
-app_name = sys.argv[1] if len(sys.argv) > 1 else None
-depth_max = int(sys.argv[2]) if len(sys.argv) > 2 else 8
-max_el = int(sys.argv[3]) if len(sys.argv) > 3 else 400
+PASSIVE = {"panel","filler","section","grouping","scroll pane","viewport","document frame","document web","layered pane","split pane","page tab list","unknown","redundant object","paragraph","static","internal frame","glass pane","root pane","frame"}
+FALLBACK = {"push button","check box","radio button","toggle button","text","entry","password text","combo box","slider","spin button","menu item","page tab","link","switch"}
+app_name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
+opts = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].startswith("{") else {}
 desktop = pyatspi.Registry.getDesktop(0)
 root = resolve_app(desktop, app_name)
 if root is None:
     print(json.dumps({"found": False}))
     sys.exit(0)
+base_path = [int(k) for k in opts.get("root_path", [])] if isinstance(opts.get("root_path"), list) else []
+start = root
+for k in base_path:
+    nxt = None
+    try:
+        if 0 <= k < start.childCount:
+            nxt = start.getChildAtIndex(k)
+    except Exception:
+        nxt = None
+    if nxt is None:
+        print(json.dumps({"found": False, "code": "element_stale"}))
+        sys.exit(0)
+    start = nxt
+detail = opts.get("detail") or "summary"
+interactive = bool(opts.get("interactive"))
+include_hidden = bool(opts.get("include_hidden"))
+has_filter = bool(opts.get("query") or opts.get("role"))
+if detail == "full":
+    max_el, max_visited, depth_max, timeout_s = 1500, 3000, 36, 3.0
+elif has_filter:
+    max_el, max_visited, depth_max, timeout_s = 1200, 3200, 32, 2.5
+elif interactive:
+    max_el, max_visited, depth_max, timeout_s = 500, 2400, 28, 2.0
+else:
+    max_el, max_visited, depth_max, timeout_s = 300, 1800, 16, 1.5
+if isinstance(opts.get("max_elements"), int):
+    max_el = max(1, min(2000, opts["max_elements"]))
+if isinstance(opts.get("max_depth"), int):
+    depth_max = max(1, min(40, opts["max_depth"]))
+if isinstance(opts.get("timeout_ms"), (int, float)):
+    timeout_s = max(0.2, min(10.0, float(opts["timeout_ms"]) / 1000.0))
+deadline = time.monotonic() + timeout_s
 els = []
 truncated = False
-def info(e, path):
-    ext = None
-    try: ext = e.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-    except Exception: pass
-    txt = None
+visited = 0
+queue = collections.deque([(start, base_path, 0)])
+def fb_label(node, role):
+    if role not in FALLBACK:
+        return None
     try:
-        q = e.queryText()
-        n = min(120, q.characterCount)
-        if n > 0: txt = q.getText(0, n)
-    except Exception: pass
-    acts = []
+        d = (getattr(node, "description", None) or "").strip()
+        if d:
+            return d
+    except Exception:
+        pass
     try:
-        a = e.queryAction()
-        acts = [a.getName(i) for i in range(a.nActions)]
-    except Exception: pass
+        rt = getattr(pyatspi, "RELATION_LABELLED_BY", None)
+        if rt is not None and hasattr(node, "getRelationSet"):
+            for rel in node.getRelationSet():
+                if rel.getRelationType() == rt:
+                    for i in range(rel.getNTargets()):
+                        t = rel.getTarget(i)
+                        tn = (getattr(t, "name", None) or "").strip() if t else ""
+                        if tn:
+                            return tn
+    except Exception:
+        pass
+    return None
+while queue:
+    if len(els) >= max_el or visited >= max_visited:
+        truncated = True
+        break
+    if (visited & 15) == 0 and time.monotonic() >= deadline:
+        truncated = True
+        break
+    e, npath, d = queue.popleft()
+    visited += 1
+    try: role = e.getRoleName() or ""
+    except Exception: role = ""
+    try: name = (e.name or "").strip()
+    except Exception: name = ""
     focused = False
     enabled = True
     try:
@@ -614,31 +873,56 @@ def info(e, path):
         if hasattr(pyatspi, "STATE_ENABLED") or hasattr(pyatspi, "STATE_SENSITIVE"):
             enabled = bool((hasattr(pyatspi, "STATE_ENABLED") and st.contains(pyatspi.STATE_ENABLED)) or (hasattr(pyatspi, "STATE_SENSITIVE") and st.contains(pyatspi.STATE_SENSITIVE)))
     except Exception: pass
-    els.append({"index": len(els), "path": path, "role": e.getRoleName() if e.getRoleName() else None,
-                "label": e.name or None, "value": txt,
-                "focused": focused, "enabled": enabled,
-                "position": {"x": ext.x, "y": ext.y} if ext else None,
-                "size": {"w": ext.width, "h": ext.height} if ext else None,
-                "actions": acts})
-def walk(e, path, d):
-    global truncated
-    if len(els) >= max_el or d > depth_max:
+    try: cc = e.childCount
+    except Exception: cc = 0
+    skip_passive = interactive and detail != "full" and not focused and not name and cc > 0 and role in PASSIVE and not (getattr(e, "description", None) or "").strip()
+    if not skip_passive:
+        ext = None
+        try: ext = e.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+        except Exception: pass
+        collapsed = interactive and detail != "full" and not focused and not include_hidden and ext is not None and (ext.width <= 1 or ext.height <= 1)
+        if not collapsed:
+            txt = None
+            try:
+                q = e.queryText()
+                n = min(160, q.characterCount)
+                if n > 0: txt = q.getText(0, n)
+            except Exception: pass
+            acts = []
+            try:
+                a = e.queryAction()
+                acts = [a.getName(i) for i in range(a.nActions)]
+            except Exception: pass
+            els.append({"index": len(els), "path": npath, "role": role or None,
+                        "label": (name or fb_label(e, role)) or None, "value": txt,
+                        "focused": focused, "enabled": enabled,
+                        "position": {"x": ext.x, "y": ext.y} if ext else None,
+                        "size": {"w": ext.width, "h": ext.height} if ext else None,
+                        "actions": acts})
+    if d < depth_max and cc > 0:
+        for i in range(cc):
+            try: c = e.getChildAtIndex(i)
+            except Exception: continue
+            if c is not None: queue.append((c, npath + [i], d + 1))
+    elif cc > 0:
         truncated = True
-        return
-    try: info(e, path)
-    except Exception: return
-    for i in range(e.childCount):
-        try: c = e.getChildAtIndex(i)
-        except Exception: continue
-        if c: walk(c, path + [i], d + 1)
-walk(root, [], 0)
-print(json.dumps({"found": True, "name": root.name, "elements": els, "truncated": truncated}))`;
+out = {"found": True, "name": root.name, "elements": els, "truncated": truncated, "visited": visited}
+if base_path: out["root_path"] = base_path
+print(json.dumps(out))`;
 
-  async function atspiResolve(target, pythonBody, extraArg = null) {
+  async function atspiResolve(target, pythonBody, extraArg = null, agentPayload = null) {
     const name = appName(target.app_ref);
     assertAppRootWindow(target.windowIndex, target.window_id);
     await probeSession();
     need("python3", "semantic element actions (AT-SPI)");
+    if (agentPayload && agentCaps.pyatspi) {
+      const res = await agentCall("atspi_action", {
+        app_name: name,
+        path: target.path ?? [],
+        ...agentPayload,
+      }, 30_000);
+      if (res) return res;
+    }
     const script = `import json, sys, pyatspi
 ${PYATSPI_APP}
 desktop = pyatspi.Registry.getDesktop(0)
@@ -649,19 +933,18 @@ node = resolve_app(desktop, app_name)
 if node is None:
     print(json.dumps({"ok": False, "code": "app_not_found"}))
     sys.exit(0)
-found = None
-stack = [(node, [])]
-while stack:
-    n, p = stack.pop(0)
-    if p == target_path:
-        found = n
-        break
-    if len(p) > 12: continue
+found = node
+for k in target_path:
+    nxt = None
     try:
-        for i in range(n.childCount):
-            c = n.getChildAtIndex(i)
-            if c: stack.append((c, p + [i]))
-    except Exception: pass
+        if 0 <= k < found.childCount:
+            nxt = found.getChildAtIndex(k)
+    except Exception:
+        nxt = None
+    if nxt is None:
+        found = None
+        break
+    found = nxt
 if found is None:
     print(json.dumps({"ok": False, "code": "element_stale"}))
     sys.exit(0)
@@ -671,17 +954,71 @@ except Exception as e:
     print(json.dumps({"ok": False, "code": str(e)}))`;
     const argv = ["-c", script, name, JSON.stringify(target.path ?? [])];
     if (extraArg != null) argv.push(String(extraArg));
-    const r = await run("python3", argv, { timeoutMs: 30_000 });
+    const r = await run(pythonBin, argv, { timeoutMs: 30_000 });
     const out = tryJson((r.stdout.trim().split("\n").pop() ?? ""), null);
     if (!out) throw new ExecError(`AT-SPI action failed: ${(r.stderr || r.stdout).slice(0, 250)}`, r);
     return out;
+  }
+
+  async function tryLinuxChromiumPointer(win, steps) {
+    if (!allowCdp || !win || !(win.pid > 0) || !win.frame) return null;
+    const context = {
+      pid: win.pid,
+      window: { ...win.frame, id: win.id },
+      client: win.client ?? win.frame,
+      title: win.title ?? "",
+    };
+    try {
+      return await linuxChromiumPointer(context, steps, {
+        run,
+        demoMode: isDemoPacing(),
+        extra: { cacheNegative: true, procFs: exec?.procFs, poolKey: exec?.procFs ?? api },
+      });
+    } catch (err) {
+      if (err?.code === "chromium_pointer_unavailable" && !err.inputMayHaveBeenSent) return null;
+      throw err;
+    }
+  }
+
+  async function tryLinuxChromiumType(win, text) {
+    if (!allowCdp || !win || !(win.pid > 0) || !win.frame) return null;
+    const context = {
+      pid: win.pid,
+      window: { ...win.frame, id: win.id },
+      client: win.client ?? win.frame,
+      title: win.title ?? "",
+    };
+    const paced = isDemoPacing();
+    try {
+      return await linuxChromiumInsertText(context, text, {
+        run,
+        demoMode: paced,
+        paced,
+        extra: { cacheNegative: true, procFs: exec?.procFs, poolKey: exec?.procFs ?? api },
+      });
+    } catch (err) {
+      if (err?.code === "chromium_pointer_unavailable" && !err.inputMayHaveBeenSent) return null;
+      throw err;
+    }
+  }
+
+  function clickStepsForCdp(x, y, button, clicks) {
+    const cdpBtn = button === 3 ? 1 : button === 2 ? 2 : 0;
+    const downType = button === 3 ? 3 : button === 2 ? 25 : 1;
+    const upType = button === 3 ? 4 : button === 2 ? 26 : 2;
+    const steps = [{ type: 5, x, y, button: 0 }];
+    for (let c = 1; c <= clicks; c++) {
+      steps.push({ type: downType, x, y, button: cdpBtn, clickState: c });
+      steps.push({ type: upType, x, y, button: cdpBtn, clickState: c });
+    }
+    return steps;
   }
 
   // ---------- input helpers ----------
   function clickButton(button, clicks) {
     if (session === "x11") {
       const args = ["click"];
-      if (clicks > 1) args.push("--repeat", String(clicks), "--delay", "80");
+      if (clicks > 1) args.push("--repeat", String(clicks), "--delay", currentStepPacing().batched ? "35" : "80");
       args.push(String(button));
       return xdotool(args);
     }
@@ -697,9 +1034,96 @@ except Exception as e:
     return d;
   }
 
-  const api = {
+  async function liveFrame({ max_dimension = 960, if_none_match } = {}) {
+    const maxDim = Number.isInteger(max_dimension) ? Math.min(1280, Math.max(256, max_dimension)) : 960;
+    const ifNoneMatch = typeof if_none_match === "string" && if_none_match.length > 0 && if_none_match.length <= 128 ? if_none_match : null;
+    const base = {
+      ok: true,
+      data_url: null,
+      target: null,
+      container: null,
+      parked: false,
+      virtual_display_id: 0,
+      streaming: false,
+      mode: "background",
+      reduce_motion: effectiveReduceMotion(),
+      unbranded: effectiveUnbranded(),
+      demo_mode: effectiveDemoMode(),
+      pointer: null,
+    };
+    await probeSession();
+    if (session === "x11" && agentCaps.x11) {
+      const snap = await x11Snapshot();
+      const activeWin = snap?.active && Array.isArray(snap.windows) ? snap.windows.find((w) => w.id === snap.active) : null;
+      const res = await agentCall("x11_capture", {
+        max_dimension: maxDim,
+        ...(ifNoneMatch ? { if_none_match: ifNoneMatch } : {}),
+      }, 5_000);
+      if (res?.ok) {
+        const target = activeWin ? { name: activeWin.name, pid: activeWin.pid } : null;
+        if (res.unchanged === true) {
+          return {
+            ...base,
+            target,
+            unchanged: true,
+            frame_hash: res.frame_hash ?? null,
+            frame: res.frame ?? null,
+            pixels: res.pixels ?? null,
+            streaming: true,
+            source: "x11_getimage",
+            pointer: snap?.cursor ?? null,
+          };
+        }
+        if (res.data) {
+          return {
+            ...base,
+            target,
+            data_url: `data:${res.mime || "image/png"};base64,${res.data}`,
+            mime: res.mime || "image/png",
+            frame_hash: res.frame_hash ?? null,
+            frame: res.frame ?? null,
+            pixels: res.pixels ?? null,
+            streaming: true,
+            source: "x11_getimage",
+            pointer: snap?.cursor ?? null,
+          };
+        }
+      }
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-live-"));
+    const tmp = path.join(dir, "frame.png");
+    try {
+      await takeShot(tmp, null);
+      const origDims = pngSize(tmp);
+      await scaleRaster(tmp, maxDim, { optional: true });
+      const dims = pngSize(tmp);
+      const bytes = fs.readFileSync(tmp);
+      const hash = crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 24);
+      const frame = origDims ? { x: 0, y: 0, w: origDims.w, h: origDims.h } : null;
+      if (ifNoneMatch && ifNoneMatch === hash) {
+        return { ...base, unchanged: true, frame_hash: hash, frame, pixels: dims, streaming: true, source: session === "wayland" ? "grim" : "scrot" };
+      }
+      return {
+        ...base,
+        data_url: `data:image/png;base64,${bytes.toString("base64")}`,
+        mime: "image/png",
+        frame_hash: hash,
+        frame,
+        pixels: dims,
+        streaming: true,
+        source: session === "wayland" ? "grim" : "scrot",
+      };
+    } catch {
+      return base;
+    } finally {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  const rawApi = {
     platform: "linux",
     releaseInput,
+    liveFrame,
     browser_start: browser.start,
     browser_status: browser.status,
     browser_navigate: browser.navigate,
@@ -712,32 +1136,42 @@ except Exception as e:
     browser_screenshot: browser.screenshot,
     browser_stop: browser.stop,
     closeSession: async () => {
+      for (const id of recordings.keys()) noteRecordingActive(id, false);
       await Promise.all([...recordings.values()].map((entry) => stopRecording(entry, 3_000)));
       recordings.clear();
+      clearLinuxCdpPool(exec?.procFs ?? api);
+      closeAgent();
       await browser.close().catch(() => {});
       wl.close();
     },
     probe: async () => {
       const s = await probeSession();
       const wlInput = s === "wayland" ? await wl.inputStatus() : null;
+      const x11ShotReady = session === "x11" && (agentCaps.x11 || tools.scrot || tools.import);
+      const x11InputReady = session === "x11" && (agentCaps.xtest || tools.xdotool);
       const caps = {
-        screenshot: !!((session === "wayland" && tools.grim) || (session === "x11" && (tools.scrot || tools.import))),
+        screenshot: !!((session === "wayland" && tools.grim) || x11ShotReady),
         clipboard: !!(tools.xclip || tools.xsel || (tools["wl-copy"] && tools["wl-paste"])),
         recording: session === "x11" && !!tools.ffmpeg,
         accessibility_tree: tools.pyatspi,
-        held_input: exec?.persistentInputOwner === true && (session === "x11" ? !!tools.xdotool : !!wlInput?.ok),
-        raw_input: session === "x11" ? !!tools.xdotool : !!wlInput?.ok,
+        held_input: exec?.persistentInputOwner === true && (session === "x11" ? x11InputReady : !!wlInput?.ok),
+        raw_input: session === "x11" ? x11InputReady : !!wlInput?.ok,
+        resident_agent: Boolean(agentLink?.alive),
+        chromium_cdp: allowCdp,
       };
       const missing = [];
       if (exec?.persistentInputOwner !== true) missing.push("connected Computer Use desktop helper (held keys, held buttons and drag)");
-      if (session === "x11" && !tools.xdotool) missing.push("xdotool (input)");
+      if (session === "x11" && !x11InputReady) missing.push("xdotool (input)");
       if (session === "wayland" && !tools.grim) missing.push("grim (screenshots)");
-      if (session === "x11" && !tools.scrot && !tools.import) missing.push("scrot or imagemagick (screenshots)");
+      if (session === "x11" && !x11ShotReady) missing.push("scrot or imagemagick (screenshots)");
       if (!(session === "x11" && tools.ffmpeg)) missing.push("ffmpeg with x11grab (screen recording; X11 only)");
       if (!tools.pyatspi) missing.push("python3-pyatspi (accessibility tree)");
       // Real permission probes, not just `have()`: each check is bounded to 10s.
       const permissions = { input: "failed", screen_capture: "failed", accessibility: "unavailable" };
-      if (session === "x11" && tools.xdotool) {
+      if (session === "x11" && agentCaps.xtest) {
+        const snap = await x11Snapshot();
+        permissions.input = snap?.display_size?.w > 0 ? "ok" : "failed";
+      } else if (session === "x11" && tools.xdotool) {
         const r = await run("xdotool", ["getdisplaygeometry"], { timeoutMs: 10_000 });
         permissions.input = r.code === 0 ? "ok" : "failed";
       } else if (session === "wayland") {
@@ -745,18 +1179,30 @@ except Exception as e:
         // the virtual keyboard and pointer protocols; otherwise it is refused.
         permissions.input = wlInput.ok ? "ok" : "refused";
       }
-      try {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-probe-"));
+      if (session === "x11" && agentCaps.x11) {
+        const cap = await agentCall("x11_capture", { x: 0, y: 0, w: 2, h: 2 }, 5_000);
+        if (cap?.ok) permissions.screen_capture = "ok";
+      }
+      if (permissions.screen_capture !== "ok") {
         try {
-          await takeShot(path.join(dir, "probe.png"), [0, 0, 2, 2]);
-          permissions.screen_capture = "ok";
-        } finally {
-          try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
-        }
-      } catch {}
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-probe-"));
+          try {
+            await takeShot(path.join(dir, "probe.png"), [0, 0, 2, 2]);
+            permissions.screen_capture = "ok";
+          } finally {
+            try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+          }
+        } catch {}
+      }
       if (tools.pyatspi) {
-        const r = await run("python3", ["-c", "import pyatspi; pyatspi.Registry.getDesktop(0).childCount"], { timeoutMs: 10_000 });
-        permissions.accessibility = r.code === 0 ? "ok" : "failed";
+        if (atspiBusReady !== null) {
+          permissions.accessibility = atspiBusReady ? "ok" : "failed";
+        } else if (agentCaps.pyatspi) {
+          permissions.accessibility = agentCaps.atspi_ready ? "ok" : "failed";
+        } else {
+          const r = await run(pythonBin, ["-c", "import pyatspi; pyatspi.Registry.getDesktop(0).childCount"], { timeoutMs: 10_000 });
+          permissions.accessibility = r.code === 0 ? "ok" : "failed";
+        }
       }
       if (permissions.screen_capture === "failed" || permissions.input === "failed") {
         const bad = [];
@@ -786,6 +1232,12 @@ except Exception as e:
         if (displays.length && !displays.some((d) => d.main)) displays[0].main = true;
         if (displays.length) return displays;
       }
+      if (session === "x11" && agentCaps.x11) {
+        const snap = await x11Snapshot();
+        if (snap?.display_size?.w > 0 && snap?.display_size?.h > 0) {
+          return [{ index: 1, name: process.env.DISPLAY || "x11", points: { x: 0, y: 0, w: snap.display_size.w, h: snap.display_size.h }, pixels: { w: snap.display_size.w, h: snap.display_size.h }, scale: 1, main: true }];
+        }
+      }
       if (session === "wayland") {
         const displays = await wl.displays();
         if (displays) return displays;
@@ -799,7 +1251,7 @@ except Exception as e:
     },
     list_apps: async () => {
       await probeSession();
-      if (session === "x11" && tools.wmctrl) {
+      if (session === "x11" && (agentCaps.x11 || tools.wmctrl)) {
         // One entry per process: the pid is what lets a consent decision or
         // kill_app name exactly one of several instances of the same program.
         const seen = new Map();
@@ -827,7 +1279,7 @@ except Exception as e:
       rejectWindowSelectors(args);
       const app = Object.hasOwn(args, "app_ref") ? appName(args.app_ref) : null;
       await probeSession();
-      if (session === "x11" && tools.wmctrl) {
+      if (session === "x11" && (agentCaps.x11 || tools.wmctrl)) {
         // Top-most first. Frames include decorations, the same rectangles the
         // screenshot and recording paths crop to.
         const all = (await x11Windows()) ?? (await wmctrlWindows()).map((w) => ({ ...w, frame: null, viewable: null, comm: procComm(w.pid) }));
@@ -845,6 +1297,62 @@ except Exception as e:
       }
       throw new ExecError("list_windows needs wmctrl (X11), swaymsg (sway) or hyprctl (hyprland)");
     },
+    set_window_frame: async ({ app_ref, window_id, frame } = {}) => {
+      if (!frame || !Number.isFinite(frame.x) || !Number.isFinite(frame.y) || !Number.isFinite(frame.w) || !Number.isFinite(frame.h) || frame.w <= 0 || frame.h <= 0) {
+        throw Object.assign(new ExecError("set_window_frame needs frame {x,y,w,h} with positive w/h"), { code: "bad_args" });
+      }
+      if (!Number.isSafeInteger(window_id) || window_id < 0) {
+        throw Object.assign(new ExecError("set_window_frame needs window_id (a non-negative window index or id from list_windows)"), { code: "bad_args" });
+      }
+      const filterApp = app_ref !== undefined ? appName(app_ref) : null;
+      await probeSession();
+      if (session === "wayland") {
+        const all = (await wl.windows()) ?? [];
+        const list = filterApp ? all.filter((w) => sameName(w.wm_class, filterApp) || sameName(w.process, filterApp)) : all;
+        const win = list.find((w) => Number(w.id) === window_id) ?? list[window_id];
+        if (!win) throw Object.assign(new ExecError(`no window matches window_id ${window_id}`), { code: "window_not_found" });
+        const res = await wl.setWindowFrame(win, frame);
+        return { window_id, ...res };
+      }
+      const all = await x11Windows();
+      if (!all) throw Object.assign(new ExecError("the window manager does not publish window geometry"), { code: "no_window_manager" });
+      const topFirst = [...all].reverse().filter((w) => !filterApp || sameName(w.name, filterApp) || sameName(w.comm, filterApp));
+      const win = topFirst.find((w) => parseInt(w.id, 16) === window_id) ?? topFirst[window_id];
+      if (!win) throw Object.assign(new ExecError(`no window matches window_id ${window_id}`), { code: "window_not_found" });
+      const ix = Math.round(frame.x);
+      const iy = Math.round(frame.y);
+      const iw = Math.round(frame.w);
+      const ih = Math.round(frame.h);
+      const waitMs = resolveReportMs(60);
+      if (agentCaps.x11) {
+        const res = await agentCall("x11_set_window_frame", { window_id: win.id, x: ix, y: iy, w: iw, h: ih, wait_ms: waitMs }, 10_000);
+        if (res?.ok) return { window_id, id: res.id, title: res.title, before: res.before, after: res.after, requested: res.requested, verified: res.verified === true };
+      }
+      const ext = win.extents ?? { left: 0, right: 0, top: 0, bottom: 0 };
+      const cw = Math.max(1, iw - ext.left - ext.right);
+      const ch = Math.max(1, ih - ext.top - ext.bottom);
+      if (tools.wmctrl) {
+        await softRun("wmctrl", ["-i", "-r", win.id, "-b", "remove,maximized_vert,maximized_horz"]);
+        const r = await run("wmctrl", ["-i", "-r", win.id, "-e", `0,${ix},${iy},${cw},${ch}`], { timeoutMs: 5_000 });
+        if (r.code !== 0) throw new ExecError(`wmctrl set_window_frame failed: ${r.stderr.trim().slice(0, 160)}`, r);
+      } else {
+        const decId = String(parseInt(win.id, 16));
+        await xdotool(["windowmove", "--sync", decId, String(ix), String(iy)]);
+        await xdotool(["windowsize", "--sync", decId, String(cw), String(ch)]);
+      }
+      if (waitMs > 0) await wait(waitMs);
+      const updated = (await x11Windows())?.find((w) => w.id === win.id);
+      const after = updated?.frame ?? null;
+      const requested = { x: ix, y: iy, w: iw, h: ih };
+      const verified = Boolean(
+        after
+        && Math.abs(after.x - requested.x) <= 12
+        && Math.abs(after.y - requested.y) <= 36
+        && Math.abs(after.w - requested.w) <= 12
+        && Math.abs(after.h - requested.h) <= 36
+      );
+      return { window_id, id: win.id, title: win.title, before: win.frame ?? null, after, requested, verified };
+    },
     open_application: async ({ name, bundle_id: bid, url: urlArg, activate } = {}) => {
       const target = name ?? bid;
       if (!target || !/^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(target)) throw new ExecError("open_application needs a plain executable/desktop name");
@@ -854,30 +1362,66 @@ except Exception as e:
       if (activate !== true) {
         try {
           await probeSession();
-          if (session === "x11" && tools.xdotool) {
-            const active = await run("xdotool", ["getactivewindow"], { timeoutMs: 3_000 });
-            if (active.code === 0 && /^\d+$/.test(active.stdout.trim())) prevWindow = active.stdout.trim();
+          if (session === "x11") {
+            const snap = await x11Snapshot();
+            if (snap?.active) prevWindow = snap.active;
+            else if (tools.xdotool) {
+              const active = await run("xdotool", ["getactivewindow"], { timeoutMs: 3_000 });
+              if (active.code === 0 && /^\d+$/.test(active.stdout.trim())) prevWindow = active.stdout.trim();
+            }
           } else if (session === "wayland") prevWindow = await wl.focusedWindow();
         } catch { /* no session/tools — the launch itself is still fine */ }
       }
       await spawnDetached(target, urlArg ? [urlArg] : [], "", true);
-      await new Promise((r) => setTimeout(r, 500));
+      const settleMs = resolveReportMs(500);
+      if (settleMs > 0) await wait(settleMs);
       let focusRestored = false;
       if (prevWindow) {
         try {
-          focusRestored = session === "wayland"
-            ? await wl.focusWindow(prevWindow)
-            : (await run("xdotool", ["windowactivate", prevWindow], { timeoutMs: 3_000 })).code === 0;
+          if (session === "wayland") {
+            focusRestored = await wl.focusWindow(prevWindow);
+          } else if (agentCaps.x11) {
+            focusRestored = (await agentCall("x11_activate_window", { window_id: prevWindow }, 3_000))?.ok === true;
+          } else {
+            focusRestored = (await run("xdotool", ["windowactivate", prevWindow], { timeoutMs: 3_000 })).code === 0;
+          }
         } catch { /* best-effort */ }
       }
       return { launched: true, name: target, url: urlArg ?? null, activate: activate === true, ...(activate === true ? {} : { focus_restored: focusRestored }) };
     },
-    get_app_state: async ({ app_ref, window_id } = {}) => {
+    get_app_state: async ({ app_ref, window_id, detail, compact, interactive, query, role, root_path, root_window_index, max_elements, max_depth, timeout_ms, include_hidden } = {}) => {
       const name = appName(app_ref);
       if (window_id !== undefined) throw Object.assign(new ExecError("Linux app-state window_id selection is unavailable"), { code: "unsupported_selector" });
-      const t = await run("python3", ["-c", PYATSPI_WALK, name, "10", "500"], { timeoutMs: 45_000 }).then((r) =>
-        tryJson((r.stdout.trim().split("\n").pop() ?? ""), null));
+      if (root_window_index !== undefined && root_window_index !== 0) {
+        throw Object.assign(new ExecError("Linux accessibility paths start at the app root; window selectors are unavailable"), { code: "unsupported_selector" });
+      }
+      const walkOpts = {
+        ...(detail ? { detail } : {}),
+        ...(compact === true ? { compact: true } : {}),
+        ...(interactive === true ? { interactive: true } : {}),
+        ...(typeof query === "string" && query ? { query } : {}),
+        ...(typeof role === "string" && role ? { role } : {}),
+        ...(Array.isArray(root_path) && root_path.length ? { root_path } : {}),
+        ...(Number.isInteger(max_elements) ? { max_elements } : {}),
+        ...(Number.isInteger(max_depth) ? { max_depth } : {}),
+        ...(Number.isFinite(timeout_ms) ? { timeout_ms } : {}),
+        ...(include_hidden === true ? { include_hidden: true } : {}),
+      };
+      let t = null;
+      if (allowAgent) {
+        try { await probeSession(); } catch {}
+        if (agentCaps.pyatspi) {
+          const res = await agentCall("atspi_walk", { app_name: name, ...walkOpts }, 45_000);
+          if (res?.ok) t = res;
+          else if (res?.code === "element_stale") throw Object.assign(new ExecError("root_ref element is no longer present in the accessibility tree"), { code: "element_stale" });
+        }
+      }
+      if (!t) {
+        t = await run(pythonBin, ["-c", PYATSPI_WALK, name, JSON.stringify(walkOpts)], { timeoutMs: 45_000 }).then((r) =>
+          tryJson((r.stdout.trim().split("\n").pop() ?? ""), null));
+      }
       if (!t) throw new ExecError("AT-SPI walk failed — is python3-pyatspi installed and the desktop running an accessibility bus (AT_SPI_BUS)?");
+      if (t.code === "element_stale") throw Object.assign(new ExecError("root_ref element is no longer present in the accessibility tree"), { code: "element_stale" });
       if (!t.found) throw new ExecError("application not found or name is ambiguous in the AT-SPI tree — use a unique exact app_ref.name");
       return t;
     },
@@ -886,6 +1430,9 @@ except Exception as e:
       const appRef = Object.hasOwn(args, "app_ref") ? appName(args.app_ref) : null;
       const { region } = args;
       const outPath = recordingsOutputPath(args.path);
+      if (args.max_dimension !== undefined && (!Number.isInteger(args.max_dimension) || args.max_dimension < 256 || args.max_dimension > 8192)) {
+        throw Object.assign(new ExecError("max_dimension must be an integer between 256 and 8192"), { code: "bad_args" });
+      }
       await probeSession();
       const dir = recordingsDir();
       fs.mkdirSync(dir, { recursive: true });
@@ -909,10 +1456,26 @@ except Exception as e:
         windowInfo = { id: frame.win.id, title: frame.win.title, wm_class: frame.win.wm_class, pid: frame.win.pid };
         occludedBy = frame.occludedBy;
       }
-      await takeShot(file, shotRegion);
-      const origDims = pngSize(file);
       const effectiveMaxDim = args.max_dimension !== undefined ? args.max_dimension : (outPath ? undefined : defaultMaxDimension());
-      await scaleRaster(file, effectiveMaxDim, { optional: args.max_dimension === undefined });
+      let origDims = null;
+      let capturedByAgent = false;
+      if (session === "x11" && agentCaps.x11) {
+        outputPath(file);
+        const cap = await agentCall("x11_capture", {
+          ...(shotRegion ? { x: Math.round(shotRegion[0]), y: Math.round(shotRegion[1]), w: Math.round(shotRegion[2]), h: Math.round(shotRegion[3]) } : {}),
+          ...(effectiveMaxDim ? { max_dimension: effectiveMaxDim } : {}),
+          file,
+        }, 10_000);
+        if (cap?.ok && fs.existsSync(file)) {
+          capturedByAgent = true;
+          origDims = cap.orig_pixels ?? null;
+        }
+      }
+      if (!capturedByAgent) {
+        await takeShot(file, shotRegion);
+        origDims = pngSize(file);
+        await scaleRaster(file, effectiveMaxDim, { optional: args.max_dimension === undefined });
+      }
       const dims = pngSize(file);
       const points = shotRegion ? { x: shotRegion[0], y: shotRegion[1], w: shotRegion[2], h: shotRegion[3] } : origDims ? { x: 0, y: 0, w: origDims.w, h: origDims.h } : null;
       lastRaster = {
@@ -934,6 +1497,10 @@ except Exception as e:
       assertAppRootWindow(windowIndex, window_id);
       await probeSession();
       need("python3", "element resolution (AT-SPI)");
+      if (agentCaps.pyatspi) {
+        const res = await agentCall("atspi_resolve", { app_name: name, path: pathArr ?? [] }, 30_000);
+        if (res?.ok) return { found: res.found, reason: res.reason ?? null, element: res.element ?? null };
+      }
       const script = `import json, sys, pyatspi
 ${PYATSPI_APP}
 desktop = pyatspi.Registry.getDesktop(0)
@@ -948,7 +1515,7 @@ ok = True
 for k in target_path:
     found = None
     try:
-        if k < node.childCount:
+        if 0 <= k < node.childCount:
             found = node.getChildAtIndex(k)
     except Exception:
         found = None
@@ -966,7 +1533,7 @@ print(json.dumps({"found": True, "reason": None, "element": {
     "role": node.getRoleName() or None, "label": node.name or None,
     "position": {"x": ext.x, "y": ext.y} if ext else None,
     "size": {"w": ext.width, "h": ext.height} if ext else None}}))`;
-      const r = await run("python3", ["-c", script, name, JSON.stringify(pathArr ?? [])], { timeoutMs: 30_000 });
+      const r = await run(pythonBin, ["-c", script, name, JSON.stringify(pathArr ?? [])], { timeoutMs: 30_000 });
       const out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
       if (!out) throw new ExecError(`AT-SPI resolve failed: ${(r.stderr || r.stdout).slice(0, 250)}`, r);
       return out;
@@ -1001,25 +1568,61 @@ print(json.dumps({"found": True, "reason": None, "element": {
       lastRaster = child;
       return { ...child };
     },
-    left_click: ({ target, strategy }) => { assertNum(target.x, "x"); assertNum(target.y, "y"); assertEventStrategy(strategy); return inputChain(target.x, target.y, () => clickButton(1, 1)); },
-    double_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(1, 2)),
-    triple_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(1, 3)),
-    right_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(3, 1)),
-    middle_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(2, 1)),
-    mouse_move: ({ target }) => inputMove(target.x, target.y),
+    left_click: ({ target, strategy }) => { assertNum(target.x, "x"); assertNum(target.y, "y"); assertEventStrategy(strategy); return inputChain(target.x, target.y, () => clickButton(1, 1), { button: 1, clicks: 1 }); },
+    double_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(1, 2), { button: 1, clicks: 2 }),
+    triple_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(1, 3), { button: 1, clicks: 3 }),
+    right_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(3, 1), { button: 3, clicks: 1 }),
+    middle_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(2, 1), { button: 2, clicks: 1 }),
+    mouse_move: async ({ target }) => {
+      const nx = Math.round(assertNum(target.x, "x"));
+      const ny = Math.round(assertNum(target.y, "y"));
+      await probeSession();
+      if (allowCdp && session === "x11") {
+        const windows = await x11Windows();
+        const win = windows ? [...windows].reverse().find((w) => w.viewable && w.frame && nx >= w.frame.x && ny >= w.frame.y && nx < w.frame.x + w.frame.w && ny < w.frame.y + w.frame.h) : null;
+        if (win) {
+          const cdpRes = await tryLinuxChromiumPointer(win, [{ type: 5, x: nx, y: ny, button: 0 }]);
+          if (cdpRes) return { ...cdpRes, at: { x: nx, y: ny } };
+        }
+      }
+      await inputMove(nx, ny);
+      return { action_sent: true, at: { x: nx, y: ny } };
+    },
     left_click_drag: async ({ from_target: from, to }) => {
       requireInputOwner();
-      await assertPointerWindowReady(from.x, from.y);
-      await assertPointerWindowReady(to.x, to.y);
+      const fromWin = await assertPointerWindowReady(from.x, from.y);
+      const toWin = await assertPointerWindowReady(to.x, to.y);
+      if (allowCdp && fromWin && toWin && fromWin.id === toWin.id) {
+        const steps = [{ type: 5, x: from.x, y: from.y, button: 0 }, { type: 1, x: from.x, y: from.y, button: 0, clickState: 1 }];
+        const segs = isDemoPacing() ? 10 : 5;
+        for (let i = 1; i <= segs; i++) {
+          steps.push({ type: 6, x: from.x + ((to.x - from.x) * i) / segs, y: from.y + ((to.y - from.y) * i) / segs, button: 0 });
+        }
+        steps.push({ type: 2, x: to.x, y: to.y, button: 0, clickState: 1 });
+        const cdpRes = await tryLinuxChromiumPointer(fromWin, steps);
+        if (cdpRes) return { ...cdpRes, from, to };
+      }
       await inputMove(from.x, from.y);
       throwIfAborted();
       mouseHeld = true;
       try {
-        if (session === "x11") await xdotool(["mousedown", "1"]);
-        else await wl.mouseDown();
-        for (let i = 1; i <= 10; i++) {
-          await wait(20);
-          await inputMove(from.x + ((to.x - from.x) * i) / 10, from.y + ((to.y - from.y) * i) / 10);
+        if (session === "x11") {
+          if (agentCaps.xtest) {
+            const r = await agentCall("x11_button", { button: 1, down: true }, 5_000);
+            if (r?.ok) mouseHeldByAgent = true;
+            else await xdotool(["mousedown", "1"]);
+          } else {
+            await xdotool(["mousedown", "1"]);
+          }
+        } else {
+          await wl.mouseDown();
+        }
+        const fastBatched = currentStepPacing().batched && !isDemoPacing();
+        const stepsCount = isDemoPacing() ? 18 : fastBatched ? 5 : 10;
+        const stepDelay = isDemoPacing() ? 14 : fastBatched ? 6 : 20;
+        for (let i = 1; i <= stepsCount; i++) {
+          await wait(stepDelay);
+          await inputMove(from.x + ((to.x - from.x) * i) / stepsCount, from.y + ((to.y - from.y) * i) / stepsCount, { instant: true });
         }
       } finally { await releaseMouse(); }
       return { action_sent: true, from, to };
@@ -1033,8 +1636,17 @@ print(json.dumps({"found": True, "reason": None, "element": {
       throwIfAborted();
       mouseHeld = true;
       try {
-        if (session === "x11") await xdotool(["mousedown", "1"]);
-        else await wl.mouseDown();
+        if (session === "x11") {
+          if (agentCaps.xtest) {
+            const r = await agentCall("x11_button", { button: 1, down: true }, 5_000);
+            if (r?.ok) mouseHeldByAgent = true;
+            else await xdotool(["mousedown", "1"]);
+          } else {
+            await xdotool(["mousedown", "1"]);
+          }
+        } else {
+          await wl.mouseDown();
+        }
       } catch (err) { await releaseMouse(); throw err; }
       return { action_sent: true };
     },
@@ -1045,10 +1657,25 @@ print(json.dumps({"found": True, "reason": None, "element": {
     },
     scroll: async ({ target, direction = "down", amount = 3 }) => {
       await assertPointerWindowReady(target.x, target.y);
-      await inputMove(target.x, target.y);
+      const nx = Math.round(assertNum(target.x, "x"));
+      const ny = Math.round(assertNum(target.y, "y"));
+      if (session === "x11" && agentCaps.xtest) {
+        const fastBatched = currentStepPacing().batched && !isDemoPacing();
+        const res = await agentCall("x11_scroll", {
+          x: nx, y: ny, direction, amount: Math.max(1, Math.min(30, Number(amount) || 3)),
+          glide_ms: computeGlideMs(nx, ny),
+          delay_ms: isDemoPacing() ? 24 : fastBatched ? 8 : 20,
+        }, 15_000);
+        if (res?.ok) {
+          lastCursor = { x: nx, y: ny };
+          return { action_sent: true, direction, amount };
+        }
+      }
+      await inputMove(nx, ny);
       if (session === "x11") {
         const buttons = { down: 5, up: 4, right: 7, left: 6 };
-        await xdotool(["click", "--repeat", String(Math.max(1, Math.min(30, amount))), "--delay", "60", String(buttons[direction] ?? 5)]);
+        const delayMs = currentStepPacing().batched && !isDemoPacing() ? "15" : "60";
+        await xdotool(["click", "--repeat", String(Math.max(1, Math.min(30, amount))), "--delay", delayMs, String(buttons[direction] ?? 5)]);
         return { action_sent: true, direction, amount };
       }
       return wl.scroll({ direction, amount });
@@ -1056,19 +1683,26 @@ print(json.dumps({"found": True, "reason": None, "element": {
     type: async ({ text, target }) => {
       if (!text) return { action_sent: false, note: "empty text" };
       await probeSession();
-      await assertKeyboardReady({ target });
+      const { owner, activeWin } = await assertKeyboardReady({ target });
+      if (activeWin) {
+        const cdpRes = await tryLinuxChromiumType(activeWin, text);
+        if (cdpRes) {
+          lastTypedAt = Date.now();
+          return { ...cdpRes, chars: text.length };
+        }
+      }
       if (session === "x11") {
         if (/[^\x00-\x7f]/u.test(text)) {
           need("python3", "Unicode input on X11");
           need("xmodmap", "Unicode input on X11");
-          const owner = await keyboardOwner();
+          const kbOwner = owner ?? await keyboardOwner();
           const helper = fileURLToPath(new URL("./x11-unicode.py", import.meta.url));
           if (!fs.existsSync(helper)) throw Object.assign(new ExecError("Update Computer Use to send Unicode on X11."), { code: "app_upgrade_required" });
-          const nonAscii = [...String(text)].filter(ch => ch.codePointAt(0) > 127).length;
+          const nonAscii = [...String(text)].filter((ch) => ch.codePointAt(0) > 127).length;
           const timeoutMs = Math.min(120_000, 20_000 + text.length * 15 + nonAscii * 400);
-          const result = await run("python3", [helper], {
+          const result = await run(pythonBin, [helper], {
             ownerPipe: true, timeoutMs,
-            onSpawn: child => child.stdin.write(JSON.stringify({ text, window: owner.window }) + "\n"),
+            onSpawn: (child) => child.stdin.write(JSON.stringify({ text, window: kbOwner.window }) + "\n"),
           });
           const reply = tryJson(result.stdout.trim().split("\n").pop() ?? "", null);
           if (!reply?.ok || result.aborted || result.timedOut) {
@@ -1080,7 +1714,17 @@ print(json.dumps({"found": True, "reason": None, "element": {
           lastTypedAt = Date.now();
           return { action_sent: true, chars: text.length, strategy: "x11-keymap", verified: false, verification_required: "observation" };
         }
-        await xdotool(["type", "--delay", "12", "--", text]);
+        if (agentCaps.xtest) {
+          const demo = isDemoPacing();
+          const fast = currentStepPacing().batched && !demo;
+          const timeoutMs = Math.min(120_000, 10_000 + text.length * (demo ? 120 : 25));
+          const res = await agentCall("x11_type_ascii", { text, delay_ms: fast ? 1 : 6, demo_mode: demo }, timeoutMs);
+          if (res?.ok) {
+            lastTypedAt = Date.now();
+            return { action_sent: true, chars: text.length };
+          }
+        }
+        await xdotool(["type", "--delay", currentStepPacing().batched && !isDemoPacing() ? "2" : "12", "--", text]);
         lastTypedAt = Date.now();
         return { action_sent: true, chars: text.length };
       }
@@ -1098,9 +1742,24 @@ print(json.dumps({"found": True, "reason": None, "element": {
         // completion), so give the app a moment to settle first.
         if (/^(Return|KP_Enter)$/.test(k)) await settleAfterTyping();
         throwIfAborted();
-        heldKeys.add(k);
+        if (agentCaps.xtest) {
+          const fast = currentStepPacing().batched && !isDemoPacing();
+          heldKeys.set(k, "agent");
+          try {
+            const res = await agentCall("x11_key", { text: k, repeat: n, delay_ms: fast ? 12 : 35 }, 10_000 + n * 100);
+            if (res?.ok) {
+              heldKeys.delete(k);
+              return { action_sent: true, key: k };
+            }
+            heldKeys.delete(k);
+          } catch (err) {
+            await releaseKey(k);
+            throw err;
+          }
+        }
+        heldKeys.set(k, "xdotool");
         try {
-          await xdotool(["key", "--repeat", String(n), "--delay", "60", k]);
+          await xdotool(["key", "--repeat", String(n), "--delay", currentStepPacing().batched && !isDemoPacing() ? "20" : "60", k]);
           heldKeys.delete(k);
         } finally { await releaseKey(k); }
       } else await wl.key(text, { repeat: n });
@@ -1114,7 +1773,15 @@ print(json.dumps({"found": True, "reason": None, "element": {
       const d = Math.max(0.05, Math.min(30, Number(duration) || 1));
       if (session === "x11") {
         throwIfAborted();
-        heldKeys.add(k);
+        if (agentCaps.xtest) {
+          const res = await agentCall("x11_key", { text: k, down_only: true }, 5_000);
+          if (res?.ok) {
+            heldKeys.set(k, "agent");
+            try { await wait(d * 1000); } finally { await releaseKey(k); }
+            return { action_sent: true, key: k, heldSec: d };
+          }
+        }
+        heldKeys.set(k, "xdotool");
         try {
           await xdotool(["keydown", k]);
           await wait(d * 1000);
@@ -1151,7 +1818,7 @@ print(json.dumps({"found": True, "reason": None, "element": {
         after = numeric.currentValue
         if after != desired:
             raise RuntimeError("value_verification_failed")
-    print(json.dumps({"ok": True, "after": after}))`, String(value));
+    print(json.dumps({"ok": True, "after": after}))`, String(value), { op: "set_value", value: String(value) });
       if (!out.ok) throw new ExecError(`set_value failed: ${out.code}`);
       return { action_sent: true, strategy: "a11y", verified: true, after: out.after };
     },
@@ -1160,16 +1827,16 @@ print(json.dumps({"found": True, "reason": None, "element": {
         raise RuntimeError("element_not_focusable")
     if not found.queryComponent().grabFocus():
         raise RuntimeError("focus_refused")
-    print(json.dumps({"ok": True}))`);
+    print(json.dumps({"ok": True}))`, null, { op: "focus" });
       if (!out.ok) throw Object.assign(new ExecError(`focus failed: ${out.code}`), { code: "focus_failed", reason: out.code });
       // Focusing an element inside a background window does not make that
       // window active. Report it honestly: keystrokes would still go to the
       // active window, so type and key refuse with this target until it is.
       const owner = await keyboardOwner().catch(() => null);
-      const appName = target.app_ref?.name ?? "";
-      const windowActive = await ownerIsApp(owner, appName);
+      const targetApp = target.app_ref?.name ?? "";
+      const windowActive = await ownerIsApp(owner, targetApp);
       return { action_sent: true, strategy: "a11y", focused: true, window_active: windowActive,
-        ...(windowActive ? {} : { note: `the element is focused inside ${appName || "its app"}, but that window is not the active one, so keystrokes would go elsewhere` }) };
+        ...(windowActive ? {} : { note: `the element is focused inside ${targetApp || "its app"}, but that window is not the active one, so keystrokes would go elsewhere` }) };
     },
     get_value: async ({ target }) => {
       const out = await atspiResolve(target, `    result = {"ok": False, "code": "no_value_interface"}
@@ -1183,7 +1850,7 @@ print(json.dumps({"found": True, "reason": None, "element": {
             result = {"ok": True, "kind": "numeric", "value": numeric.currentValue}
         except Exception:
             pass
-    print(json.dumps(result))`);
+    print(json.dumps(result))`, null, { op: "get_value" });
       if (!out.ok) throw Object.assign(new ExecError(`get_value failed: ${out.code}`), { code: out.code === "no_value_interface" ? "no_value" : "get_value_failed" });
       return { strategy: "a11y", kind: out.kind, value: out.value, characters: out.characters ?? null, truncated: out.truncated ?? false };
     },
@@ -1212,7 +1879,7 @@ print(json.dumps({"found": True, "reason": None, "element": {
         if not selected:
             raise RuntimeError("selection_rejected")
         begin, end = text.getSelection(0)
-        print(json.dumps({"ok": True, "selected": {"start": begin, "end": end}, "text": text.getText(begin, end)[:500]}))`, range ? JSON.stringify(range) : "null");
+        print(json.dumps({"ok": True, "selected": {"start": begin, "end": end}, "text": text.getText(begin, end)[:500]}))`, range ? JSON.stringify(range) : "null", { op: "select_text", range });
       if (!out.ok) throw Object.assign(new ExecError(`select_text failed: ${out.code}`), { code: "select_text_failed", reason: out.code });
       return { action_sent: true, strategy: "a11y", ...(range ? { selected: out.selected, text: out.text } : { caret: out.caret, characters: out.characters }) };
     },
@@ -1220,9 +1887,16 @@ print(json.dumps({"found": True, "reason": None, "element": {
     focused_control: async () => {
       const owner = await keyboardOwner();
       if (!tools.pyatspi) return null; // without AT-SPI no control is recognized, as with an app that has none
-      const r = await run("python3", ["-c", PYATSPI_FOCUSED, owner.name, String(owner.pid > 0 ? owner.pid : 0)], { timeoutMs: 10_000 });
-      throwIfAborted();
-      const out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
+      let out = null;
+      if (agentCaps.pyatspi) {
+        const res = await agentCall("atspi_focused", { app_name: owner.name, pid: owner.pid > 0 ? owner.pid : 0 }, 10_000);
+        if (res?.ok) out = res;
+      }
+      if (!out) {
+        const r = await run(pythonBin, ["-c", PYATSPI_FOCUSED, owner.name, String(owner.pid > 0 ? owner.pid : 0)], { timeoutMs: 10_000 });
+        throwIfAborted();
+        out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
+      }
       if (!out) throw Object.assign(new ExecError(`could not read the focused control in ${owner.name} (the AT-SPI probe did not answer)`), { code: "focused_control_unknown" });
       return out.control ? { ...out.control, app: { name: owner.name, pid: owner.pid } } : null;
     },
@@ -1272,7 +1946,13 @@ print(json.dumps({"found": True, "reason": None, "element": {
       if (windows.length) {
         // A window close is the app's own quit: it can ask to save, which is
         // what keeps unsaved work safe.
-        for (const w of windows) await softRun("wmctrl", ["-i", "-c", w.id]);
+        for (const w of windows) {
+          if (agentCaps.x11) {
+            const r = await agentCall("x11_close_window", { window_id: w.id }, 3_000);
+            if (r?.ok) continue;
+          }
+          await softRun("wmctrl", ["-i", "-c", w.id]);
+        }
         method = "window_close";
       } else {
         try { process.kill(target, "SIGTERM"); } catch { /* already gone */ }
@@ -1298,7 +1978,7 @@ print(json.dumps({"found": True, "reason": None, "element": {
     else:
         a.doAction(names.index(match))
         print(json.dumps({"ok": True, "sent": True}))`;
-      const out = await atspiResolve(target, body, String(action));
+      const out = await atspiResolve(target, body, String(action), { op: "perform_action", action: String(action) });
       if (!out.ok) throw new ExecError(`perform_action failed: ${out.code}`);
       return { action_sent: true, strategy: "a11y", action };
     },
@@ -1324,6 +2004,8 @@ print(json.dumps({"found": True, "reason": None, "element": {
     cursor_position: async () => {
       await probeSession();
       if (session === "x11") {
+        const snap = await x11Snapshot();
+        if (snap?.cursor) return snap.cursor;
         const out = await xdotool(["getmouselocation"]);
         const m = /x:(-?\d+)\s+y:(-?\d+)/.exec(out);
         if (!m) throw new ExecError(`could not parse xdotool getmouselocation output: ${out}`);
@@ -1333,14 +2015,16 @@ print(json.dumps({"found": True, "reason": None, "element": {
     },
     // Session-owned recording: the ffmpeg child belongs to this server. It is
     // stopped by recording_stop, by session close, and by process exit.
-    recordingStart: async ({ fps = 15, durationSec, region, app_ref } = {}) => {
+    recordingStart: async ({ fps, durationSec, region, app_ref } = {}) => {
       if (app_ref !== undefined) appName(app_ref);
       await probeSession();
       if (session !== "x11") throw Object.assign(new ExecError("Linux screen recording needs an X11 session in this build"), { code: "owned_recording_unavailable" });
       need("ffmpeg", "screen recording");
       if (region && app_ref) throw Object.assign(new ExecError("choose app_ref or region, not both"), { code: "bad_args" });
       if (durationSec != null && !(Number(durationSec) > 0)) throw Object.assign(new ExecError("durationSec must be positive"), { code: "bad_args" });
-      const rate = Math.max(1, Math.min(60, Math.round(Number(fps) || 15)));
+      const demo = effectiveDemoMode();
+      const defaultFps = demo ? 30 : 15;
+      const rate = Math.max(1, Math.min(60, Math.round(Number(fps) || defaultFps)));
       let rect;
       let windowInfo = null;
       let occludedBy = null;
@@ -1360,40 +2044,50 @@ print(json.dumps({"found": True, "reason": None, "element": {
       fs.mkdirSync(dir, { recursive: true });
       const file = path.join(dir, `rec-${id}.mp4`);
       const display = process.env.DISPLAY;
-      const args = x11GrabArgs({ display, rect, fps: rate, file, durationSec: durationSec == null ? null : Math.ceil(Number(durationSec)) });
+      const args = x11GrabArgs({ display, rect, fps: rate, file, durationSec: durationSec == null ? null : Math.ceil(Number(durationSec)), demoMode: demo });
       const child = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
-      const entry = { id, child, file, rect, fps: rate, startedAt: new Date().toISOString(), stderr: "" };
+      const startedAtMs = Date.now();
+      const entry = { id, child, file, rect, fps: rate, startedAt: new Date(startedAtMs).toISOString(), startedAtMs, stderr: "" };
       child.stdin.on("error", () => {});
       child.stderr.on("data", (chunk) => { entry.stderr = (entry.stderr + chunk).slice(-4000); });
       const killOnExit = () => { try { if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL"); } catch { /* gone */ } };
       process.once("exit", killOnExit);
-      child.once("close", () => process.off("exit", killOnExit));
+      child.once("close", () => {
+        process.off("exit", killOnExit);
+        noteRecordingActive(id, false);
+      });
       recordings.set(id, entry);
+      noteRecordingActive(id, true);
       try {
         await wait(500);
       } catch (err) {
+        noteRecordingActive(id, false);
         await stopRecording(entry, 2_000);
         recordings.delete(id);
         throw err;
       }
       if (child.exitCode != null || child.signalCode != null) {
+        noteRecordingActive(id, false);
         recordings.delete(id);
         throw Object.assign(new ExecError(`ffmpeg could not start the recording: ${entry.stderr.trim().slice(-300) || `exit ${child.exitCode}`}`), { code: "recording_failed" });
       }
       return {
-        id, pid: child.pid, file, display, region: rect, durationSec: durationSec ?? null, fps: rate, mode: "x11grab", startedAt: entry.startedAt,
+        id, pid: child.pid, file, display, region: rect, durationSec: durationSec ?? null, fps: rate, mode: "x11grab", startedAt: entry.startedAt, demo_mode: demo,
         ...(windowInfo ? { window: windowInfo, occluded_by: occludedBy, note: "Recording the app's window frame as it was at start; it does not follow moves or resizes." } : {}),
       };
     },
     recordingStop: async ({ id }) => {
       const entry = recordings.get(id);
       if (!entry) throw new ExecError(`unknown or already-finished recording "${id}"`);
+      noteRecordingActive(id, false);
       const result = await stopRecording(entry, 20_000);
       recordings.delete(id);
       if (result.code !== 0) throw Object.assign(new ExecError(`ffmpeg exited ${result.code}: ${result.error.slice(-300) || "partial file retained"}`), { code: "recording_failed", file: entry.file });
       const bytes = fs.existsSync(entry.file) ? fs.statSync(entry.file).size : 0;
       if (!bytes) throw new ExecError("the recorder produced no video");
-      return { id, file: entry.file, bytes, mode: "x11grab", startedAt: entry.startedAt, stoppedAt: new Date().toISOString() };
+      const stoppedAtMs = Date.now();
+      const durationSec = Number(((stoppedAtMs - entry.startedAtMs) / 1000).toFixed(3));
+      return { id, file: entry.file, bytes, durationSec, mode: "x11grab", startedAt: entry.startedAt, stoppedAt: new Date(stoppedAtMs).toISOString() };
     },
     recordingStatus: ({ id }) => {
       const entry = recordings.get(id);
@@ -1412,6 +2106,20 @@ print(json.dumps({"found": True, "reason": None, "element": {
       return { dir, recordings: out, running: [...recordings.keys()] };
     },
   };
+
+  const api = { platform: "linux" };
+  for (const [key, value] of Object.entries(rawApi)) {
+    if (key === "platform") continue;
+    if (typeof value !== "function") {
+      api[key] = value;
+      continue;
+    }
+    api[key] = (args, ...rest) => {
+      const { pacing, cleanArgs } = pacingFromArgs(args);
+      if (!pacing) return value(cleanArgs, ...rest);
+      return withStepPacing(pacing, () => value(cleanArgs, ...rest));
+    };
+  }
   return api;
 
   /** Process state from /proc: state letter and parent pid, or null when the process is gone. */
@@ -1460,6 +2168,12 @@ print(json.dumps({"found": True, "reason": None, "element": {
   }
 
   async function displayRect() {
+    if (agentCaps.x11) {
+      const snap = await x11Snapshot();
+      if (snap?.display_size?.w > 0 && snap?.display_size?.h > 0) {
+        return [0, 0, snap.display_size.w, snap.display_size.h];
+      }
+    }
     const out = (await xdotool(["getdisplaygeometry"])).trim().split(/\s+/).map(Number);
     if (out.length !== 2 || out.some((n) => !Number.isFinite(n) || n <= 0)) throw new ExecError("could not read the display size for recording");
     return [0, 0, out[0], out[1]];
@@ -1479,19 +2193,52 @@ print(json.dumps({"found": True, "reason": None, "element": {
     });
   }
 
-  async function inputChain(x, y, act) {
-    await assertPointerWindowReady(x, y);
-    await inputMove(x, y);
+  async function inputChain(x, y, act, { button = 1, clicks = 1 } = {}) {
+    const win = await assertPointerWindowReady(x, y);
+    if (win) {
+      const cdpRes = await tryLinuxChromiumPointer(win, clickStepsForCdp(x, y, button, clicks));
+      if (cdpRes) return { ...cdpRes, at: { x: Number(x), y: Number(y) } };
+    }
+    const nx = Math.round(assertNum(x, "x"));
+    const ny = Math.round(assertNum(y, "y"));
+    if (session === "x11" && agentCaps.xtest) {
+      const demo = isDemoPacing();
+      const fast = currentStepPacing().batched && !demo;
+      const res = await agentCall("x11_click", {
+        x: nx, y: ny, button, clicks,
+        glide_ms: computeGlideMs(nx, ny),
+        dwell_ms: demo ? 65 : 0,
+        repeat_delay_ms: fast ? 35 : 70,
+      }, 15_000);
+      if (res?.ok) {
+        lastCursor = { x: nx, y: ny };
+        lastClickAt = Date.now();
+        return { action_sent: true, at: { x: Number(x), y: Number(y) } };
+      }
+    }
+    await inputMove(nx, ny);
     await act();
+    lastClickAt = Date.now();
     return { action_sent: true, at: { x: Number(x), y: Number(y) } };
   }
 
-  async function inputMove(x, y) {
+  async function inputMove(x, y, { instant = false } = {}) {
     await probeSession();
     const nx = Math.round(assertNum(x, "x"));
     const ny = Math.round(assertNum(y, "y"));
-    if (session === "x11") await xdotool(["mousemove", "--sync", String(nx), String(ny)]);
-    else await wl.move(nx, ny);
+    if (session === "x11") {
+      if (agentCaps.x11) {
+        const res = await agentCall("x11_pointer_move", { x: nx, y: ny, glide_ms: instant ? 0 : computeGlideMs(nx, ny) }, 10_000);
+        if (res?.ok) {
+          lastCursor = { x: nx, y: ny };
+          return;
+        }
+      }
+      await xdotool(["mousemove", "--sync", String(nx), String(ny)]);
+      lastCursor = { x: nx, y: ny };
+    } else {
+      await wl.move(nx, ny);
+    }
   }
 }
 
