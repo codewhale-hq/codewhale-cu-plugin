@@ -1,6 +1,13 @@
 import { Worker, MessageChannel } from "node:worker_threads";
 import { currentSignal, throwIfAborted, wait, withSignal } from "./exec.mjs";
-import { pollCheck, pollFindFields, validateCheckSpec, validateFindSelector } from "./batch-engine.mjs";
+import {
+  lookupCachedTargetMeta,
+  pollCheck,
+  pollFindFields,
+  STALE_RECOVERY_TIMEOUT_MS,
+  validateCheckSpec,
+  validateFindSelector,
+} from "./batch-engine.mjs";
 
 export const MAX_SCRIPT_BYTES = 65_536;
 export const DEFAULT_SCRIPT_TIMEOUT_MS = 30_000;
@@ -8,11 +15,41 @@ export const MAX_SCRIPT_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_CALLS = 100;
 export const MAX_SCRIPT_CALLS = 500;
 const MAX_LOG_LINES = 100;
+const MAX_TRACE_ENTRIES = 50;
 
 const WORKER_URL = new URL("./script-worker.mjs", import.meta.url);
 const DISALLOWED_SCRIPT_TOOLS = new Set([
-  "run_script", "trajectory_replay", "ui_live_frame", "ui_control",
+  "run_script", "trajectory_replay", "ui_live_frame", "ui_control", "kill_app",
 ]);
+
+function summarizeTargetForTrace(toolName, args) {
+  if (!args || typeof args !== "object") return undefined;
+  const t = args.target;
+  if (typeof t === "string") return t.slice(0, 80);
+  if (t && typeof t === "object" && !Array.isArray(t)) {
+    if (t.type === "coordinate" && Number.isFinite(t.x) && Number.isFinite(t.y)) return `(${t.x},${t.y})`;
+    if (t.state_id && Number.isSafeInteger(t.index)) return `${t.state_id}:${t.index}`;
+  }
+  if (toolName === "open_application") {
+    const label = args.name ?? args.bundle_id ?? (args.pid != null ? `pid:${args.pid}` : null);
+    if (label) return String(label).slice(0, 80);
+  }
+  if (toolName === "invoke_menu" && Array.isArray(args.path)) {
+    return args.path.map((p) => String(p)).join(" > ").slice(0, 80);
+  }
+  return undefined;
+}
+
+function summarizeFindForTrace(selector, matched) {
+  if (matched) {
+    const label = matched.label ? ` "${String(matched.label).slice(0, 60)}"` : "";
+    return `[${matched.index}] ${matched.role ?? "Element"}${label}`;
+  }
+  const parts = [];
+  if (selector?.role) parts.push(`role=${selector.role}`);
+  if (selector?.query ?? selector?.name) parts.push(`query="${String(selector.query ?? selector.name).slice(0, 40)}"`);
+  return parts.length ? parts.join(" ") : undefined;
+}
 
 export function isRunScriptDisabled(env = process.env) {
   return String(env.CODEWHALE_CU_DISABLE_RUN_SCRIPT ?? "").trim() === "1";
@@ -74,6 +111,14 @@ export async function executeRunScript(computer, args, switched, ctx) {
   const { port1, port2 } = new MessageChannel();
 
   const logs = [];
+  const trace = [];
+  let traceSeq = 0;
+  let traceTruncated = false;
+  const pushTrace = (entry) => {
+    traceSeq += 1;
+    if (trace.length < MAX_TRACE_ENTRIES) trace.push({ step: traceSeq, ...entry });
+    else traceTruncated = true;
+  };
   const activeRecordingIds = new Set();
   let callCount = 0;
   let actionSent = false;
@@ -155,45 +200,64 @@ export async function executeRunScript(computer, args, switched, ctx) {
         }
 
         if (msg.op === "sleep") {
+          const t0 = Date.now();
           const reqMs = Math.max(0, Math.min(30_000, Number(msg.payload?.ms) || 0));
           const remaining = Math.max(0, deadline - Date.now());
           const clamped = Math.min(reqMs, remaining);
           try {
             if (clamped > 0) await wait(clamped);
+            pushTrace({ tool: "sleep", ok: true, elapsed_ms: Date.now() - t0 });
             postReply({ id: msg.id, ok: true, value: { slept_ms: clamped } });
           } catch (err) {
-            postReply({ id: msg.id, ok: false, error: { code: err?.code ?? "cancelled", message: String(err?.message ?? err) } });
+            const errCode = err?.code ?? "cancelled";
+            pushTrace({ tool: "sleep", ok: false, elapsed_ms: Date.now() - t0, error_code: errCode });
+            postReply({ id: msg.id, ok: false, error: { code: errCode, message: String(err?.message ?? err) } });
           }
           return;
         }
 
         if (msg.op === "find") {
+          const t0 = Date.now();
           if (callCount >= maxCalls) {
+            pushTrace({ tool: "find", ok: false, elapsed_ms: 0, error_code: "max_calls_exceeded" });
             postReply({ id: msg.id, ok: false, error: { code: "max_calls_exceeded", message: `run_script exceeded max_calls (${maxCalls})` } });
             return;
           }
           callCount += 1;
+          const rawPayload = msg.payload && typeof msg.payload === "object" && !Array.isArray(msg.payload) ? msg.payload : {};
+          const { toolName: findToolName, ...rawSelector } = rawPayload;
           try {
             if (GRANT && !GRANT.has("get_app_state")) {
               throw new ServerError("not_granted", `"get_app_state" is outside this session's capability grant`);
             }
-            const selector = validateFindSelector(msg.payload ?? {}, "cu.find", computer, validateToolArgs, ServerError);
+            const selector = validateFindSelector(rawSelector, "cu.find", computer, validateToolArgs, ServerError);
             const found = await pollFindFields({ target: selector }, {
               computer, callTool, filterElements, appStates, fail, deadline,
+              toolName: typeof findToolName === "string" ? findToolName : null,
             });
             if (found.ok) {
+              const targetSummary = summarizeFindForTrace(selector, found.matchedElements.target);
+              pushTrace({ tool: "find", ok: true, elapsed_ms: Date.now() - t0, ...(targetSummary ? { target: targetSummary } : {}) });
               postReply({ id: msg.id, ok: true, value: found.matchedElements.target });
             } else {
+              const errCode = found.body?.error?.code ?? "element_not_found";
+              const targetSummary = summarizeFindForTrace(selector, null);
+              pushTrace({ tool: "find", ok: false, elapsed_ms: Date.now() - t0, ...(targetSummary ? { target: targetSummary } : {}), error_code: errCode });
               postReply({ id: msg.id, ok: false, error: found.body?.error ?? { code: "element_not_found", message: "element not found" } });
             }
           } catch (err) {
-            postReply({ id: msg.id, ok: false, error: { code: err?.code ?? "find_failed", message: String(err?.message ?? err) } });
+            const errCode = err?.code ?? "find_failed";
+            const targetSummary = summarizeFindForTrace(rawSelector, null);
+            pushTrace({ tool: "find", ok: false, elapsed_ms: Date.now() - t0, ...(targetSummary ? { target: targetSummary } : {}), error_code: errCode });
+            postReply({ id: msg.id, ok: false, error: { code: errCode, message: String(err?.message ?? err) } });
           }
           return;
         }
 
         if (msg.op === "waitFor") {
+          const t0 = Date.now();
           if (callCount >= maxCalls) {
+            pushTrace({ tool: "waitFor", ok: false, elapsed_ms: 0, error_code: "max_calls_exceeded" });
             postReply({ id: msg.id, ok: false, error: { code: "max_calls_exceeded", message: `run_script exceeded max_calls (${maxCalls})` } });
             return;
           }
@@ -204,26 +268,35 @@ export async function executeRunScript(computer, args, switched, ctx) {
             }
             const check = validateCheckSpec(msg.payload ?? {}, "cu.waitFor", computer, validateToolArgs, ServerError);
             const res = await pollCheck(check, { computer, callTool, deadline, phase: "wait_for" });
+            const targetSummary = summarizeFindForTrace(check, null);
             if (res.ok) {
+              pushTrace({ tool: "waitFor", ok: true, elapsed_ms: Date.now() - t0, ...(targetSummary ? { target: targetSummary } : {}) });
               postReply({ id: msg.id, ok: true, value: res });
             } else {
-              postReply({ id: msg.id, ok: false, error: { code: res.code ?? "condition_not_met", message: res.message } });
+              const errCode = res.code ?? "condition_not_met";
+              pushTrace({ tool: "waitFor", ok: false, elapsed_ms: Date.now() - t0, ...(targetSummary ? { target: targetSummary } : {}), error_code: errCode });
+              postReply({ id: msg.id, ok: false, error: { code: errCode, message: res.message } });
             }
           } catch (err) {
-            postReply({ id: msg.id, ok: false, error: { code: err?.code ?? "wait_failed", message: String(err?.message ?? err) } });
+            const errCode = err?.code ?? "wait_failed";
+            pushTrace({ tool: "waitFor", ok: false, elapsed_ms: Date.now() - t0, error_code: errCode });
+            postReply({ id: msg.id, ok: false, error: { code: errCode, message: String(err?.message ?? err) } });
           }
           return;
         }
 
         if (msg.op === "call") {
+          const t0 = Date.now();
+          const toolName = String(msg.payload?.tool ?? "");
           if (callCount >= maxCalls) {
+            pushTrace({ tool: toolName || "call", ok: false, elapsed_ms: 0, error_code: "max_calls_exceeded" });
             postReply({ id: msg.id, ok: false, error: { code: "max_calls_exceeded", message: `run_script exceeded max_calls (${maxCalls})` } });
             return;
           }
-          const toolName = String(msg.payload?.tool ?? "");
           const toolArgs = msg.payload?.args && typeof msg.payload.args === "object" && !Array.isArray(msg.payload.args)
             ? { ...msg.payload.args }
             : {};
+          const targetSummary = summarizeTargetForTrace(toolName, toolArgs);
           try {
             throwIfAborted();
             if (!TOOL_NAMES.has(toolName)) throw new ServerError("unknown_tool", `unknown tool "${toolName}"`);
@@ -243,14 +316,39 @@ export async function executeRunScript(computer, args, switched, ctx) {
             if (isStrict() && needsUserDecision(toolName, toolArgs)) {
               throw new ServerError("consent_needs_user", `${toolName} needs the user's own approval as its own call, not inside run_script`);
             }
+            const cachedMeta = lookupCachedTargetMeta(toolArgs.target, computer.id, appStates);
             callCount += 1;
             const dispatchArgs = {
               ...toolArgs,
               computer: computer.id,
               ...(toolArgs.post_action_wait === undefined ? { _step_pacing: "batched" } : {}),
             };
-            const res = await callTool({ name: toolName, arguments: dispatchArgs });
-            const body = JSON.parse(res.content[0].text);
+            let res = await callTool({ name: toolName, arguments: dispatchArgs });
+            let body = JSON.parse(res.content[0].text);
+            if ((res.isError || body?.ok === false)
+              && body?.error?.code === "element_stale"
+              && body.action_sent !== true
+              && body.outcome_unknown !== true
+              && cachedMeta
+              && (!GRANT || GRANT.has("get_app_state"))
+              && callCount < maxCalls) {
+              const recovered = await pollFindFields({
+                target: {
+                  role: cachedMeta.role,
+                  query: cachedMeta.label,
+                  exact: true,
+                  ...(cachedMeta.app_ref ? { app_ref: cachedMeta.app_ref } : {}),
+                  ...(cachedMeta.window_id !== undefined ? { window_id: cachedMeta.window_id } : {}),
+                  timeout_ms: STALE_RECOVERY_TIMEOUT_MS,
+                },
+              }, { computer, callTool, filterElements, appStates, fail, deadline, toolName: resolved.name });
+              if (recovered.ok && recovered.resolvedTargets?.target) {
+                callCount += 1;
+                res = await callTool({ name: toolName, arguments: { ...dispatchArgs, target: recovered.resolvedTargets.target } });
+                body = JSON.parse(res.content[0].text);
+                if (!res.isError && body?.ok !== false) body.stale_ref_recovered = true;
+              }
+            }
             if (body?.action_sent === true) actionSent = true;
             if (body?.outcome_unknown === true) outcomeUnknown = true;
             if (resolved.name === "recording_start" && !res.isError && body?.ok !== false && body?.id) {
@@ -259,12 +357,17 @@ export async function executeRunScript(computer, args, switched, ctx) {
               activeRecordingIds.delete(resolved.args.id);
             }
             if (res.isError || body?.ok === false) {
+              const errCode = body?.error?.code ?? "tool_error";
+              pushTrace({ tool: toolName, ok: false, elapsed_ms: Date.now() - t0, ...(targetSummary ? { target: targetSummary } : {}), error_code: errCode });
               postReply({ id: msg.id, ok: false, error: body?.error ?? { code: "tool_error", message: `${toolName} failed` } });
             } else {
+              pushTrace({ tool: toolName, ok: true, elapsed_ms: Date.now() - t0, ...(targetSummary ? { target: targetSummary } : {}) });
               postReply({ id: msg.id, ok: true, value: body });
             }
           } catch (err) {
-            postReply({ id: msg.id, ok: false, error: { code: err?.code ?? "tool_error", message: String(err?.message ?? err) } });
+            const errCode = err?.code ?? "tool_error";
+            pushTrace({ tool: toolName || "call", ok: false, elapsed_ms: Date.now() - t0, ...(targetSummary ? { target: targetSummary } : {}), error_code: errCode });
+            postReply({ id: msg.id, ok: false, error: { code: errCode, message: String(err?.message ?? err) } });
           }
         }
       });
@@ -284,6 +387,8 @@ export async function executeRunScript(computer, args, switched, ctx) {
             elapsed_ms: elapsedMs,
             action_sent: actionSent,
             outcome_unknown: outcomeUnknown,
+            trace,
+            ...(traceTruncated ? { trace_truncated: true } : {}),
             ...(logs.length ? { logs } : {}),
           })),
         }],
@@ -299,6 +404,8 @@ export async function executeRunScript(computer, args, switched, ctx) {
           elapsed_ms: elapsedMs,
           action_sent: actionSent,
           outcome_unknown: outcomeUnknown,
+          trace,
+          ...(traceTruncated ? { trace_truncated: true } : {}),
           ...(logs.length ? { logs } : {}),
         })),
       }],

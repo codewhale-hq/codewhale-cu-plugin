@@ -17,7 +17,7 @@ import { isStrict } from "../approval-mode.mjs";
 import { effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion, effectiveUnbranded, effectiveDemoMode } from "../settings.mjs";
 import * as consent from "../consent.mjs";
 import { createBrowser } from "../browser-cdp.mjs";
-import { chromiumPointer, clearCdpPool } from "./darwin-chromium.mjs";
+import { chromiumPointer, clearCdpPool, hasCachedNegativeEndpoint } from "./darwin-chromium.mjs";
 import { liveMarker, isPromptProcess } from "../native-prompt.mjs";
 import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
 import { withStepPacing, pacingFromArgs, resolveReportMs, resolveGlideCapMs, shouldPaceDemo, noteRecordingActive } from "../step-pacing.mjs";
@@ -389,7 +389,7 @@ export function create({ exec }) {
       && x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h);
   }
   const awakeSeconds = displayAwakeSeconds();
-  const settleMs = Math.max(0, Number(process.env.CODEWHALE_CU_SETTLE_MS ?? 300) || 0);
+  const settleMs = Math.max(0, Number(process.env.CODEWHALE_CU_SETTLE_MS ?? 80) || 0);
   const containerMode = () => effectiveContainerMode();
   const currentYieldArgs = (foreground = false) => ({
     yield_gap_ms: process.env.CODEWHALE_CU_YIELD_GAP_MS !== undefined ? Number(process.env.CODEWHALE_CU_YIELD_GAP_MS) : (isStrict() || foreground ? 450 : 0),
@@ -1396,12 +1396,13 @@ export function create({ exec }) {
     }
   }
 
-  async function runChromiumPointer(steps, binding, caps, { autoBound = null, context: prefetchedContext = null } = {}) {
+  async function runChromiumPointer(steps, binding, caps, { autoBound = null, context: prefetchedContext = null, cacheNegative = false } = {}) {
     const link = await agent();
     if (!link) throw Object.assign(new ExecError("Chromium pointer control needs the resident native guard; update the helper and plugin together."), { code: "app_upgrade_required" });
     const armed = await link.request(state.foregroundInput ? "intent" : "arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds });
     if (!armed?.ok) throw new ExecError("The resident guard could not prepare the Chromium gesture");
     let lease;
+    let dispatched = false;
     try {
       let prepared;
       let validate;
@@ -1428,20 +1429,24 @@ export function create({ exec }) {
       const res = await chromiumPointer(prepared, steps, {
         run: runL,
         demoMode: paceDemo,
+        extra: cacheNegative ? { cacheNegative: true } : { bypassNegative: true },
         onReady: async () => {
-          if (paceDemo) await demoBeat();
           const ap = await buildAgentPointer("bg_pointer", { steps });
           if (ap) await native("agent_cursor", ap, ap.demo_mode ? { demo_mode: true } : {}).catch(() => {});
         },
         validate,
       });
+      dispatched = true;
       if (useDemo) noteDemoActionDone();
       return { ...res, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
+    } catch (err) {
+      if (err?.inputMayHaveBeenSent) dispatched = true;
+      throw err;
     } finally {
       try { await lease?.release(); }
       finally {
         if (!state.foregroundInput) {
-          const reportMs = resolveReportMs(settleMs);
+          const reportMs = dispatched ? resolveReportMs(settleMs) : 0;
           const settled = await link.request("settle", { action: armed.action, report_ms: reportMs }, reportMs + 2000);
           callChanges.getStore()?.push(windowChanges(armed, settled));
         }
@@ -1451,6 +1456,7 @@ export function create({ exec }) {
 
   async function tryChromiumDemoClick(button, x, y, clicks, binding, autoBound = null) {
     if (!demoHumanize() || !state.inputApp?.pid || state.nonChromiumPids.has(state.inputApp.pid)) return null;
+    if (hasCachedNegativeEndpoint(state.inputApp.pid, runL)) return null;
     const caps = await native("input_capabilities");
     const link = await agent();
     if (!link) return null;
@@ -1470,7 +1476,7 @@ export function create({ exec }) {
     }
     if (!context?.web) return null;
     try {
-      const res = await runChromiumPointer(steps, binding, caps, { autoBound, context });
+      const res = await runChromiumPointer(steps, binding, caps, { autoBound, context, cacheNegative: true });
       return { ...res, at: { x, y }, button, clicks };
     } catch (err) {
       if (!err?.inputMayHaveBeenSent && err?.code === "chromium_pointer_unavailable") return null;
@@ -1524,7 +1530,7 @@ export function create({ exec }) {
         noteDemoActionDone();
         return res;
       }
-      if (paceDemo) await demoBeat();
+      if (paceDemo && steps.some((s) => Array.isArray(s?.scroll))) await demoBeat();
       const r = await native("bg_pointer", { steps, ...extra, ...binding }, paceDemo ? { demo_mode: true } : {});
       if (useDemo) noteDemoActionDone();
       return { action_sent: true, strategy: r.strategy ?? "pid-routed", input_scope: "application-window", pointer_moved: false,
@@ -1579,7 +1585,6 @@ export function create({ exec }) {
         if (button === "right") await requireBackgroundActions();
         let hit = null;
         try {
-          if (demoActive()) await demoBeat();
           hit = await native("hit_test", { x, y, perform: true, ...binding, ...(button === "right" ? { operation: "context" } : {}) });
         } catch (error) {
           if (strategy !== "a11y" && canForegroundFallback() && isRecoverableBackgroundError(error)) {
@@ -1605,7 +1610,7 @@ export function create({ exec }) {
         throw new ExecError(`strategy "a11y" is only available for a left single click on this backend; ${mouseName(button)} x${clicks} has no accessibility equivalent`);
       }
       const r = await windowPointer(clickSteps(button, x, y, clicks),
-        a11yReason === "web_popup_requires_real_click" ? { menu_poll_ms: 6000 } : {}, binding);
+        a11yReason === "web_popup_requires_real_click" ? { menu_poll_ms: 1500 } : {}, binding);
       return { ...r, at: { x, y }, button, clicks, ...(autoBound && !r.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), ...(a11yReason ? { a11y_reason: a11yReason } : {}) };
     } catch (error) {
       if (autoBound) await withSignal(null, () => rollbackBinding());
@@ -2369,7 +2374,6 @@ export function create({ exec }) {
             return { ...cdpClick, element: { role: target.role, label: target.label ?? null } };
           }
         }
-        if (demoActive()) await demoBeat();
         const receipt = await native(semantic ? "click_element" : "perform_action", { target: cursorTarget, action: "AXPress" });
         if (!receipt?.action_sent) throw new ExecError("element press was not acknowledged");
         if (demoActive()) noteDemoActionDone();
@@ -2405,7 +2409,6 @@ export function create({ exec }) {
         if (demoActive()) {
           const pt = await demoPointForElement(target);
           if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
-          await demoBeat();
         }
         const res = await native("click_element", { target: cursorTarget, context: true });
         if (demoActive()) noteDemoActionDone();
@@ -2731,7 +2734,6 @@ export function create({ exec }) {
       if (demoActive()) {
         const pt = await demoPointForElement(bound);
         if (pt) cursorTarget = { ...bound, x: pt.x, y: pt.y };
-        await demoBeat();
       }
       const res = await native("focus_element", { target: cursorTarget });
       if (demoActive()) noteDemoActionDone();

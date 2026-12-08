@@ -23,22 +23,31 @@ const AX_FLAGS = [
   "-framework", "ImageIO",
 ];
 
-test("darwin-accessibility.m declares 10-attr AXChildren batch, messaging timeout, lazy actions, collapsed pruning, TitleUIElement fallback, and immediate detached settle", () => {
+test("darwin-accessibility.m declares 12-attr AXChildren/AXIdentifier/AXHelp batch, messaging timeout, lazy actions, collapsed pruning, TitleUIElement/AXHelp fallback, cuInvokeMenu available items, and immediate detached settle", () => {
   const src = fs.readFileSync(AX_SRC, "utf8");
-  assert.match(src, /@"AXRole",@"AXSubrole",@"AXValue",@"AXEnabled",@"AXFocused",@"AXTitle",@"AXDescription",@"AXPosition",@"AXSize",@"AXChildren"/);
+  assert.match(src, /@"AXRole",@"AXSubrole",@"AXValue",@"AXEnabled",@"AXFocused",@"AXTitle",@"AXDescription",@"AXPosition",@"AXSize",@"AXChildren",@"AXIdentifier",@"AXHelp"/);
+  assert.match(src, /arr\.count\s*==\s*12/);
   assert.match(src, /AXUIElementSetMessagingTimeout\(app,\s*1\.5f\)/);
   assert.match(src, /cuTitleUIElementAttrNames/);
   assert.match(src, /cuIsPassiveWrapperMeta/);
+  assert.match(src, /@\[@"label",\s*@"title",\s*@"description",\s*@"help"\]/);
+  assert.match(src, /d\[@"identifier"\]\s*=\s*ident/);
+  assert.match(src, /d\[@"help"\]\s*=\s*help/);
+  assert.match(src, /d\[@"label"\]\s*=\s*d\[@"help"\]/);
   assert.match(src, /cuIsCollapsedNode/);
   const passivePos = src.indexOf("BOOL earlyPassive = lazyActions && cuIsPassiveWrapperMeta");
   const actionPos = src.indexOf("AXUIElementCopyActionNames(el,&actions)");
   assert.ok(passivePos > 0 && actionPos > passivePos, "passive check must precede AXUIElementCopyActionNames");
+  assert.match(src, /cuMenuAvailableLabels/);
+  assert.match(src, /cuMenuNotFoundReason/);
+  assert.match(src, /menu_item_not_found: %@ under %@; available: %@; use the exact observed title/);
+  assert.match(src, /inspect_menu_items/);
   assert.match(src, /result\[@"deferred"\]\s*=\s*@YES/);
   const settleSlice = src.slice(src.indexOf("static void cuAgentSettle("), src.indexOf("static void cuAgentWait("));
   assert.match(settleSlice, /cuWatchStart\(/);
 });
 
-test("native macOS AX engine compiles cleanly and enforces 10-attr batch, lazy actions, adaptive budgets/deadline, collapsed pruning, TitleUIElement fallback, and 0ms deferred settle", { skip: process.platform !== "darwin" }, async (t) => {
+test("native macOS AX engine compiles cleanly and enforces 12-attr batch, AXIdentifier/AXHelp, lazy actions, adaptive budgets/deadline, collapsed pruning, TitleUIElement/AXHelp fallback, cuInvokeMenu available items, and 0ms deferred settle", { skip: process.platform !== "darwin" }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-ax-turbo-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -101,8 +110,10 @@ test("native macOS AX engine compiles cleanly and enforces 10-attr batch, lazy a
     interactive: true,
     include_stats: true,
   });
-  assert.equal(passiveRes.info_attr_names.length, 10);
-  assert.ok(passiveRes.info_attr_names.includes("AXChildren"));
+  assert.equal(passiveRes.info_attr_names.length, 12);
+  assert.equal(passiveRes.info_attr_names[9], "AXChildren");
+  assert.equal(passiveRes.info_attr_names[10], "AXIdentifier");
+  assert.equal(passiveRes.info_attr_names[11], "AXHelp");
   assert.equal(passiveRes.elements.some((e) => e.label === "Deep Action"), true);
   assert.equal(passiveRes.elements.some((e) => e.label === "Top Action"), true);
   assert.equal(passiveRes.elements.some((e) => e.role === "AXGroup"), false);
@@ -163,6 +174,168 @@ test("native macOS AX engine compiles cleanly and enforces 10-attr batch, lazy a
   assert.equal(titleRes.elements.find((e) => e.role === "AXSwitch")?.label, "Dark mode");
   assert.equal(titleRes.elements.find((e) => e.role === "AXButton")?.label, "Already Named");
   assert.equal(titleRes.title_ui_fallbacks, 2);
+
+  const identHelpWin = {
+    AXRole: "AXWindow",
+    AXSubrole: "AXStandardWindow",
+    AXTitle: "Identifier And Help Fixture",
+    AXPosition: { x: 0, y: 0 },
+    AXSize: { w: 800, h: 600 },
+    cg_window_id: 704,
+    AXChildren: [
+      {
+        AXRole: "AXGroup",
+        AXIdentifier: "react-wrapper-div",
+        AXPosition: { x: 0, y: 0 },
+        AXSize: { w: 400, h: 100 },
+        AXActions: ["AXShowMenu"],
+        AXChildren: [
+          {
+            AXRole: "AXButton",
+            AXTitle: "Inside Wrapper",
+            AXIdentifier: "submit-btn",
+            AXHelp: "Submit the form",
+            AXPosition: { x: 10, y: 10 },
+            AXSize: { w: 100, h: 30 },
+            AXActions: ["AXPress"],
+          },
+        ],
+      },
+      {
+        AXRole: "AXButton",
+        AXTitle: "",
+        AXIdentifier: "sidebar-btn",
+        AXHelp: "Toggle Sidebar",
+        AXPosition: { x: 20, y: 50 },
+        AXSize: { w: 28, h: 28 },
+        AXActions: ["AXPress"],
+      },
+      {
+        AXRole: "AXCheckBox",
+        AXTitle: "",
+        AXTitleUIElement: { AXValue: "Notifications" },
+        AXHelp: "Show banner alerts",
+        AXPosition: { x: 20, y: 90 },
+        AXSize: { w: 20, h: 20 },
+        AXActions: ["AXPress"],
+      },
+      {
+        AXRole: "AXGroup",
+        AXHelp: "Account Panel",
+        AXPosition: { x: 0, y: 130 },
+        AXSize: { w: 200, h: 40 },
+        AXActions: ["AXShowMenu"],
+        AXChildren: [
+          {
+            AXRole: "AXButton",
+            AXTitle: "Sign Out",
+            AXPosition: { x: 10, y: 135 },
+            AXSize: { w: 70, h: 24 },
+            AXActions: ["AXPress"],
+          },
+        ],
+      },
+      {
+        AXRole: "AXButton",
+        AXTitle: "Blank Meta",
+        AXIdentifier: "   ",
+        AXHelp: "\n\t ",
+        AXPosition: { x: 20, y: 190 },
+        AXSize: { w: 80, h: 24 },
+        AXActions: ["AXPress"],
+      },
+      {
+        AXRole: "AXButton",
+        AXTitle: "Clipped Meta",
+        AXIdentifier: "i".repeat(600),
+        AXHelp: "h".repeat(600),
+        AXPosition: { x: 20, y: 230 },
+        AXSize: { w: 80, h: 24 },
+        AXActions: ["AXPress"],
+      },
+    ],
+  };
+  const identHelpRes = runTool("inspect_observation", { app: { pid: 206 }, windows: [identHelpWin], interactive: true });
+  assert.equal(identHelpRes.elements.some((e) => e.identifier === "react-wrapper-div"), false);
+  const insideBtn = identHelpRes.elements.find((e) => e.label === "Inside Wrapper");
+  assert.equal(insideBtn?.identifier, "submit-btn");
+  assert.equal(insideBtn?.help, "Submit the form");
+  const iconBtn = identHelpRes.elements.find((e) => e.identifier === "sidebar-btn");
+  assert.equal(iconBtn?.label, "Toggle Sidebar");
+  assert.equal(iconBtn?.help, "Toggle Sidebar");
+  const notifCb = identHelpRes.elements.find((e) => e.role === "AXCheckBox");
+  assert.equal(notifCb?.label, "Notifications");
+  assert.equal(notifCb?.help, "Show banner alerts");
+  const helpGroup = identHelpRes.elements.find((e) => e.role === "AXGroup");
+  assert.equal(helpGroup?.help, "Account Panel");
+  assert.equal(helpGroup?.label, undefined);
+  const blankBtn = identHelpRes.elements.find((e) => e.label === "Blank Meta");
+  assert.equal(blankBtn?.identifier, undefined);
+  assert.equal(blankBtn?.help, undefined);
+  const clippedBtn = identHelpRes.elements.find((e) => e.label === "Clipped Meta");
+  assert.equal(clippedBtn?.identifier?.length, 512);
+  assert.equal(clippedBtn?.help?.length, 512);
+
+  const menuItems = [
+    { AXRole: "AXMenuItem", AXTitle: "New", actions: ["AXPress"] },
+    { AXRole: "AXMenuItem", AXTitle: "", actions: [] },
+    { AXRole: "AXMenuItem", AXTitle: "Open…", actions: ["AXPress"] },
+    { AXRole: "AXMenuItem", AXTitle: "Save", actions: ["AXPress"] },
+    { AXRole: "AXMenuItem", AXTitle: "Save", actions: ["AXPress"] },
+    { AXRole: "AXMenuItem", AXTitle: "Save As…", actions: ["AXPress"] },
+    ...Array.from({ length: 22 }, (_, i) => ({ AXRole: "AXMenuItem", AXTitle: `Extra ${i + 1}`, actions: ["AXPress"] })),
+  ];
+  const menuApp = {
+    AXMenuBar: {
+      AXRole: "AXMenuBar",
+      AXChildren: [
+        {
+          AXRole: "AXMenuBarItem",
+          AXTitle: "File",
+          actions: ["AXPress"],
+          AXChildren: [{ AXRole: "AXMenu", AXChildren: menuItems }],
+        },
+        {
+          AXRole: "AXMenuBarItem",
+          AXTitle: "Edit",
+          actions: ["AXPress"],
+          AXChildren: [{ AXRole: "AXMenu", AXChildren: [{ AXRole: "AXMenuItem", AXTitle: "" }] }],
+        },
+      ],
+    },
+  };
+  const missSub = runTool("inspect_menu_items", { app: menuApp, path: ["File", "Save As..."] });
+  assert.equal(missSub.ok, false);
+  assert.equal(missSub.name, "menu_item_not_found");
+  assert.match(missSub.reason, /^menu_item_not_found: Save As\.\.\. under File; available: New, Open…, Save, Save As…, Extra 1, /);
+  assert.match(missSub.reason, /; use the exact observed title;/);
+  const availMatch = missSub.reason.match(/; available: ([^;]+); use the exact observed title/);
+  assert.ok(availMatch);
+  const availItems = availMatch[1].split(", ");
+  assert.equal(availItems.length, 20);
+  assert.equal(new Set(availItems).size, 20);
+  assert.equal(availItems[0], "New");
+  assert.equal(availItems[3], "Save As…");
+  assert.equal(availItems[19], "Extra 16");
+  assert.equal(availItems.includes("Extra 17"), false);
+
+  const missTop = runTool("inspect_menu_items", { app: menuApp, path: ["Window"] });
+  assert.equal(missTop.ok, false);
+  assert.equal(missTop.name, "menu_item_not_found");
+  assert.match(missTop.reason, /^menu_item_not_found: Window under ; available: File, Edit; use the exact observed title/);
+
+  const missEmpty = runTool("inspect_menu_items", { app: menuApp, path: ["Edit", "Undo"] });
+  assert.equal(missEmpty.ok, false);
+  assert.equal(missEmpty.name, "menu_item_not_found");
+  assert.match(missEmpty.reason, /^menu_item_not_found: Undo under Edit; use the exact observed title/);
+  assert.doesNotMatch(missEmpty.reason, /available:/);
+
+  const hitMenu = runTool("inspect_menu_items", { app: menuApp, path: ["File", "Save As…"] });
+  assert.equal(hitMenu.ok, true);
+  assert.deepEqual(hitMenu.result.menu, ["File", "Save As…"]);
+
+  const directAvail = runTool("inspect_menu_items", { parent: menuApp.AXMenuBar, role: "AXMenuBarItem" });
+  assert.deepEqual(directAvail.available, ["File", "Edit"]);
 
   const manyWin = {
     AXRole: "AXWindow",

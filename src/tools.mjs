@@ -54,6 +54,7 @@ const batchSelector = {
   type: "object",
   properties: {
     query: { type: "string", minLength: 1 },
+    name: { type: "string", minLength: 1 },
     role: { type: "string", minLength: 1 },
     exact: { type: "boolean" },
     interactive: { type: "boolean" },
@@ -61,6 +62,7 @@ const batchSelector = {
     timeout_ms: { type: "integer", minimum: 0, maximum: 10000 },
     app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
     window_id: { type: "integer", minimum: 0 },
+    root_ref: { type: "string", pattern: ELEMENT_REF_PATTERN },
   },
   additionalProperties: false,
 };
@@ -69,6 +71,7 @@ const batchCheck = {
   type: "object",
   properties: {
     query: { type: "string", minLength: 1 },
+    name: { type: "string", minLength: 1 },
     role: { type: "string", minLength: 1 },
     text: { type: "string", minLength: 1 },
     gone: { type: "boolean" },
@@ -239,6 +242,7 @@ export const TOOLS = [
       type: "object",
       properties: {
         query: { type: "string" },
+        name: { type: "string" },
         role: { type: "string" },
         exact: { type: "boolean" },
         state: { enum: ["present", "absent"], default: "present" },
@@ -264,6 +268,7 @@ export const TOOLS = [
         format: { enum: ["json", "markdown"], default: "json" },
         since: { type: "string", minLength: 1, maxLength: 128, description: "Diff against a state_id or 'latest'." },
         query: { type: "string" },
+        name: { type: "string" },
         exact: { type: "boolean" },
         role: { type: "string" },
         interactive: { type: "boolean", description: "Actionable/focused controls only." },
@@ -273,6 +278,8 @@ export const TOOLS = [
         offset: { type: "integer", minimum: 0 },
         include_ocr: { type: "boolean", default: false },
         ocr_region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x,y,w,h] screen pts." },
+        include_screenshot: { type: "boolean", default: false },
+        max_dimension: { type: "integer", minimum: 256, maximum: 8192 },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -572,6 +579,8 @@ export const TOOLS = [
           },
         },
         delay_ms: { type: "integer", minimum: 0, maximum: 2000 },
+        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
+        window_id: { type: "integer", minimum: 0 },
         observe: { oneOf: [{ type: "boolean" }, { type: "object" }] },
         computer: computerParam,
       },
@@ -579,7 +588,7 @@ export const TOOLS = [
     },
   },
   {
-    name: "run_script", description: "Run sandboxed async JS with cu.* (open/state/find/waitFor/click/hover/type/key/scroll/setValue/sleep/call/log/record). No fs/net/process/eval; all calls enforce normal gates.",
+    name: "run_script", description: "Run sandboxed async JS with cu.* (app/open/state/screenshot/find/waitFor/click/hover/type/key/scroll/setValue/getValue/sleep/call/log/record). All calls enforce normal gates.",
     inputSchema: {
       type: "object",
       required: ["code"],

@@ -353,18 +353,33 @@ static BOOL cuBgLeaseBegin(NSRunningApplication *inputApp, uint32_t winNum, BOOL
     }
   }
   cuPostWindowRecord(&lease->postPSN, lease->postWin, 0x0d);
-  usleep(50000);
+  usleep(8000);
   if(makeKey) {
     cuPostWindowRecord(&lease->postPSN, lease->postWin, 0x01);
     cuPostWindowRecord(&lease->postPSN, lease->postWin, 0x02);
-    usleep(120000);
-    if(lease->postPid == lease->targetPid && !cuAppKeyWindowIs(lease->targetPid, lease->postWin)) {
-      cuPostWindowRecord(&lease->postPSN, lease->postWin, 0x01);
-      cuPostWindowRecord(&lease->postPSN, lease->postWin, 0x02);
-      usleep(200000);
-      if(!cuAppKeyWindowIs(lease->targetPid, lease->postWin)) {
-        *why = @"key_window_unconfirmed: the exact target window could not be confirmed as the app's key window; no text or key was sent";
-        return NO;
+    if(lease->postPid != lease->targetPid) {
+      usleep(30000);
+    } else {
+      BOOL keyOk = NO;
+      for(int waited = 0; waited < 120; waited += 10) {
+        usleep(10000);
+        cuCheckCancelled();
+        if(cuAppKeyWindowIs(lease->targetPid, lease->postWin)) { keyOk = YES; break; }
+      }
+      if(!keyOk) {
+        cuPostWindowRecord(&lease->postPSN, lease->postWin, 0x01);
+        cuPostWindowRecord(&lease->postPSN, lease->postWin, 0x02);
+        for(int waited = 0; waited < 200; ) {
+          int step = MIN(15, 200 - waited);
+          usleep((useconds_t)(step * 1000));
+          cuCheckCancelled();
+          waited += step;
+          if(cuAppKeyWindowIs(lease->targetPid, lease->postWin)) { keyOk = YES; break; }
+        }
+        if(!keyOk) {
+          *why = @"key_window_unconfirmed: the exact target window could not be confirmed as the app's key window; no text or key was sent";
+          return NO;
+        }
       }
     }
   }
@@ -853,16 +868,23 @@ static NSDictionary *cuBgPointer(NSRunningApplication *inputApp, NSDictionary *a
           NSDictionary *nextStep = (idx + 1 < steps.count) ? steps[idx + 1] : nil;
           int nextType = nextStep && nextStep[@"scroll"] == nil ? [nextStep[@"type"] intValue] : -1;
           if(press) {
-            cuDemoSleepMs(cuDemoRandRange(&demoRng, 55.0, 90.0));
+            cuDemoSleepMs(cuDemoRandRange(&demoRng, 25.0, 40.0));
             didDemoSleep = YES;
           } else if(releaseEv) {
             BOOL nextDown = (nextType==kCGEventLeftMouseDown || nextType==kCGEventRightMouseDown || nextType==kCGEventOtherMouseDown);
-            cuDemoSleepMs(nextDown ? cuDemoRandRange(&demoRng, 65.0, 100.0) : cuDemoRandRange(&demoRng, 25.0, 45.0));
+            if(nextDown) cuDemoSleepMs(cuDemoRandRange(&demoRng, 45.0, 75.0));
             didDemoSleep = YES;
           }
         }
       }
-      if(!didDemoSleep) usleep((useconds_t)MAX(1,MIN(250,[step[@"delayMs"] intValue] ?: 20)) * 1000);
+      if(!didDemoSleep) {
+        NSNumber *explicitDelay = [step[@"delayMs"] isKindOfClass:NSNumber.class] ? step[@"delayMs"] : nil;
+        if(explicitDelay) {
+          usleep((useconds_t)MAX(1, MIN(250, [explicitDelay intValue])) * 1000);
+        } else if(idx + 1 < steps.count) {
+          usleep(6000);
+        }
+      }
       if(dragging && ![cuDragWindows(inputApp.processIdentifier) isSubsetOfSet:dragBefore]) {
         cuWindowChord(&lease,53,0);
         @throw [NSException exceptionWithName:@"drag_session_detected" reason:@"drag_session_detected: the gesture started a native drag session, which follows the hardware cursor. It was cancelled and released; the requested drop is not confirmed. Observe before using a menu or keyboard alternative; do not replay this drag." userInfo:nil];
@@ -882,14 +904,15 @@ static NSDictionary *cuBgPointer(NSRunningApplication *inputApp, NSDictionary *a
       BOOL deepMenu = explicitPoll || rightClick;
       NSInteger pollMs = explicitPoll
         ? MAX(0, MIN(10000, [args[@"menu_poll_ms"] integerValue]))
-        : (rightClick ? 720 : 180);
-      NSInteger intervalMs = deepMenu ? 150 : 60;
+        : (rightClick ? 240 : 40);
+      NSInteger intervalMs = explicitPoll ? 150 : (rightClick ? 15 : 20);
       menuLeaseHeld = cuMenuOpenForAppDepth(inputApp.processIdentifier, deepMenu);
       if(!menuLeaseHeld && clickEnded && pollMs > 0) {
-        NSInteger maxChecks = deepMenu ? 100 : 3;
+        NSInteger maxChecks = explicitPoll ? 100 : (rightClick ? 16 : 2);
         for(NSInteger waited = 0, checks = 0; waited < pollMs && checks < maxChecks && !menuLeaseHeld; checks++) {
           NSInteger stepMs = MIN(intervalMs, pollMs - waited);
           usleep((useconds_t)(stepMs * 1000));
+          cuCheckCancelled();
           waited += stepMs;
           menuLeaseHeld = cuMenuOpenForAppDepth(inputApp.processIdentifier, deepMenu);
         }
@@ -988,7 +1011,7 @@ static CFArrayRef cuInfoAttrNames(void) {
   static CFArrayRef names = NULL;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    names = CFBridgingRetain(@[@"AXRole",@"AXSubrole",@"AXValue",@"AXEnabled",@"AXFocused",@"AXTitle",@"AXDescription",@"AXPosition",@"AXSize",@"AXChildren"]);
+    names = CFBridgingRetain(@[@"AXRole",@"AXSubrole",@"AXValue",@"AXEnabled",@"AXFocused",@"AXTitle",@"AXDescription",@"AXPosition",@"AXSize",@"AXChildren",@"AXIdentifier",@"AXHelp"]);
   });
   return names;
 }
@@ -1004,6 +1027,11 @@ static BOOL cuIsBlankString(id v) {
   if(![v isKindOfClass:NSString.class]) return YES;
   return [[v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] length] == 0;
 }
+static NSString *cuClipNonBlankString(id v, NSUInteger maxLen) {
+  if(cuIsBlankString(v)) return nil;
+  NSString *s = (NSString *)v;
+  return s.length > maxLen ? [s substringToIndex:maxLen] : s;
+}
 static BOOL cuIsPassiveWrapperMeta(NSDictionary *row) {
   static NSSet *wrapperRoles = nil;
   static dispatch_once_t once;
@@ -1013,7 +1041,7 @@ static BOOL cuIsPassiveWrapperMeta(NSDictionary *row) {
   NSString *role = [row[@"role"] isKindOfClass:NSString.class] ? row[@"role"] : @"";
   if(![wrapperRoles containsObject:role]) return NO;
   if([row[@"focused"] boolValue]) return NO;
-  for(NSString *k in @[@"label", @"title", @"description"]) {
+  for(NSString *k in @[@"label", @"title", @"description", @"help"]) {
     if(!cuIsBlankString(row[k])) return NO;
   }
   id val = row[@"value"];
@@ -1050,7 +1078,7 @@ static NSMutableDictionary *cuInfoEx(AXUIElementRef el, NSInteger index, NSInteg
     CFArrayRef values = NULL;
     if(AXUIElementCopyMultipleAttributeValues(el, cuInfoAttrNames(), 0, &values) == kAXErrorSuccess && values) {
       NSArray *arr = CFBridgingRelease(values);
-      if(arr.count == 10) batched = arr;
+      if(arr.count == 12) batched = arr;
     }
   }
   NSArray *kids = nil;
@@ -1068,6 +1096,10 @@ static NSMutableDictionary *cuInfoEx(AXUIElementRef el, NSInteger index, NSInteg
     if(p) d[@"position"] = p; if(s) d[@"size"] = s;
     id rawKids = batched[9];
     if([rawKids isKindOfClass:NSArray.class]) kids = rawKids;
+    NSString *ident = cuClipNonBlankString(batched[10], 512);
+    if(ident) d[@"identifier"] = ident;
+    NSString *help = cuClipNonBlankString(batched[11], 512);
+    if(help) d[@"help"] = help;
   } else {
     for(NSUInteger i = 0; i < 5; i++) {
       id v = attr(el, attrKeys[i]);
@@ -1083,6 +1115,10 @@ static NSMutableDictionary *cuInfoEx(AXUIElementRef el, NSInteger index, NSInteg
       id rawKids = attr(el, @"AXChildren");
       if([rawKids isKindOfClass:NSArray.class]) kids = rawKids;
     }
+    NSString *ident = cuClipNonBlankString(attr(el, @"AXIdentifier"), 512);
+    if(ident) d[@"identifier"] = ident;
+    NSString *help = cuClipNonBlankString(attr(el, @"AXHelp"), 512);
+    if(help) d[@"help"] = help;
   }
   if(outChildren != NULL) *outChildren = kids;
   if(cuIsBlankString(d[@"label"]) && [titleFallbackRoles containsObject:d[@"role"] ?: @""]) {
@@ -1111,6 +1147,9 @@ static NSMutableDictionary *cuInfoEx(AXUIElementRef el, NSInteger index, NSInteg
       if(fallbackLabel) {
         d[@"label"] = fallbackLabel.length > 12000 ? [fallbackLabel substringToIndex:12000] : fallbackLabel;
       }
+    }
+    if(cuIsBlankString(d[@"label"]) && !cuIsBlankString(d[@"help"])) {
+      d[@"label"] = d[@"help"];
     }
   }
   BOOL earlyPassive = lazyActions && cuIsPassiveWrapperMeta(d) && (kids.count > 0 || [d[@"subrole"] isEqual:@"AXEmptyGroup"]);
@@ -1164,14 +1203,15 @@ static BOOL cuIsPassiveWrapper(NSDictionary *row, BOOL hasChildren) {
     passiveActions = [NSSet setWithArray:@[@"AXShowMenu", @"AXScrollToVisible"]];
   });
   if(!cuIsPassiveWrapperMeta(row)) return NO;
-  if(hasChildren || [row[@"subrole"] isEqual:@"AXEmptyGroup"]) return YES;
   NSArray *actions = [row[@"actions"] isKindOfClass:NSArray.class] ? row[@"actions"] : nil;
+  if([actions containsObject:@"AXShowAlternateUI"] || [actions containsObject:@"AXShowDefaultUI"]) return NO;
+  if(hasChildren || [row[@"subrole"] isEqual:@"AXEmptyGroup"]) return YES;
   for(id act in actions) {
     if([act isKindOfClass:NSString.class] && ![passiveActions containsObject:act]) return NO;
   }
   return YES;
 }
-static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger depth, NSInteger limit, NSInteger max, NSUInteger maxVisited, double deadline, BOOL depthIsTruncation, BOOL interactiveOnly, BOOL skipCollapsed, NSMutableArray *out, BOOL *truncated, NSMutableDictionary *refs, NSString *snapshotId) {
+static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger depth, NSInteger limit, NSInteger max, NSUInteger maxVisited, double deadline, BOOL depthIsTruncation, BOOL interactiveOnly, BOOL skipCollapsed, NSMutableArray *out, BOOL *truncated, NSMutableDictionary *refs, NSString *snapshotId, NSSet<NSNumber *> *skipChildIndices) {
   // Breadth first keeps a long file listing from hiding its dialog buttons.
   NSMutableArray *queue=[NSMutableArray arrayWithObject:@{@"el":(__bridge id)el,@"path":path,@"depth":@(depth)}];
   NSUInteger visited = 0;
@@ -1200,6 +1240,7 @@ static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger dept
     }
     if(currentDepth>=limit){ if(kids.count && depthIsTruncation) *truncated=YES; continue; }
     for(NSUInteger i=0;i<kids.count;i++) {
+      if(currentDepth==depth && skipChildIndices.count && [skipChildIndices containsObject:@(i)]) continue;
       if(queue.count-cursor>=maxVisited){ *truncated=YES; break; }
       [queue addObject:@{@"el":kids[i],@"path":[currentPath arrayByAddingObject:@(i)],@"depth":@(currentDepth+1)}];
     }
@@ -1235,7 +1276,7 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
   if(full) {
     limit=36; max=1500; maxVisited=3000; timeoutSec=3.0;
   } else if(hasFilter) {
-    limit=32; max=1200; maxVisited=3200; timeoutSec=2.5;
+    limit=36; max=1600; maxVisited=6000; timeoutSec=2.5;
   } else if(interactiveOnly) {
     limit=28; max=500; maxVisited=2400; timeoutSec=2.0;
   } else if(hasRoot) {
@@ -1261,10 +1302,10 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
     for(NSUInteger i=0;i<children.count;i++) {
       if(cuNow()>=deadline){ *truncated=YES; break; }
       NSString *role=attr((__bridge AXUIElementRef)children[i],@"AXRole");
-      if([role isEqual:@"AXMenu"]) walk((__bridge AXUIElementRef)children[i],-2,@[@(i)],0,limit,MAX(1,menuMax/2),MAX((NSUInteger)1,menuVisited/2),deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId);
+      if([role isEqual:@"AXMenu"]) walk((__bridge AXUIElementRef)children[i],-2,@[@(i)],0,limit,MAX(1,menuMax/2),MAX((NSUInteger)1,menuVisited/2),deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,nil);
     }
     id menu=attr(app,@"AXMenuBar");
-    if(menu && cuNow()<deadline) walk((__bridge AXUIElementRef)menu,-1,@[],0,full?limit:1,menuMax,menuVisited,deadline,full,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId);
+    if(menu && cuNow()<deadline) walk((__bridge AXUIElementRef)menu,-1,@[],0,full?limit:1,menuMax,menuVisited,deadline,full,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,nil);
   }
   NSInteger selectedWinIndex=NSNotFound;
   if(args[@"window_id"]) selectedWinIndex=cuResolveWindowIndex(ws,obsPid,args[@"window_id"]);
@@ -1279,7 +1320,7 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
       if(idx>=kids.count) { rootEl=nil; break; }
       rootEl=kids[idx];
     }
-    if(rootEl) walk((__bridge AXUIElementRef)rootEl,rwi,rpath,0,limit,max,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId);
+    if(rootEl) walk((__bridge AXUIElementRef)rootEl,rwi,rpath,0,limit,max,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,nil);
   } else if(listWindows) {
     for(NSUInteger i=0;i<ws.count;i++) {
       if(args[@"window_id"] && (NSInteger)i!=selectedWinIndex) continue;
@@ -1300,34 +1341,120 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
     }
   } else {
     NSMutableArray<NSNumber *> *order=[NSMutableArray array];
+    NSMutableArray *overlayOut=nil;
+    NSMutableDictionary *overlayRefs=nil;
+    BOOL overlayTruncated=NO;
+    NSInteger primaryIdx=NSNotFound;
+    NSMutableSet<NSNumber *> *primarySkipChildIndices=nil;
     if(args[@"window_id"]) {
       if(selectedWinIndex!=NSNotFound && selectedWinIndex>=0 && (NSUInteger)selectedWinIndex<ws.count) [order addObject:@(selectedWinIndex)];
     } else {
-      NSMutableSet<NSNumber *> *added=[NSMutableSet set];
+      BOOL hasStandardWindow=NO;
+      for(NSUInteger i=0;i<ws.count;i++) {
+        AXUIElementRef winRef=(__bridge AXUIElementRef)ws[i];
+        id minVal=attr(winRef,@"AXMinimized");
+        BOOL isMin=[minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
+        if(!isMin && [attr(winRef,@"AXSubrole") isEqual:@"AXStandardWindow"]) { hasStandardWindow=YES; break; }
+      }
+      if(!cuSelectPrimaryAXWindow(app,ws,obsPid,0,&primaryIdx,NULL,NULL)) primaryIdx=NSNotFound;
+      NSMutableSet<NSNumber *> *parkedSet=[NSMutableSet set];
       for(NSUInteger i=0;i<ws.count;i++) {
         uint32_t cgWid=cuWindowIdForAX(ws[i],obsPid);
-        if(cgWid>0 && cuIsWindowParkedForPid(cgWid,obsPid)) { [order addObject:@(i)]; [added addObject:@(i)]; }
+        if(cgWid>0 && cuIsWindowParkedForPid(cgWid,obsPid)) [parkedSet addObject:@(i)];
       }
-      NSInteger primaryIdx=NSNotFound;
-      if(cuSelectPrimaryAXWindow(app,ws,obsPid,0,&primaryIdx,NULL,NULL) && primaryIdx!=NSNotFound && ![added containsObject:@(primaryIdx)]) {
+      NSMutableArray<NSNumber *> *overlayOrder=[NSMutableArray array];
+      NSMutableSet<NSNumber *> *overlaySet=[NSMutableSet set];
+      if(hasStandardWindow) {
+        for(NSUInteger i=0;i<ws.count;i++) {
+          if([parkedSet containsObject:@(i)] || (NSInteger)i==primaryIdx) continue;
+          AXUIElementRef winRef=(__bridge AXUIElementRef)ws[i];
+          id minVal=attr(winRef,@"AXMinimized");
+          BOOL isMin=[minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
+          if(isMin) continue;
+          CGRect wf=CGRectZero;
+          BOOL hasFrame=cuFrame(winRef,&wf);
+          uint32_t cgWid=cuWindowIdForAX(ws[i],obsPid);
+          if(cuIsAXWindowSharingIndicator(winRef,wf,cgWid)) continue;
+          if(hasFrame && (wf.size.width<2.0 || wf.size.height<2.0)) continue;
+          id subVal=attr(winRef,@"AXSubrole");
+          NSString *subrole=[subVal isKindOfClass:NSString.class]?subVal:nil;
+          if(![subrole isEqual:@"AXStandardWindow"]) {
+            [overlayOrder addObject:@(i)];
+            [overlaySet addObject:@(i)];
+          }
+        }
+      }
+      NSArray *primarySheets=nil;
+      if(primaryIdx!=NSNotFound && primaryIdx>=0 && (NSUInteger)primaryIdx<ws.count) {
+        id rawSheets=attr((__bridge AXUIElementRef)ws[primaryIdx],@"AXSheets");
+        if([rawSheets isKindOfClass:NSArray.class] && [rawSheets count]>0) primarySheets=rawSheets;
+      }
+      NSInteger availMax=max>(NSInteger)out.count?(max-(NSInteger)out.count):0;
+      NSInteger overlayCap=availMax>=120?MIN((NSInteger)150,availMax/3):(availMax>=2?MAX((NSInteger)1,availMax/2):0);
+      if(hasStandardWindow && overlayCap>=availMax && availMax>1) overlayCap=availMax-1;
+      if((overlayOrder.count>0 || primarySheets.count>0) && overlayCap>0) {
+        overlayOut=[NSMutableArray array];
+        overlayRefs=refs?[NSMutableDictionary dictionary]:nil;
+        NSUInteger overlayVisited=MAX((NSUInteger)overlayCap*4,maxVisited/3);
+        if(primarySheets.count>0) {
+          primarySkipChildIndices=[NSMutableSet set];
+          NSArray *winKids=attr((__bridge AXUIElementRef)ws[primaryIdx],@"AXChildren")?:@[];
+          for(id sheet in primarySheets) {
+            if(cuNow()>=deadline){ overlayTruncated=YES; break; }
+            NSUInteger sheetChildIdx=NSNotFound;
+            for(NSUInteger ci=0;ci<winKids.count;ci++) {
+              if(CFEqual((__bridge CFTypeRef)winKids[ci],(__bridge CFTypeRef)sheet)) { sheetChildIdx=ci; break; }
+            }
+            NSArray *sheetPath=sheetChildIdx!=NSNotFound?@[@(sheetChildIdx)]:@[];
+            if(sheetChildIdx!=NSNotFound) [primarySkipChildIndices addObject:@(sheetChildIdx)];
+            walk((__bridge AXUIElementRef)sheet,primaryIdx,sheetPath,sheetChildIdx!=NSNotFound?1:0,limit,overlayCap,overlayVisited,deadline,YES,interactiveOnly,skipCollapsed,overlayOut,&overlayTruncated,overlayRefs,snapshotId,nil);
+          }
+        }
+        for(NSNumber *idxNum in overlayOrder) {
+          if(cuNow()>=deadline){ overlayTruncated=YES; break; }
+          NSUInteger i=idxNum.unsignedIntegerValue;
+          walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,overlayCap,overlayVisited,deadline,YES,interactiveOnly,skipCollapsed,overlayOut,&overlayTruncated,overlayRefs,snapshotId,nil);
+        }
+      }
+      NSMutableSet<NSNumber *> *added=[NSMutableSet set];
+      for(NSUInteger i=0;i<ws.count;i++) {
+        if([parkedSet containsObject:@(i)]) { [order addObject:@(i)]; [added addObject:@(i)]; }
+      }
+      if(primaryIdx!=NSNotFound && ![added containsObject:@(primaryIdx)]) {
         [order addObject:@(primaryIdx)]; [added addObject:@(primaryIdx)];
       }
       for(NSUInteger i=0;i<ws.count;i++) {
-        if([added containsObject:@(i)]) continue;
+        if([added containsObject:@(i)] || [overlaySet containsObject:@(i)]) continue;
         AXUIElementRef winRef=(__bridge AXUIElementRef)ws[i];
         id minVal=attr(winRef,@"AXMinimized");
         BOOL isMin=[minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
         if(!isMin && [attr(winRef,@"AXSubrole") isEqual:@"AXStandardWindow"]) { [order addObject:@(i)]; [added addObject:@(i)]; }
       }
       for(NSUInteger i=0;i<ws.count;i++) {
-        if(![added containsObject:@(i)]) [order addObject:@(i)];
+        if(![added containsObject:@(i)] && ![overlaySet containsObject:@(i)]) [order addObject:@(i)];
       }
     }
+    NSInteger stdMax=overlayOut.count>0?MAX((NSInteger)out.count,max-(NSInteger)overlayOut.count):max;
     for(NSNumber *idxNum in order) {
       if(cuNow()>=deadline){ *truncated=YES; break; }
       NSUInteger i=idxNum.unsignedIntegerValue;
-      walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,max,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId);
+      NSSet<NSNumber *> *skipIdx=((NSInteger)i==primaryIdx && primarySkipChildIndices.count)?primarySkipChildIndices:nil;
+      walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,stdMax,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,skipIdx);
     }
+    if(overlayOut.count>0) {
+      for(NSMutableDictionary *row in overlayOut) {
+        NSInteger newIdx=(NSInteger)out.count;
+        NSString *oldRef=row[@"native_ref"];
+        row[@"index"]=@(newIdx);
+        if(refs && oldRef && overlayRefs[oldRef]) {
+          NSString *newRef=[NSString stringWithFormat:@"%@:%lu",snapshotId,(unsigned long)newIdx];
+          refs[newRef]=overlayRefs[oldRef];
+          row[@"native_ref"]=newRef;
+        }
+        [out addObject:row];
+      }
+    }
+    if(overlayTruncated) *truncated=YES;
   }
   if(refs) {
     pid_t pid=0;
@@ -1502,7 +1629,7 @@ static NSDictionary *capturableWindow(NSArray *windows, pid_t pid, NSString *nam
 static NSArray *cuActions(AXUIElementRef el) {
   CFArrayRef names=NULL;
 #ifdef CU_TEST
-  if([(__bridge id)el isKindOfClass:NSDictionary.class]) return attr(el,@"actions")?:@[];
+  if([(__bridge id)el isKindOfClass:NSDictionary.class]) return attr(el,@"actions")?:attr(el,@"AXActions")?:@[];
 #endif
   return AXUIElementCopyActionNames(el,&names)==kAXErrorSuccess?CFBridgingRelease(names):@[];
 }
@@ -1537,6 +1664,35 @@ static NSString *cuClickAction(AXUIElementRef el, BOOL context) {
   // a click, and reporting one would swallow the press.
   if(cuSettable(el,@"AXFocused") && [@[@"AXTextField",@"AXTextArea",@"AXComboBox",@"AXSearchField",@"AXSecureTextField"] containsObject:role]) return @"AXFocused";
   return nil;
+}
+static BOOL cuIsPassiveHitTestContainer(AXUIElementRef el) {
+  NSString *role=attr(el,@"AXRole");
+  if(!role) return NO;
+  static NSSet *alwaysContainers=nil;
+  static dispatch_once_t once;
+  dispatch_once(&once,^{
+    alwaysContainers=[NSSet setWithArray:@[
+      @"AXWindow",@"AXApplication",@"AXScrollArea",@"AXSplitGroup",@"AXWebArea",
+      @"AXLayoutArea",@"AXSheet",@"AXDialog",@"AXDrawer",@"AXBrowser",
+      @"AXOutline",@"AXTable",@"AXList",@"AXToolbar",@"AXTabGroup"
+    ]];
+  });
+  if([alwaysContainers containsObject:role]) return YES;
+  if([role isEqual:@"AXGroup"] || [role isEqual:@"AXGenericElement"] || [role isEqual:@"AXUnknown"]) {
+    NSArray *kids=attr(el,@"AXChildren");
+    if([kids isKindOfClass:NSArray.class] && kids.count>0) return YES;
+    NSDictionary *sz=geometry(attr(el,@"AXSize"),YES);
+    if(sz) {
+      double w=[sz[@"w"] doubleValue], h=[sz[@"h"] doubleValue];
+      if((w>400.0 && h>200.0) || (w*h>40000.0)) return YES;
+    }
+    if(cuIsBlankString(attr(el,@"AXTitle")) && cuIsBlankString(attr(el,@"AXDescription"))) return YES;
+  }
+  return NO;
+}
+static NSString *cuHitTestClickAction(AXUIElementRef el, BOOL context) {
+  if(!context && cuIsPassiveHitTestContainer(el)) return nil;
+  return cuClickAction(el,context);
 }
 static BOOL cuMenuOpenForApp(pid_t pid);
 static void cuHoldMenuForPid(pid_t pid);
@@ -1579,7 +1735,8 @@ static NSDictionary *cuClick(AXUIElementRef el, BOOL context, NSDictionary *args
   // A menu opened in a background app takes the person's key focus, so a
   // press that opens one waits for a gap in their typing first.
   NSString *role=attr(el,@"AXRole");
-  BOOL opensMenu=[action isEqual:@"AXShowMenu"] || [@[@"AXPopUpButton",@"AXMenuButton"] containsObject:role];
+  BOOL isWebPopup=[@[@"AXPopUpButton",@"AXMenuButton"] containsObject:role] && axHasWebAncestor(el);
+  BOOL opensMenu=[action isEqual:@"AXShowMenu"] || ([@[@"AXPopUpButton",@"AXMenuButton"] containsObject:role] && !isWebPopup);
   double yieldMs=opensMenu && args ? cuYieldToUser(args) : 0;
   cuCheckCancelled();
   BOOL attribute=[action isEqual:@"AXFocused"] || [action isEqual:@"AXSelected"];
@@ -1597,8 +1754,12 @@ static NSDictionary *cuClick(AXUIElementRef el, BOOL context, NSDictionary *args
   }
   pid_t pid=0;
   if(opensMenu && AXUIElementGetPid(el,&pid)==kAXErrorSuccess && pid>0) {
-    BOOL open=NO;
-    for(int waited=0; waited<720 && !(open=cuMenuOpenForApp(pid)); waited+=60) usleep(60000);
+    BOOL open=cuMenuOpenForApp(pid);
+    for(int waited=0; !open && waited<180; waited+=15) {
+      cuCheckCancelled();
+      usleep(15000);
+      open=cuMenuOpenForApp(pid);
+    }
     if(open) { cuHoldMenuForPid(pid); receipt[@"menu_lease_held"]=@YES; receipt[@"menu_holds_key_focus"]=@YES; }
   }
   return receipt;
@@ -1701,7 +1862,7 @@ static void cuSearch(AXUIElementRef el, CGPoint p, int depth, int *budget, id *b
     // not), so a frame that misses the point prunes the whole subtree.
     if(!CGRectContainsPoint(frame,p)) return;
     double area=frame.size.width*frame.size.height;
-    BOOL suitable=[operation hasPrefix:@"scroll"]?(cuScrollBar(el,[operation isEqual:@"scroll-horizontal"])!=nil || [attr(el,@"AXRole") isEqual:@"AXWebArea"]):cuClickAction(el,[operation isEqual:@"context"])!=nil;
+    BOOL suitable=[operation hasPrefix:@"scroll"]?(cuScrollBar(el,[operation isEqual:@"scroll-horizontal"])!=nil || [attr(el,@"AXRole") isEqual:@"AXWebArea"]):cuHitTestClickAction(el,[operation isEqual:@"context"])!=nil;
     if(suitable && (!*best || area<=*bestArea)) { *best=(__bridge id)el; *bestArea=area; }
   }
   for(id kid in attr(el,@"AXChildren")) cuSearch((__bridge AXUIElementRef)kid,p,depth+1,budget,best,bestArea,operation);
@@ -1848,7 +2009,33 @@ static NSArray *cuMenuChildren(AXUIElementRef parent) {
   }
   return items;
 }
+static NSArray<NSString *> *cuMenuAvailableLabels(AXUIElementRef parent, NSString *role) {
+  if(!parent) return @[];
+  NSMutableArray<NSString *> *avail=[NSMutableArray array];
+  NSMutableSet<NSString *> *seen=[NSMutableSet set];
+  for(id item in cuMenuChildren(parent)) {
+    if(![attr((__bridge AXUIElementRef)item,@"AXRole") isEqual:role]) continue;
+    id raw=info((__bridge AXUIElementRef)item,0,0,@[])[@"label"];
+    if(cuIsBlankString(raw)) continue;
+    NSString *label=(NSString *)raw;
+    if([seen containsObject:label]) continue;
+    [seen addObject:label];
+    [avail addObject:label];
+    if(avail.count>=20) break;
+  }
+  return avail;
+}
+static NSString *cuMenuNotFoundReason(NSString *wanted, NSArray *pressed, NSArray<NSString *> *available) {
+  NSString *under=[pressed componentsJoinedByString:@" ▸ "];
+  if(available.count>0) {
+    return [NSString stringWithFormat:@"menu_item_not_found: %@ under %@; available: %@; use the exact observed title",wanted,under,[available componentsJoinedByString:@", "]];
+  }
+  return [NSString stringWithFormat:@"menu_item_not_found: %@ under %@; use the exact observed title",wanted,under];
+}
 static BOOL cuCloseMenus(pid_t pid, id menu) {
+#ifdef CU_TEST
+  if([menu isKindOfClass:NSDictionary.class]) return YES;
+#endif
   if(menu) AXUIElementPerformAction((__bridge AXUIElementRef)menu,CFSTR("AXCancel"));
   if(!cuResolveBgPointer()) return !cuMenuOpenForApp(pid);
   for(int i=0;i<32 && cuMenuOpenForApp(pid);i++) {
@@ -1866,6 +2053,10 @@ static NSDictionary *cuInvokeMenu(AXUIElementRef app, pid_t pid, NSDictionary *a
   for(id title in path) if(![title isKindOfClass:NSString.class] || ![title length]) @throw [NSException exceptionWithName:@"args" reason:@"menu titles must be non-empty strings" userInfo:nil];
   id menu=attr(app,@"AXMenuBar"),parent=menu;
   if(!menu) @throw [NSException exceptionWithName:@"menu_item_not_found" reason:@"menu_item_not_found: this app has no menu bar" userInfo:nil];
+  BOOL isFake=NO;
+#ifdef CU_TEST
+  isFake=[(__bridge id)app isKindOfClass:NSDictionary.class];
+#endif
   NSMutableArray *pressed=[NSMutableArray array];
   BOOL finished=NO;
   NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+14;
@@ -1875,7 +2066,7 @@ static NSDictionary *cuInvokeMenu(AXUIElementRef app, pid_t pid, NSDictionary *a
       cuCheckCancelled();
       NSString *wanted=path[level],*role=level==0?@"AXMenuBarItem":@"AXMenuItem";
       id found=nil;
-      NSTimeInterval until=MIN(deadline,NSProcessInfo.processInfo.systemUptime+1.5);
+      NSTimeInterval until=isFake?0:MIN(deadline,NSProcessInfo.processInfo.systemUptime+1.5);
       do {
         NSMutableArray *matches=[NSMutableArray array];
         for(id item in cuMenuChildren((__bridge AXUIElementRef)parent))
@@ -1885,14 +2076,18 @@ static NSDictionary *cuInvokeMenu(AXUIElementRef app, pid_t pid, NSDictionary *a
         if(found || NSProcessInfo.processInfo.systemUptime>=until) break;
         usleep(30000); cuCheckCancelled();
       } while(YES);
-      if(!found) @throw [NSException exceptionWithName:@"menu_item_not_found" reason:[NSString stringWithFormat:@"menu_item_not_found: %@ under %@; use the exact observed title",wanted,[pressed componentsJoinedByString:@" ▸ "]] userInfo:nil];
+      if(!found) {
+        NSArray<NSString *> *available=cuMenuAvailableLabels((__bridge AXUIElementRef)parent,role);
+        @throw [NSException exceptionWithName:@"menu_item_not_found" reason:cuMenuNotFoundReason(wanted,pressed,available) userInfo:nil];
+      }
       id enabled=attr((__bridge AXUIElementRef)found,@"AXEnabled");
       if(enabled && ![enabled boolValue]) @throw [NSException exceptionWithName:@"menu_item_disabled" reason:[NSString stringWithFormat:@"menu_item_disabled: %@ is disabled",wanted] userInfo:nil];
       NSArray *actions=cuActions((__bridge AXUIElementRef)found);
       NSString *action=level+1==path.count && [actions containsObject:@"AXPick"]?@"AXPick":@"AXPress";
       if(![actions containsObject:action]) @throw [NSException exceptionWithName:@"action" reason:@"the menu item does not advertise the requested accessibility action" userInfo:nil];
       cuCheckCancelled();
-      AXError e=AXUIElementPerformAction((__bridge AXUIElementRef)found,(__bridge CFStringRef)action);
+      AXError e=kAXErrorSuccess;
+      if(!isFake) e=AXUIElementPerformAction((__bridge AXUIElementRef)found,(__bridge CFStringRef)action);
       if(e!=kAXErrorSuccess) @throw [NSException exceptionWithName:@"action" reason:[NSString stringWithFormat:@"menu accessibility action failed: %d",e] userInfo:nil];
       [pressed addObject:wanted]; parent=found;
     }
@@ -2332,7 +2527,7 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
       demoIdx += 1;
       i=NSMaxRange(range);
       if(demoMode && !simulated) cuDemoSleepMs(pauseMs);
-      else usleep(10000);
+      else if(!simulated && i<text.length) usleep(1500);
     }
   } @finally {
     if(heldChunk) {
@@ -2347,16 +2542,24 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
   }
   if(cuCancelled) @throw [NSException exceptionWithName:@"cancelled" reason:@"computer request cancelled" userInfo:nil];
   NSString *after=nil;
+  BOOL verified=NO;
   if(focused && !secure) {
 #ifdef CU_TEST
     if(simulated) { NSString *s=((NSMutableDictionary *)focused)[@"after"]; if(s) ((NSMutableDictionary *)focused)[@"AXValue"]=s; }
-    else
 #endif
-    usleep(80000);
     id v=attr((__bridge AXUIElementRef)focused,@"AXValue");
     if([v isKindOfClass:NSString.class]) after=v;
+    verified=expected?[after isEqual:expected]:cuTypeVerified(before,after,text);
+    if(!verified && !semantic && !simulated && (expected || before)) {
+      for(int waited=0; !verified && waited<80; waited+=10) {
+        cuCheckCancelled();
+        usleep(10000);
+        id rv=attr((__bridge AXUIElementRef)focused,@"AXValue");
+        after=[rv isKindOfClass:NSString.class]?rv:nil;
+        verified=expected?[after isEqual:expected]:cuTypeVerified(before,after,text);
+      }
+    }
   }
-  BOOL verified=expected?[after isEqual:expected]:cuTypeVerified(before,after,text);
   NSMutableDictionary *receipt=[@{@"action_sent":@YES,@"chars":@(text.length),@"strategy":semantic?@"a11y-selected-text":@"unicode-events",
                                   @"keyboard_delivery":semantic?@"accessibility":[args[@"foreground_input"] boolValue]?@"foreground-guarded":leasing?@"window-routed":@"process",
                                   @"verified":@(verified),@"focused_role":role?:[NSNull null]} mutableCopy];
@@ -2673,10 +2876,6 @@ static NSDictionary *cuEmitAgentPointer(NSDictionary *agentPointer, NSRunningApp
     if([extraVal isKindOfClass:NSNumber.class] || [extraVal isKindOfClass:NSString.class]) cursorInfo[extraKey]=extraVal;
   }
   [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"net.codewhale.computer-use.agent-cursor" object:nil userInfo:cursorInfo deliverImmediately:YES];
-  if(!inContainer && glide>0) {
-    if(demoMode) cuDemoSleepMs(glide);
-    else usleep((useconds_t)(glide*1000));
-  }
   return @{@"shown":@YES,@"glide_ms":@(glide),@"covered":@(covered)};
 }
 
@@ -2737,6 +2936,7 @@ static id execute(NSDictionary *p) {
              @"after":@{@"x":@(after.origin.x),@"y":@(after.origin.y),@"w":@(after.size.width),@"h":@(after.size.height)}};
   }
   if([tool isEqual:@"inspect_click_action"]) return @{@"action":cuClickAction((__bridge AXUIElementRef)args[@"element"],[args[@"context"] boolValue])?:NSNull.null};
+  if([tool isEqual:@"inspect_hit_test_action"]) return @{@"action":cuHitTestClickAction((__bridge AXUIElementRef)args[@"element"],[args[@"context"] boolValue])?:NSNull.null};
   if([tool isEqual:@"inspect_element_identity"]) {
     cuValidateElementIdentity((__bridge AXUIElementRef)args[@"element"],args[@"target"]);
     return @{@"identity_matches":@YES};
@@ -2767,6 +2967,21 @@ static id execute(NSDictionary *p) {
       return @{@"elements":elements,@"truncated":@(truncated),@"action_reads":@(cuTestActionReads),@"title_ui_fallbacks":@(cuTestTitleUIFallbacks),@"info_attr_names":(__bridge NSArray *)cuInfoAttrNames()};
     }
     return @{@"elements":elements,@"truncated":@(truncated)};
+  }
+  if([tool isEqual:@"inspect_menu_items"]) {
+    if([args[@"path"] isKindOfClass:NSArray.class]) {
+      NSDictionary *fakeApp=[args[@"app"] isKindOfClass:NSDictionary.class]?args[@"app"]:@{};
+      @try {
+        NSDictionary *res=cuInvokeMenu((__bridge AXUIElementRef)fakeApp,0,args);
+        return @{@"ok":@YES,@"result":res};
+      } @catch(NSException *e) {
+        return @{@"ok":@NO,@"name":e.name?:@"",@"reason":e.reason?:@""};
+      }
+    }
+    NSDictionary *fakeParent=[args[@"parent"] isKindOfClass:NSDictionary.class]?args[@"parent"]:nil;
+    NSString *role=[args[@"role"] isKindOfClass:NSString.class]?args[@"role"]:@"AXMenuItem";
+    NSArray<NSString *> *avail=cuMenuAvailableLabels((__bridge AXUIElementRef)fakeParent,role);
+    return @{@"available":avail};
   }
   if([tool isEqual:@"inspect_ordered_windows"]) {
     NSArray *wins=args[@"windows"]?:@[];
@@ -3429,7 +3644,7 @@ static id execute(NSDictionary *p) {
       id role=attr(el,@"AXRole");
       if([role isEqual:@"AXSheet"]) insideSheet=YES;
       if([role isEqual:@"AXWindow"] || [role isEqual:@"AXApplication"]) break;
-      if(scrolling?cuScrollBar(el,[operation isEqual:@"scroll-horizontal"])!=nil:cuClickAction(el,[operation isEqual:@"context"])!=nil) { chosen=cur; break; }
+      if(scrolling?cuScrollBar(el,[operation isEqual:@"scroll-horizontal"])!=nil:cuHitTestClickAction(el,[operation isEqual:@"context"])!=nil) { chosen=cur; break; }
       cur=attr(el,@"AXParent");
     }
     // 2. Otherwise search downward for the smallest control covering the point.
@@ -3439,29 +3654,44 @@ static id execute(NSDictionary *p) {
       else {
         NSArray *axWins=attr(appEl,@"AXWindows")?:@[];
         if(pinned) {
-          id targetWin=nil;
           for(id w in axWins) {
+            id minVal=attr((__bridge AXUIElementRef)w,@"AXMinimized");
+            if([minVal isKindOfClass:NSNumber.class] && [minVal boolValue]) continue;
+            NSString *subrole=attr((__bridge AXUIElementRef)w,@"AXSubrole");
+            if([subrole isEqual:@"AXStandardWindow"]) continue;
             CGRect frame=CGRectZero;
-            if(!cuFrame((__bridge AXUIElementRef)w,&frame) || !CGRectContainsPoint(frame,p)) continue;
+            if(!cuFrame((__bridge AXUIElementRef)w,&frame) || frame.size.width<2 || frame.size.height<2 || !CGRectContainsPoint(frame,p)) continue;
             uint32_t ew=cuWindowIdForAX(w,inputApp.processIdentifier);
             if(cuIsAXWindowSharingIndicator((__bridge AXUIElementRef)w,frame,ew)) continue;
-            if(ew==observedNumber) { targetWin=w; break; }
+            if(ew==observedNumber || (!ew && cuRectsMatchTolerance(frame,observedFrame,2.0))) continue;
+            cuSearch((__bridge AXUIElementRef)w,p,0,&budget,&best,&area,operation);
+            if(best) break;
           }
-          if(!targetWin) {
+          if(!best) {
+            id targetWin=nil;
             for(id w in axWins) {
               CGRect frame=CGRectZero;
               if(!cuFrame((__bridge AXUIElementRef)w,&frame) || !CGRectContainsPoint(frame,p)) continue;
               uint32_t ew=cuWindowIdForAX(w,inputApp.processIdentifier);
               if(cuIsAXWindowSharingIndicator((__bridge AXUIElementRef)w,frame,ew)) continue;
-              if(cuRectsMatchTolerance(frame,observedFrame,2.0) && (!ew || ew==observedNumber)) { targetWin=w; break; }
+              if(ew==observedNumber) { targetWin=w; break; }
             }
-          }
-          if(targetWin) {
-            NSArray *sheets=attr((__bridge AXUIElementRef)targetWin,@"AXSheets");
-            if(sheets.count) {
-              for(id sheet in sheets) cuSearch((__bridge AXUIElementRef)sheet,p,0,&budget,&best,&area,operation);
-              insideSheet=YES;
-            } else cuSearch((__bridge AXUIElementRef)targetWin,p,0,&budget,&best,&area,operation);
+            if(!targetWin) {
+              for(id w in axWins) {
+                CGRect frame=CGRectZero;
+                if(!cuFrame((__bridge AXUIElementRef)w,&frame) || !CGRectContainsPoint(frame,p)) continue;
+                uint32_t ew=cuWindowIdForAX(w,inputApp.processIdentifier);
+                if(cuIsAXWindowSharingIndicator((__bridge AXUIElementRef)w,frame,ew)) continue;
+                if(cuRectsMatchTolerance(frame,observedFrame,2.0) && (!ew || ew==observedNumber)) { targetWin=w; break; }
+              }
+            }
+            if(targetWin) {
+              NSArray *sheets=attr((__bridge AXUIElementRef)targetWin,@"AXSheets");
+              if(sheets.count) {
+                for(id sheet in sheets) cuSearch((__bridge AXUIElementRef)sheet,p,0,&budget,&best,&area,operation);
+                insideSheet=YES;
+              } else cuSearch((__bridge AXUIElementRef)targetWin,p,0,&budget,&best,&area,operation);
+            }
           }
         } else {
           for(id w in axWins) {
@@ -4120,7 +4350,10 @@ static void cuAgentSettle(NSDictionary *req, void (^reply)(NSDictionary *)) {
       double deadline = cuNow() + report;
       BOOL reverted = NO, restored = NO;
       do {
-        if(report > 0) usleep(60000);
+        if(report > 0) {
+          double left = deadline - cuNow();
+          if(left > 0) usleep((useconds_t)(fmin(0.015, left) * 1e6));
+        }
         uint64_t current;
         @synchronized(cuAgentLock) { current = cuEpoch; }
         lastWindows = cuAgentWindows();

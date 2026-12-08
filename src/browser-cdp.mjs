@@ -348,8 +348,8 @@ export function createBrowser({
     if (!nodeId) throw Object.assign(new ExecError(`no element on this page matches ${JSON.stringify(selector)}`), { code: "selector_not_found" });
     return nodeId;
   }
-  async function viewport() {
-    const metrics = await state.channel.send("Page.getLayoutMetrics", {}, state.sessionId);
+  async function viewport(options) {
+    const metrics = await state.channel.send("Page.getLayoutMetrics", {}, state.sessionId, options);
     const vp = metrics.cssLayoutViewport ?? {};
     return { w: vp.clientWidth ?? 0, h: vp.clientHeight ?? 0, scale: metrics.cssVisualViewport?.scale ?? 1, metrics };
   }
@@ -567,6 +567,66 @@ export function createBrowser({
         const { model } = await state.channel.send("DOM.getBoxModel", { nodeId }, state.sessionId);
         const quad = model.content;
         where = { x: Math.round((quad[0] + quad[2] + quad[4] + quad[6]) / 4), y: Math.round((quad[1] + quad[3] + quad[5] + quad[7]) / 4), selector };
+        const hitTestOpts = { timeoutMs: Math.min(500, commandTimeoutMs()) };
+        let vp = null;
+        try { vp = await viewport(hitTestOpts); } catch (err) {
+          if (err?.code === "cancelled") throw err;
+        }
+        if (vp && (where.x < 0 || where.y < 0 || (vp.w > 0 && where.x >= vp.w) || (vp.h > 0 && where.y >= vp.h))) {
+          throw Object.assign(
+            new ExecError(`element ${JSON.stringify(selector)} resolved to (${where.x}, ${where.y}), outside the page viewport (${vp.w}x${vp.h} CSS px)`),
+            { code: "outside_viewport", extra: { point: { x: where.x, y: where.y }, viewport: { w: vp.w, h: vp.h }, selector } },
+          );
+        }
+        let objectId = null;
+        try {
+          const resolved = await state.channel.send("DOM.resolveNode", { nodeId }, state.sessionId, hitTestOpts);
+          objectId = resolved?.object?.objectId ?? null;
+        } catch (err) {
+          if (err?.code === "cancelled") throw err;
+        }
+        if (objectId) {
+          let hitCheck = null;
+          try {
+            const evalRes = await state.channel.send("Runtime.callFunctionOn", {
+              objectId,
+              functionDeclaration: `function(x, y) {
+                const hit = document.elementFromPoint(x, y);
+                if (!hit) return { covered: false };
+                if (hit === this || (typeof this.contains === "function" && this.contains(hit)) || (typeof hit.contains === "function" && hit.contains(this))) return { covered: false };
+                let host = typeof this.getRootNode === "function" ? this.getRootNode().host : null;
+                while (host) {
+                  if (host === hit || (typeof host.contains === "function" && host.contains(hit)) || (typeof hit.contains === "function" && hit.contains(host))) return { covered: false };
+                  host = typeof host.getRootNode === "function" ? host.getRootNode().host : null;
+                }
+                const tag = (hit.tagName || "").toLowerCase();
+                const id = hit.id ? "#" + hit.id : "";
+                const cls = typeof hit.className === "string" && hit.className.trim()
+                  ? "." + hit.className.trim().split(/\\s+/).slice(0, 2).join(".")
+                  : "";
+                const role = hit.getAttribute ? hit.getAttribute("role") : null;
+                const label = (hit.getAttribute && hit.getAttribute("aria-label")) || (hit.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 60);
+                const desc = (tag || "element") + id + cls + (role ? '[role="' + role + '"]' : "") + (label ? ' "' + label + '"' : "");
+                return { covered: true, covered_by: desc };
+              }`,
+              arguments: [{ value: where.x }, { value: where.y }],
+              returnByValue: true,
+              awaitPromise: false,
+            }, state.sessionId, hitTestOpts);
+            if (!evalRes?.exceptionDetails) hitCheck = evalRes?.result?.value ?? null;
+          } catch (err) {
+            if (err?.code === "cancelled") throw err;
+          }
+          if (hitCheck?.covered === true) {
+            const desc = (typeof hitCheck.covered_by === "string" && hitCheck.covered_by)
+              || (typeof hitCheck.desc === "string" && hitCheck.desc)
+              || "another element";
+            throw Object.assign(
+              new ExecError(`element ${JSON.stringify(selector)} at (${where.x}, ${where.y}) is covered by ${desc}`),
+              { code: "covered", extra: { covered_by: desc, point: { x: where.x, y: where.y }, selector } },
+            );
+          }
+        }
       } else if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
         const vp = await viewport();
         if (point.x < 0 || point.y < 0 || (vp.w && point.x >= vp.w) || (vp.h && point.y >= vp.h)) {

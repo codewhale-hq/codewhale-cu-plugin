@@ -23,11 +23,12 @@ import { createNativePrompt, DECLINED_MESSAGE } from "../src/native-prompt.mjs";
 import { isStrict, strictFor, approvalMode, unnamedAppCode } from "../src/approval-mode.mjs";
 import { effectiveContainerMode, effectiveDemoMode, effectiveReduceMotion, effectiveUnbranded } from "../src/settings.mjs";
 import { createRecorder, readTrajectory, listTrajectories, resolveTrajectory, isTrajectoryTool, containsObservationPin } from "../src/trajectory.mjs";
-import { formatMarkdownTree, formatMarkdownDiff } from "../src/observation-format.mjs";
+import { formatMarkdownTree, formatMarkdownDiff, roleMatches } from "../src/observation-format.mjs";
 import { executeBatch } from "../src/batch-engine.mjs";
 import { executeRunScript, validateRunScriptArgs, isRunScriptDisabled } from "../src/script-runner.mjs";
 import { TurnTracker, planFastForward, buildFfmpegFastForwardFilter } from "../src/recordings.mjs";
 import { withStepPacing, pacingFromArgs } from "../src/step-pacing.mjs";
+import { recoveryHint } from "../src/recovery-hints.mjs";
 
 const SERVER_NAME = "codewhale-cu";
 const MAX_STDIN_LINE_BYTES = 1024 * 1024;
@@ -392,7 +393,28 @@ function receipt(computer, extra) {
 }
 
 function fail(computer, code, message, extra = {}) {
-  return receipt(computer, { ok: false, error: { code, message }, ...extra });
+  const hintSpec = recoveryHint(code, {
+    ...extra,
+    app_ref: extra.app_ref ?? extra.app ?? (computer ? boundApps.get(computer.id) : null),
+  });
+  let nextCall = null;
+  if (hintSpec?.next_call && extra.next_call === undefined) {
+    const tool = hintSpec.next_call.tool;
+    if (!GRANT || GRANT.has(tool)) {
+      const nextArgs = { ...(hintSpec.next_call.arguments ?? {}) };
+      if (nextArgs.include_screenshot === true && GRANT && !GRANT.has("screenshot")) {
+        delete nextArgs.include_screenshot;
+      }
+      nextCall = { tool, arguments: nextArgs };
+    }
+  }
+  return receipt(computer, {
+    ok: false,
+    error: { code, message },
+    ...(hintSpec?.hint && extra.hint === undefined ? { hint: hintSpec.hint } : {}),
+    ...(nextCall ? { next_call: nextCall } : {}),
+    ...extra,
+  });
 }
 
 function invalidateObservations(id) {
@@ -481,9 +503,22 @@ async function getBackend(computer, binding) {
 function resolveElement(target, computer) {
   const stateId = target.state_id ?? latestStateByComputer.get(computer.id);
   const st = stateId ? appStates.get(stateId) : null;
-  if (!st) throw new ServerError("unknown_state", target.state_id
-    ? `state_id "${target.state_id}" is unknown or expired — call get_app_state again`
-    : "no observation on this computer yet — call get_app_state first");
+  if (!st) {
+    const latestId = latestStateByComputer.get(computer.id);
+    const hasLatest = Boolean(latestId && appStates.has(latestId));
+    const bound = boundApps.get(computer.id) ?? null;
+    if (target.state_id && hasLatest) {
+      throw new ServerError(
+        "unknown_state",
+        `state_id "${target.state_id}" is unknown or expired — latest valid state_id: "${latestId}" — call get_app_state again`,
+        { current_state_id: latestId, ...(bound ? { app: bound } : {}) },
+      );
+    }
+    throw new ServerError("unknown_state", target.state_id
+      ? `state_id "${target.state_id}" is unknown or expired — call get_app_state again`
+      : "no observation on this computer yet — call get_app_state first",
+      bound ? { app: bound } : null);
+  }
   if (st.computerId && st.computerId !== computer.id) {
     throw new ServerError("state_wrong_computer", `state_id "${stateId}" belongs to computer "${st.computerId}", not "${computer.id}" — call get_app_state on that computer again`);
   }
@@ -553,17 +588,19 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
     if (resolve) {
       const res = await resolve({ app_ref: state.app_ref, windowIndex: element.windowIndex ?? 0, path: element.path,
         ...(element.native_ref ? { native_ref: element.native_ref, role: element.role, label: element.label } : {}) });
+      const latestId = latestStateByComputer.get(computer.id);
+      const staleExtra = latestId && appStates.has(latestId) ? { current_state_id: latestId } : null;
       if (!res?.found || !res.element) {
-        throw new ServerError("element_stale", `element ${target.index} of ${where} no longer resolves (${res?.reason ?? "not_found"}) — the user or the app may have changed it; call get_app_state again`);
+        throw new ServerError("element_stale", `element ${target.index} of ${where} no longer resolves (${res?.reason ?? "not_found"}) — the user or the app may have changed it; call get_app_state again`, staleExtra);
       }
       fresh = res.element;
       if (fresh.role !== element.role) {
-        throw new ServerError("element_stale", `element ${target.index} of ${where} changed role (${element.role} → ${fresh.role}) — call get_app_state again`);
+        throw new ServerError("element_stale", `element ${target.index} of ${where} changed role (${element.role} → ${fresh.role}) — call get_app_state again`, staleExtra);
       }
       // In-place replacement: same role and geometry but a different label is
       // still a different element (e.g. "Load" → "Confirm").
       if (fresh.label !== element.label) {
-        throw new ServerError("element_stale", `element ${target.index} of ${where} changed label (${element.label} → ${fresh.label}) — call get_app_state again`);
+        throw new ServerError("element_stale", `element ${target.index} of ${where} changed label (${element.label} → ${fresh.label}) — call get_app_state again`, staleExtra);
       }
     }
     if (kind === "semantic") {
@@ -665,6 +702,7 @@ function isInteractiveElement(el) {
   const actions = Array.isArray(el.actions) ? el.actions : [];
   const activeActions = actions.filter((a) => !PASSIVE_ACTIONS.has(a));
   if (!activeActions.length) return false;
+  if (activeActions.some((a) => a === "AXShowAlternateUI" || a === "AXShowDefaultUI")) return true;
   if (WRAPPER_ROLES.has(role)) {
     const hasText = [el.label, el.title, el.description].some((v) => String(v ?? "").trim())
       || (el.value != null && String(el.value).trim() !== "");
@@ -693,14 +731,14 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
       rows = rows.filter((el) => el.focused === true || !el.size || (el.size.w > 1 && el.size.h > 1));
     }
   }
-  if (role) rows = rows.filter((el) => el.role === role);
+  if (role) rows = rows.filter((el) => roleMatches(el.role, role));
   if (query) {
     if (exact) {
       const q = String(query).trim().toLowerCase();
-      rows = rows.filter((el) => [el.label, el.title, el.value].some((v) => v != null && String(v).trim().toLowerCase() === q));
+      rows = rows.filter((el) => [el.label, el.title, el.value, el.identifier, el.help].some((v) => v != null && String(v).trim().toLowerCase() === q));
     } else {
       const q = String(query).toLowerCase();
-      rows = rows.filter((el) => [el.label, el.value, el.role, el.subrole].some((v) => String(v ?? "").toLowerCase().includes(q)));
+      rows = rows.filter((el) => [el.label, el.value, el.role, el.subrole, el.identifier, el.help].some((v) => String(v ?? "").toLowerCase().includes(q)));
     }
   }
   const roleCounts = {};
@@ -727,6 +765,8 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
       row.value = s.slice(0, 200);
       if (s.length > 200) row.value_truncated = true;
     }
+    if (typeof rest.identifier === "string" && rest.identifier.trim() !== "") row.identifier = rest.identifier.slice(0, 80);
+    if (typeof rest.help === "string" && rest.help.trim() !== "") row.help = rest.help.slice(0, 80);
     if (rest.focused === true) row.focused = true;
     if (rest.enabled === false) row.enabled = false;
     if (Array.isArray(rest.actions) && rest.actions.length > 0) row.actions = rest.actions;
@@ -792,8 +832,9 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   // paths; a compact response must never weaken live target revalidation.
   // Ephemeral polls (wait_for) share the filter math without churning the
   // state cache: only the observation a caller can act on earns a state_id.
+  const effectiveQuery = args.query !== undefined ? args.query : args.name;
   const filtered = filterElements(result.elements, {
-    detail: args.detail === "full" ? "full" : "summary", query: args.query,
+    detail: args.detail === "full" ? "full" : "summary", query: effectiveQuery,
     role: args.role, limit: args.limit, offset: args.offset,
     compact: args.detail === "compact" || args.compact === true,
     interactive: args.interactive === true, exact: args.exact === true,
@@ -803,7 +844,7 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   const compact = args.detail === "compact" || args.compact === true;
   const detail = args.detail === "full" ? "full" : compact ? "compact" : "summary";
   const format = args.format === "markdown" ? "markdown" : "json";
-  const options = { detail, window_id: args.window_id ?? null, query: args.query ?? null, role: args.role ?? null,
+  const options = { detail, window_id: args.window_id ?? null, query: effectiveQuery ?? null, role: args.role ?? null,
     interactive: args.interactive === true, exact: args.exact === true,
     limit: args.limit ?? null, offset: args.offset ?? 0, include_ocr: args.include_ocr === true };
   const identity = { name: result.name, pid: result.pid, bundle_id: result.bundle_id, found: result.found };
@@ -833,14 +874,18 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   };
 
   if (format === "markdown") {
+    const partialFooter = "[partial tree: listed controls are real; narrow with query, role, interactive:true, or root_ref]";
     const buildMd = (list, truncatedFlag, extra = {}) => {
       const rendered = formatMarkdownTree(list, { rawElements: result.elements, stateId: state_id });
+      const treeMarkdown = result.truncated === true
+        ? (rendered.markdown ? `${rendered.markdown}\n${partialFooter}` : partialFooter)
+        : rendered.markdown;
       const out = {
         ...result,
         ...filteredPublic,
         format: "markdown",
         state_id,
-        tree_markdown: rendered.markdown,
+        tree_markdown: treeMarkdown,
         returned: rendered.count,
         truncated: truncatedFlag,
         detail,
@@ -889,9 +934,8 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
         previous.truncated || mdView.truncated || previous.treeTruncated || result.truncated === true || args.include_ocr) {
       return { ...mdView, ...(focusedSummary ? { focused_element: focusedSummary } : {}), delta: false, resync_required: true, note: "Full observation: the baseline expired, changed scope, or was incomplete. Use this state_id for the next since read." };
     }
-    const diffRes = formatMarkdownDiff(previous.elements, curList, { rawElements: result.elements, stateId: state_id });
-    const current = new Set(curList.map((el) => el.index));
-    const removed_indices = previous.elements.filter((el) => !current.has(el.index)).map((el) => el.index);
+    const diffRes = formatMarkdownDiff(previous.elements, curList, { prevRawElements: baseline.elements, rawElements: result.elements, stateId: state_id });
+    const removed_indices = diffRes.removedIndices;
     const { tree_markdown: _tm, ...diffBase } = mdView;
     return {
       ...diffBase,
@@ -904,6 +948,7 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
       base_state_id: baseId,
       removed_indices,
       unchanged: diffRes.unchanged,
+      ...(diffRes.reindexed > 0 ? { reindexed: diffRes.reindexed } : {}),
       note: "Markdown diff (+ added, ~ changed, - removed). Returned refs pin the new observation. Re-observe after UI changes.",
     };
   }
@@ -1010,7 +1055,9 @@ async function runActions(computer, args, switched) {
  * match yet"; errors that cannot (stopped, route changed) abort the wait.
  */
 function validateWaitArgs(args) {
-  const { query, role } = args;
+  const { role } = args;
+  if (args.query != null && args.name != null) throw new ServerError("bad_args", "wait_for accepts query or name, not both");
+  const query = args.query !== undefined ? args.query : args.name;
   if (query == null && role == null) throw new ServerError("bad_args", "wait_for needs a query and/or role to watch for");
   if (query != null && typeof query !== "string") throw new ServerError("bad_args", "query must be a string");
   if (role != null && typeof role !== "string") throw new ServerError("bad_args", "role must be a string");
@@ -1263,6 +1310,7 @@ async function consentCheck(computer, name, args) {
   }
   const wholeScreen = args.app_ref == null && (
     (name === "screenshot" && (!refs.length || args.display != null || args.region != null))
+    || (name === "get_app_state" && args.include_screenshot === true && !refs.length)
     || (name === "zoom" && !refs.length)
     || (name === "recording_start" && (args.window_id == null || (computer.platform ?? process.platform) !== "darwin")));
   if (wholeScreen && isStrict() && !consent.anyAllowed(computer.id)) {
@@ -1939,13 +1987,24 @@ async function callTool(params, bindWhen = null) {
     }
     if (name === "find_elements") {
       const st = args.state_id ? appStates.get(args.state_id) : null;
-      if (args.state_id && !st) throw new ServerError("unknown_state", `state_id "${args.state_id}" is unknown or expired — call get_app_state again`);
+      if (args.state_id && !st) {
+        const latestId = latestStateByComputer.get(computer.id);
+        const hasLatest = Boolean(latestId && appStates.has(latestId));
+        const bound = boundApps.get(computer.id) ?? null;
+        throw new ServerError(
+          "unknown_state",
+          hasLatest
+            ? `state_id "${args.state_id}" is unknown or expired — latest valid state_id: "${latestId}" — call get_app_state again`
+            : `state_id "${args.state_id}" is unknown or expired — call get_app_state again`,
+          hasLatest ? { current_state_id: latestId, ...(bound ? { app: bound } : {}) } : (bound ? { app: bound } : null),
+        );
+      }
       if (st) {
         if (st.computerId && st.computerId !== computer.id) {
           throw new ServerError("state_wrong_computer", `state_id "${args.state_id}" belongs to computer "${st.computerId}", not "${computer.id}"`);
         }
         const { roleCounts: _rc, ...filtered } = filterElements(st.elements, {
-          detail: "summary", query: args.query, role: args.role,
+          detail: "summary", query: args.query !== undefined ? args.query : args.name, role: args.role,
           interactive: args.interactive === true, exact: args.exact === true,
           limit: args.limit ?? 20, offset: args.offset ?? 0, compact: true,
         });
@@ -1993,6 +2052,14 @@ async function callTool(params, bindWhen = null) {
     // only the backend) so it can bind the child raster after success.
     let zoomParent = null;
     let boundRaster = null;
+    let pairedShot = null;
+    let pairedShotError = null;
+    const wantsPairedShot = name === "get_app_state" && args.include_screenshot === true;
+    const buildPairedShotArgs = (baseArgs) => ({
+      ...(baseArgs.app_ref !== undefined ? { app_ref: baseArgs.app_ref } : {}),
+      ...(args.window_id !== undefined ? { window_id: args.window_id } : {}),
+      ...(args.max_dimension !== undefined ? { max_dimension: args.max_dimension } : {}),
+    });
     if (name === "zoom") {
       zoomParent = currentRaster(computer.id, args.raster_id);
       if (!Array.isArray(args.region) || args.region.length !== 4) throw new ServerError("bad_args", "zoom needs region [x, y, w, h] in last-raster pixels");
@@ -2063,7 +2130,23 @@ async function callTool(params, bindWhen = null) {
           }
           return r.data;
         };
-        data = name === "type" ? await invokeType(invoke, wireArgs) : await invoke(backendMethod, wireArgs);
+        if (wantsPairedShot) {
+          if (REMOTE_TOOLS.has("screenshot")) {
+            const [stateRes, shotRes] = await Promise.allSettled([
+              invoke(backendMethod, wireArgs),
+              invoke("screenshot", buildPairedShotArgs(wireArgs)),
+            ]);
+            if (stateRes.status === "rejected") throw stateRes.reason;
+            data = stateRes.value;
+            if (shotRes.status === "fulfilled") pairedShot = shotRes.value;
+            else pairedShotError = shotRes.reason;
+          } else {
+            data = await invoke(backendMethod, wireArgs);
+            pairedShotError = new ServerError("unsupported_on_backend", '"screenshot" is not available on this remote');
+          }
+        } else {
+          data = name === "type" ? await invokeType(invoke, wireArgs) : await invoke(backendMethod, wireArgs);
+        }
         trackedOk = true;
         trackedResult = data;
       } finally {
@@ -2087,6 +2170,24 @@ async function callTool(params, bindWhen = null) {
       if (backendMethod === "zoom") boundRaster = bindZoomRaster(computer, zoomParent, args.region, ex.filesLocal ? data?.file ?? data?.path : null, data?.file ?? data?.path);
       if (name === "get_app_state") {
         data = observeState(computer, wireArgs.app_ref, data, args, bindWhen);
+        if (wantsPairedShot) {
+          if (pairedShot && (pairedShot.file || pairedShot.path)) {
+            boundRaster = ex.filesLocal
+              ? bindRaster(computer, pairedShot)
+              : bindRaster(computer, { ...pairedShot, file: null, path: null }, pairedShot.file ?? pairedShot.path);
+            const shotRasterId = boundRaster?.raster_id ?? null;
+            data.screenshot = { ...pairedShot, ok: true, ...(shotRasterId ? { raster_id: shotRasterId } : {}) };
+            if (shotRasterId) data.raster_id = shotRasterId;
+          } else {
+            data.screenshot = {
+              ok: false,
+              error: {
+                code: pairedShotError?.code ?? "screenshot_failed",
+                message: pairedShotError?.message ?? (pairedShotError ? String(pairedShotError) : "paired screenshot failed"),
+              },
+            };
+          }
+        }
       }
       if (backendMethod === "probe") Object.assign(data, { via: ex.kind, app: ex.app ?? null });
       if (backendMethod === "probe" && data?.app?.version && data.app.version !== APP_VERSION) {
@@ -2130,9 +2231,25 @@ async function callTool(params, bindWhen = null) {
       inFlight++;
       try {
         dispatched = true;
-        data = await withStepPacing(pacing, () => (name === "type"
-          ? invokeType((tool, a) => backend[BACKEND_METHOD[tool] ?? tool](a), cleanPrepared)
-          : backend[backendMethod](cleanPrepared)));
+        if (wantsPairedShot) {
+          if (typeof backend.screenshot === "function") {
+            const [stateRes, shotRes] = await Promise.allSettled([
+              withStepPacing(pacing, () => backend[backendMethod](cleanPrepared)),
+              backend.screenshot(buildPairedShotArgs(cleanPrepared)),
+            ]);
+            if (stateRes.status === "rejected") throw stateRes.reason;
+            data = stateRes.value;
+            if (shotRes.status === "fulfilled") pairedShot = shotRes.value;
+            else pairedShotError = shotRes.reason;
+          } else {
+            data = await withStepPacing(pacing, () => backend[backendMethod](cleanPrepared));
+            pairedShotError = new ServerError("unsupported_on_backend", '"screenshot" is not implemented on this backend');
+          }
+        } else {
+          data = await withStepPacing(pacing, () => (name === "type"
+            ? invokeType((tool, a) => backend[BACKEND_METHOD[tool] ?? tool](a), cleanPrepared)
+            : backend[backendMethod](cleanPrepared)));
+        }
         trackedOk = true;
         trackedResult = data;
       } finally {
@@ -2149,6 +2266,22 @@ async function callTool(params, bindWhen = null) {
       if (backendMethod === "zoom") boundRaster = bindZoomRaster(computer, zoomParent, args.region, data?.file ?? data?.path);
       if (name === "get_app_state") {
         data = observeState(computer, prepared.app_ref, data, args, bindWhen);
+        if (wantsPairedShot) {
+          if (pairedShot && (pairedShot.file || pairedShot.path)) {
+            boundRaster = bindRaster(computer, pairedShot);
+            const shotRasterId = boundRaster?.raster_id ?? null;
+            data.screenshot = { ...pairedShot, ok: true, ...(shotRasterId ? { raster_id: shotRasterId } : {}) };
+            if (shotRasterId) data.raster_id = shotRasterId;
+          } else {
+            data.screenshot = {
+              ok: false,
+              error: {
+                code: pairedShotError?.code ?? "screenshot_failed",
+                message: pairedShotError?.message ?? (pairedShotError ? String(pairedShotError) : "paired screenshot failed"),
+              },
+            };
+          }
+        }
       }
       if (backendMethod === "probe" && computer.transport === "local") {
         // Direct mode: permissions belong to whatever hosts this server. Say so.
@@ -2381,19 +2514,22 @@ async function callTool(params, bindWhen = null) {
       note: "The capture is on disk at the returned path, but inlining it would exceed this host's single-message budget and drop the connection. Capture one display, a region, or an app window, or call zoom on this raster to get a viewable image.",
     });
     const imageMime = (bytes) => (bytes[0] === 0xff ? "image/jpeg" : "image/png");
+    const imageSource = (name === "screenshot" || name === "zoom" || name === "browser_screenshot")
+      ? data
+      : (name === "get_app_state" && args.include_screenshot === true && data?.screenshot?.ok === true ? data.screenshot : null);
     // A spawned container's or ssh computer's captures are read back over its
     // transport, under the same budget as a local file.
-    if ((name === "screenshot" || name === "zoom" || name === "browser_screenshot") && typeof ex?.readImage === "function" && (data.file || data.path)) {
+    if (imageSource && typeof ex?.readImage === "function" && (imageSource.file || imageSource.path)) {
       const maxBytes = Math.floor(INLINE_IMAGE_MAX_BYTES / 4) * 3;
-      const image = await ex.readImage(data.file || data.path, { maxBytes });
-      if (!image.data) data.image_omitted = image.reason ? { reason: image.reason, note: image.note } : omitted(image.bytes);
+      const image = await ex.readImage(imageSource.file || imageSource.path, { maxBytes });
+      if (!image.data) imageSource.image_omitted = image.reason ? { reason: image.reason, note: image.note } : omitted(image.bytes);
       else imageBlock = { type: "image", mimeType: imageMime(image.data), data: image.data.toString("base64") };
     }
-    if ((name === "screenshot" || name === "zoom" || name === "browser_screenshot") && computer.transport === "local" && (data.file || data.path)) {
-      const file = data.file || data.path;
+    if (imageSource && computer.transport === "local" && (imageSource.file || imageSource.path)) {
+      const file = imageSource.file || imageSource.path;
       const size = fs.statSync(file).size;
       if (encodedSize(size) > INLINE_IMAGE_MAX_BYTES) {
-        data.image_omitted = omitted(size);
+        imageSource.image_omitted = omitted(size);
       } else {
         const bytes = fs.readFileSync(file);
         imageBlock = { type: "image", mimeType: imageMime(bytes), data: bytes.toString("base64") };
@@ -2404,7 +2540,20 @@ async function callTool(params, bindWhen = null) {
       if (grant) data.grant = grant;
     }
     const valueUnverified = isStrict() && name === "set_value" && data?.verified === false;
-    if (valueUnverified) data = { ...data, ok: false, error: { code: "value_not_verified", message: "Value readback did not confirm the requested text. Observe before choosing another action; do not replay sent input." } };
+    if (valueUnverified) {
+      const valueHint = recoveryHint("value_not_verified", { action_sent: true })?.hint;
+      data = {
+        ...data,
+        ok: false,
+        error: { code: "value_not_verified", message: "Value readback did not confirm the requested text. Observe before choosing another action; do not replay sent input." },
+        ...(valueHint ? { hint: valueHint } : {}),
+      };
+    } else if (name === "set_value" && data?.verified === false) {
+      data = {
+        ...data,
+        hint: [data.hint, "set_value readback did not confirm the text; click or focus the control and use type instead, then verify with get_value."].filter(Boolean).join(" "),
+      };
+    }
     const content = [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, ...(sink.reacquired ? { target_reacquired: true } : {}), ...(sink.focusGate ? { focus_gate: sink.focusGate } : {}), ...data, ...(sink.rasterId ? { target_raster_id: sink.rasterId } : {}) }), (key, value) => key === "native_ref" ? undefined : value) }];
     if (imageBlock) content.push(imageBlock);
     if ((name === "screenshot" && (data?.file || data?.path) && data?.pixels?.w > 0 && data?.pixels?.h > 0) ||
@@ -2491,8 +2640,11 @@ async function callTool(params, bindWhen = null) {
     // (for example a headless Linux host with no DISPLAY to inspect).
     const grant = name === "request_access" ? grantReport() : null;
     const code = err.code === "cancelled" ? cancelledCode() : err.code ?? "tool_error";
+    const latestId = code === "element_stale" ? latestStateByComputer.get(computer.id) : null;
+    const staleStateExtra = latestId && appStates.has(latestId) ? { current_state_id: latestId } : null;
     return { content: [{ type: "text", text: JSON.stringify(fail(computer, code, err.message ?? String(err), {
       tool: name, switched,
+      ...(staleStateExtra ?? {}),
       ...(err.extra ?? {}),
       ...(err.repair ? { repair: err.repair } : {}),
       ...(grant ? { grant } : {}),
@@ -2523,11 +2675,24 @@ function validateToolArgs(computer, name, out) {
     if (out.limit != null && (!Number.isSafeInteger(out.limit) || out.limit < 1 || out.limit > 200)) throw new ServerError("bad_args", "limit must be an integer 1..200");
     if (out.offset != null && (!Number.isSafeInteger(out.offset) || out.offset < 0)) throw new ServerError("bad_args", "offset must be a non-negative integer");
     if (out.query != null && typeof out.query !== "string") throw new ServerError("bad_args", "query must be a string");
+    if (out.name != null && typeof out.name !== "string") throw new ServerError("bad_args", "name must be a string");
+    if (out.query != null && out.name != null) throw new ServerError("bad_args", "pass query or name, not both");
     if (out.role != null && typeof out.role !== "string") throw new ServerError("bad_args", "role must be a string");
     if (out.ocr_region != null && (!Array.isArray(out.ocr_region) || out.ocr_region.length !== 4)) throw new ServerError("bad_args", "ocr_region must be [x, y, w, h] in screen points");
     if (out.root_ref != null && out.parent_ref != null) throw new ServerError("bad_args", "pass root_ref or parent_ref, not both");
     const rootRef = out.root_ref ?? out.parent_ref;
     if (rootRef != null && !elementRefTarget(rootRef)) throw new ServerError("bad_target", "root_ref must be a returned element ref (s-...:<index>)");
+  }
+  if (name === "get_app_state") {
+    if (out.include_screenshot != null && typeof out.include_screenshot !== "boolean") {
+      throw new ServerError("bad_args", "include_screenshot must be true or false");
+    }
+    if (out.max_dimension != null && (!Number.isSafeInteger(out.max_dimension) || out.max_dimension < 256 || out.max_dimension > 8192)) {
+      throw new ServerError("bad_args", "max_dimension must be an integer 256..8192");
+    }
+    if (out.include_screenshot === true && GRANT && !GRANT.has("screenshot")) {
+      throw new ServerError("not_granted", 'include_screenshot requires "screenshot", which is outside this session\'s capability grant');
+    }
   }
   if (name === "screenshot" && out.window_id != null) {
     if (!Number.isSafeInteger(out.window_id) || out.window_id < 0) {
@@ -2622,9 +2787,13 @@ async function prepareArgs(computer, name, args, resolve, sink) {
       out.root_path = Array.isArray(element.path) ? element.path : [];
       if (out.app_ref == null && state.app_ref) out.app_ref = state.app_ref;
     }
+    if (out.query === undefined && out.name !== undefined) out.query = out.name;
+    delete out.name;
     delete out.root_ref;
     delete out.parent_ref;
     delete out.format;
+    delete out.include_screenshot;
+    delete out.max_dimension;
     out.compact = out.detail === "compact";
     out.detail = out.detail === "full" ? "full" : "summary";
     if (out.interactive !== true) delete out.interactive;
@@ -2718,8 +2887,8 @@ async function callToolRecorded(params, refused = null) {
     const now = Date.now();
     singleActions = now - lastSingleActionAt < 60_000 ? singleActions + 1 : 1;
     lastSingleActionAt = now;
-    if (singleActions % 3 === 0) {
-      body.hint = [body.hint, "For remaining known steps, use run_actions with observe:true to act and verify in one call. Stop for new UI decisions or approval; never replay sent input."].filter(Boolean).join(" ");
+    if (singleActions >= 2 && singleActions % 2 === 0) {
+      body.hint = [body.hint, 'For remaining known steps, use run_actions (up to 64 steps with observe: { since: "latest", format: "markdown" }) or run_script (cu.app(...)). Stop for new UI decisions or approval; never replay sent input.'].filter(Boolean).join(" ");
       result.content[0].text = JSON.stringify(body);
     }
   }

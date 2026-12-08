@@ -20,4 +20,4 @@ async function discoverEndpoints(pid, run) {
 const engine = createChromiumEngine({ discoverEndpoints });
 
 export { matchesRenderer };
-export const { chromiumPointer, chromiumInsertText, clearCdpPool } = engine;
+export const { chromiumPointer, chromiumInsertText, clearCdpPool, hasCachedNegativeEndpoint } = engine;

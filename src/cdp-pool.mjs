@@ -86,12 +86,20 @@ export class CdpTargetPool {
     this.channels = new Map();
   }
 
+  hasNegativeEndpoint(pid) {
+    const cached = this.endpointsByPid.get(pid);
+    return Boolean(cached && cached.error && Date.now() < cached.expiresAt);
+  }
+
   async getEndpoints(pid, run, { bypassCache = false, extra } = {}) {
     if (!bypassCache) {
       const cached = this.endpointsByPid.get(pid);
       if (cached && Date.now() < cached.expiresAt) {
-        if (cached.error) throw cached.error;
-        return { urls: cached.urls, fromCache: true };
+        if (cached.error) {
+          if (extra?.cacheNegative === true && extra?.bypassNegative !== true) throw cached.error;
+        } else {
+          return { urls: cached.urls, fromCache: true };
+        }
       }
     }
     try {
@@ -502,5 +510,11 @@ export function createChromiumEngine({ discoverEndpoints, matchTarget = matchesR
     }
   }
 
-  return { chromiumPointer, chromiumInsertText, resolveTarget, clearCdpPool, poolFor };
+  function hasCachedNegativeEndpoint(pid, key) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    const pool = typeof key === "function" || (typeof key === "object" && key !== null) ? runPools.get(key) : defaultPool;
+    return Boolean(pool?.hasNegativeEndpoint(pid));
+  }
+
+  return { chromiumPointer, chromiumInsertText, resolveTarget, clearCdpPool, poolFor, hasCachedNegativeEndpoint };
 }

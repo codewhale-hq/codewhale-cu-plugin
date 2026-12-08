@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { throwIfAborted, wait } from "./exec.mjs";
 import { elementRefTarget } from "./tools.mjs";
+import { roleMatches } from "./observation-format.mjs";
 
 export const MAX_BATCH_STEPS = 64;
 export const MAX_BATCH_WALL_MS = 60_000;
@@ -11,9 +12,30 @@ export const STALE_RECOVERY_TIMEOUT_MS = 1_500;
 export const MAX_EXPECT_CHECKS = 4;
 
 const SHORTHAND_ACTIONS = ["click", "type", "pointer", "key"];
-const FIND_KEYS = new Set(["query", "role", "exact", "interactive", "app_ref", "window_id", "timeout_ms", "nth"]);
+const FIND_KEYS = new Set(["query", "name", "role", "exact", "interactive", "app_ref", "window_id", "root_ref", "timeout_ms", "nth"]);
+const EDITABLE_FIND_ROLES = new Set([
+  "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField",
+  "text", "entry", "password text", "spin button", "combo box",
+  "Edit", "Document", "ComboBox",
+]);
+const PASSIVE_FIND_ROLES = new Set([
+  "AXStaticText", "AXGroup", "AXGenericElement", "AXUnknown", "AXHeading", "AXImage",
+  "AXScrollArea", "AXSplitGroup", "AXWebArea", "AXWindow", "AXLayoutArea",
+  "label", "panel", "filler", "frame", "scroll pane", "document web", "section", "heading", "image",
+  "Text", "Pane", "Group", "Window", "Image",
+]);
+const CLICKABLE_FIND_ROLES = new Set([
+  "AXButton", "AXMenuItem", "AXMenuBarItem", "AXMenuButton", "AXPopUpButton",
+  "AXCheckBox", "AXRadioButton", "AXSwitch", "AXLink", "AXTab", "AXRow", "AXCell",
+  "AXDisclosureTriangle", "AXSlider", "AXIncrementor",
+  "push button", "toggle button", "check box", "radio button", "menu item",
+  "check menu item", "radio menu item", "link", "page tab", "list item", "tree item", "table cell",
+  "Button", "MenuItem", "CheckBox", "RadioButton", "Hyperlink", "TabItem", "ListItem", "TreeItem",
+]);
+const EDIT_FIND_TOOLS = new Set(["type", "set_value", "select_text"]);
+const CLICK_FIND_TOOLS = new Set(["click", "left_click", "double_click", "triple_click", "right_click", "middle_click", "perform_action"]);
 const CHECK_KEYS = new Set([
-  "query", "role", "text", "gone", "value", "value_contains",
+  "query", "name", "role", "text", "gone", "value", "value_contains",
   "enabled", "focused", "exact", "interactive", "app_ref", "window_id",
   "timeout_ms", "state", "timeout",
 ]);
@@ -27,14 +49,41 @@ function isPlainObject(v) {
   return Boolean(v && typeof v === "object" && !Array.isArray(v));
 }
 
+function actionCompatibleHits(hits, toolName) {
+  if (!toolName) return hits;
+  if (EDIT_FIND_TOOLS.has(toolName)) {
+    return hits.filter((el) => EDITABLE_FIND_ROLES.has(el.role));
+  }
+  if (CLICK_FIND_TOOLS.has(toolName)) {
+    return hits.filter((el) => {
+      if (PASSIVE_FIND_ROLES.has(el.role)) return false;
+      if (CLICKABLE_FIND_ROLES.has(el.role)) return true;
+      return Array.isArray(el.actions) && el.actions.some((a) => ["AXPress", "AXPick", "AXConfirm", "click", "press", "activate", "Invoke"].includes(a));
+    });
+  }
+  return hits;
+}
+
+function withDefaultScope(obj, defaultScope) {
+  if (!defaultScope || !isPlainObject(obj)) return obj;
+  const out = { ...obj };
+  if (out.app_ref === undefined && defaultScope.app_ref !== undefined) out.app_ref = defaultScope.app_ref;
+  if (out.window_id === undefined && defaultScope.window_id !== undefined) out.window_id = defaultScope.window_id;
+  return out;
+}
+
 export function validateCheckSpec(spec, label, computer, validateToolArgs, ServerError) {
   if (!isPlainObject(spec)) throw new ServerError("bad_args", `${label} must be an object`);
   for (const key of Object.keys(spec)) {
     if (!CHECK_KEYS.has(key)) throw new ServerError("bad_args", `${label} does not accept "${key}"`);
   }
-  const hasPred = ["query", "role", "text", "value", "value_contains", "enabled", "focused"].some((k) => spec[k] !== undefined);
-  if (!hasPred) throw new ServerError("bad_args", `${label} needs at least one condition (query, role, text, value, value_contains, enabled, or focused)`);
-  if (spec.query !== undefined && (typeof spec.query !== "string" || !spec.query.trim())) throw new ServerError("bad_args", `${label} query must be a non-empty string`);
+  if (spec.query !== undefined && spec.name !== undefined) {
+    throw new ServerError("bad_args", `${label} accepts query or name, not both`);
+  }
+  const normalizedQuery = spec.query !== undefined ? spec.query : spec.name;
+  const hasPred = normalizedQuery !== undefined || ["role", "text", "value", "value_contains", "enabled", "focused"].some((k) => spec[k] !== undefined);
+  if (!hasPred) throw new ServerError("bad_args", `${label} needs at least one condition (query, name, role, text, value, value_contains, enabled, or focused)`);
+  if (normalizedQuery !== undefined && (typeof normalizedQuery !== "string" || !normalizedQuery.trim())) throw new ServerError("bad_args", `${label} query must be a non-empty string`);
   if (spec.role !== undefined && (typeof spec.role !== "string" || !spec.role.trim())) throw new ServerError("bad_args", `${label} role must be a non-empty string`);
   if (spec.text !== undefined && (typeof spec.text !== "string" || !spec.text.trim())) throw new ServerError("bad_args", `${label} text must be a non-empty string`);
   if (spec.value !== undefined && typeof spec.value !== "string") throw new ServerError("bad_args", `${label} value must be a string`);
@@ -61,8 +110,10 @@ export function validateCheckSpec(spec, label, computer, validateToolArgs, Serve
   if (spec.app_ref !== undefined) scope.app_ref = spec.app_ref;
   if (spec.window_id !== undefined) scope.window_id = spec.window_id;
   if (Object.keys(scope).length) validateToolArgs(computer, "get_app_state", scope);
+  const { name: _name, ...restSpec } = spec;
   return {
-    ...spec,
+    ...restSpec,
+    ...(normalizedQuery !== undefined ? { query: normalizedQuery } : {}),
     gone: spec.gone === true || spec.state === "absent",
     timeout_ms: timeoutMs,
   };
@@ -72,13 +123,17 @@ export function validateFindSelector(selector, label, computer, validateToolArgs
   if (!isPlainObject(selector)) throw new ServerError("bad_args", `${label} must be a selector object`);
   for (const key of Object.keys(selector)) {
     if (!FIND_KEYS.has(key)) {
-      throw new ServerError("bad_args", `${label} needs a nonempty query and/or exact role, with optional exact/interactive/app_ref/window_id/timeout_ms/nth`);
+      throw new ServerError("bad_args", `${label} needs a nonempty query/name and/or role, with optional exact/interactive/app_ref/window_id/root_ref/timeout_ms/nth`);
     }
   }
-  if ((selector.query !== undefined && (typeof selector.query !== "string" || !selector.query.trim()))
+  if (selector.query !== undefined && selector.name !== undefined) {
+    throw new ServerError("bad_args", `${label} accepts query or name, not both`);
+  }
+  const normalizedQuery = selector.query !== undefined ? selector.query : selector.name;
+  if ((normalizedQuery !== undefined && (typeof normalizedQuery !== "string" || !normalizedQuery.trim()))
     || (selector.role !== undefined && (typeof selector.role !== "string" || !selector.role.trim()))
-    || (!selector.query && !selector.role)) {
-    throw new ServerError("bad_args", `${label} needs a nonempty query and/or exact role, with optional exact/interactive/app_ref/window_id/timeout_ms/nth`);
+    || (!normalizedQuery && !selector.role)) {
+    throw new ServerError("bad_args", `${label} needs a nonempty query/name and/or role, with optional exact/interactive/app_ref/window_id/root_ref/timeout_ms/nth`);
   }
   if (selector.timeout_ms !== undefined && (!Number.isFinite(selector.timeout_ms) || selector.timeout_ms < 0 || selector.timeout_ms > MAX_FIND_TIMEOUT_MS)) {
     throw new ServerError("bad_args", `${label} timeout_ms must be 0..${MAX_FIND_TIMEOUT_MS}`);
@@ -86,34 +141,42 @@ export function validateFindSelector(selector, label, computer, validateToolArgs
   if (selector.nth !== undefined && (!Number.isSafeInteger(selector.nth) || selector.nth < 0)) {
     throw new ServerError("bad_args", `${label} nth must be a non-negative integer`);
   }
+  const { name: _name, ...restSelector } = selector;
+  const normalized = {
+    ...restSelector,
+    ...(normalizedQuery !== undefined ? { query: normalizedQuery } : {}),
+  };
   const stateCheck = {};
-  for (const k of ["query", "role", "exact", "interactive", "app_ref", "window_id"]) {
-    if (selector[k] !== undefined) stateCheck[k] = selector[k];
+  for (const k of ["query", "role", "exact", "interactive", "app_ref", "window_id", "root_ref"]) {
+    if (normalized[k] !== undefined) stateCheck[k] = normalized[k];
   }
   validateToolArgs(computer, "get_app_state", stateCheck);
-  return selector;
+  return normalized;
 }
 
-function validateBatchFinds(find, resolvedName, resolvedArgs, computer, index, TOOLS, validateToolArgs, ServerError) {
+function validateBatchFinds(find, resolvedName, resolvedArgs, computer, index, TOOLS, validateToolArgs, ServerError, defaultScope = null) {
   if (find === undefined) return {};
   if (!isPlainObject(find)) throw new ServerError("bad_args", `step ${index} find must be a selector or target-field map`);
-  const isDirectSelector = ["query", "role", "exact", "interactive", "nth", "timeout_ms"].some((k) => Object.hasOwn(find, k));
+  const isDirectSelector = ["query", "name", "role", "exact", "interactive", "nth", "timeout_ms", "root_ref"].some((k) => Object.hasOwn(find, k));
   const fields = isDirectSelector ? { target: find } : find;
   if (!Object.keys(fields).length) throw new ServerError("bad_args", `step ${index} find is empty`);
   const toolDef = TOOLS.find((tool) => tool.name === resolvedName);
   let scope;
-  for (const [field, selector] of Object.entries(fields)) {
+  const normalizedFields = {};
+  for (const [field, rawSelector] of Object.entries(fields)) {
     if (!["target", "from_target", "to"].includes(field) || !toolDef?.inputSchema?.properties?.[field] || resolvedArgs[field] !== undefined) {
       throw new ServerError("bad_args", `step ${index} find cannot replace or supply ${field}`);
     }
-    validateFindSelector(selector, `step ${index} find`, computer, validateToolArgs, ServerError);
-    const current = { app_ref: selector.app_ref, window_id: selector.window_id };
+    const scoped = withDefaultScope(rawSelector, defaultScope);
+    const selector = validateFindSelector(scoped, `step ${index} find`, computer, validateToolArgs, ServerError);
+    const current = { app_ref: selector.app_ref, window_id: selector.window_id, root_ref: selector.root_ref };
     if (scope && !isDeepStrictEqual(scope, current)) {
       throw new ServerError("bad_args", `step ${index} named targets must share an app/window scope`);
     }
     scope = current;
+    normalizedFields[field] = selector;
   }
-  return fields;
+  return normalizedFields;
 }
 
 export function validateBatchPlan(args, ctx) {
@@ -131,6 +194,16 @@ export function validateBatchPlan(args, ctx) {
     }
     delayMs = args.delay_ms;
   }
+  const defaultScope = {};
+  if (args.app_ref !== undefined) {
+    if (!isPlainObject(args.app_ref)) throw new ServerError("bad_args", "app_ref must be an object");
+    defaultScope.app_ref = args.app_ref;
+  }
+  if (args.window_id !== undefined) defaultScope.window_id = args.window_id;
+  if (Object.keys(defaultScope).length) {
+    validateToolArgs(computer, "get_app_state", defaultScope);
+  }
+  const hasDefaultScope = Object.keys(defaultScope).length > 0;
   const steps = args.steps.map((rawStep, i) => {
     if (!isPlainObject(rawStep)) throw new ServerError("bad_args", `step ${i} needs a tool name`);
     const shorthands = SHORTHAND_ACTIONS.filter((k) => Object.hasOwn(rawStep, k));
@@ -183,14 +256,16 @@ export function validateBatchPlan(args, ctx) {
       throw new ServerError("bad_args", `step ${i} needs a tool name`);
     }
 
-    const preWait = rawPreWait !== undefined ? validateCheckSpec(rawPreWait, `step ${i} wait_for`, computer, validateToolArgs, ServerError) : null;
+    const preWait = rawPreWait !== undefined
+      ? validateCheckSpec(hasDefaultScope ? withDefaultScope(rawPreWait, defaultScope) : rawPreWait, `step ${i} wait_for`, computer, validateToolArgs, ServerError)
+      : null;
     let expects = [];
     if (rawExpect !== undefined) {
       const list = Array.isArray(rawExpect) ? rawExpect : [rawExpect];
       if (list.length < 1 || list.length > MAX_EXPECT_CHECKS) {
         throw new ServerError("bad_args", `step ${i} expect accepts 1..${MAX_EXPECT_CHECKS} checks`);
       }
-      expects = list.map((spec, idx) => validateCheckSpec(spec, `step ${i} expect[${idx}]`, computer, validateToolArgs, ServerError));
+      expects = list.map((spec, idx) => validateCheckSpec(hasDefaultScope ? withDefaultScope(spec, defaultScope) : spec, `step ${i} expect[${idx}]`, computer, validateToolArgs, ServerError));
     }
 
     if (tool === null) {
@@ -209,20 +284,34 @@ export function validateBatchPlan(args, ctx) {
     if (resolved.args.computer !== undefined && resolved.args.computer !== computer.id) {
       throw new ServerError("bad_args", `step ${i} cannot select another computer through an alias`);
     }
+    const toolDef = TOOLS.find((t) => t.name === resolved.name);
+    const stepInput = { ...input };
+    if (hasDefaultScope && toolDef?.inputSchema?.properties) {
+      if (defaultScope.app_ref !== undefined && toolDef.inputSchema.properties.app_ref && stepInput.app_ref === undefined && resolved.args.app_ref === undefined) {
+        stepInput.app_ref = defaultScope.app_ref;
+        resolved.args.app_ref = defaultScope.app_ref;
+      }
+      if (defaultScope.window_id !== undefined && toolDef.inputSchema.properties.window_id && stepInput.window_id === undefined && resolved.args.window_id === undefined) {
+        if (!(resolved.name === "screenshot" && (stepInput.display !== undefined || stepInput.region !== undefined))) {
+          stepInput.window_id = defaultScope.window_id;
+          resolved.args.window_id = defaultScope.window_id;
+        }
+      }
+    }
     validateToolArgs(computer, resolved.name, resolved.args);
     if (["run_actions", "run_script", "trajectory_replay", "ui_live_frame", "ui_control"].includes(resolved.name)) {
       throw new ServerError("bad_args", "run_actions cannot nest, run scripts, replay, or invoke app-only UI tools");
     }
-    if (isConsentDecision(tool, input)) {
+    if (isConsentDecision(tool, stepInput)) {
       throw new ServerError("bad_args", "consent decisions cannot be a run_actions step — record each one as its own consent call after the user answers");
     }
-    if (isStrict() && needsUserDecision(tool, input)) {
+    if (isStrict() && needsUserDecision(tool, stepInput)) {
       throw new ServerError("consent_needs_user", `${tool} needs the user's own approval as its own call, not a run_actions step`);
     }
     if (GRANT && !GRANT.has(tool) && !GRANT.has(resolved.name)) {
       throw new ServerError("not_granted", `step ${i} is outside this session's capability grant`);
     }
-    const finds = validateBatchFinds(rawFind, resolved.name, resolved.args, computer, i, TOOLS, validateToolArgs, ServerError);
+    const finds = validateBatchFinds(rawFind, resolved.name, resolved.args, computer, i, TOOLS, validateToolArgs, ServerError, hasDefaultScope ? defaultScope : null);
     if ((preWait || expects.length || Object.keys(finds).length) && GRANT && !GRANT.has("get_app_state")) {
       throw new ServerError("not_granted", `step ${i} observation check is outside this session's capability grant`);
     }
@@ -231,19 +320,19 @@ export function validateBatchPlan(args, ctx) {
         throw new ServerError("bad_args", `step ${i} ${tool} requires "${field}"`);
       }
     }
-    return { tool, resolvedName: resolved.name, arguments: input, finds, preWait, expects };
+    return { tool, resolvedName: resolved.name, arguments: stepInput, finds, preWait, expects };
   });
-  return { steps, delayMs };
+  return { steps, delayMs, defaultScope: hasDefaultScope ? defaultScope : null };
 }
 
 function matchesLocator(el, check) {
-  if (check.role && el.role !== check.role) return false;
+  if (check.role && !roleMatches(el.role, check.role)) return false;
   if (check.query) {
     const q = String(check.query).trim().toLowerCase();
     if (check.exact) {
-      if (![el.label, el.title, el.value].some((v) => v != null && String(v).trim().toLowerCase() === q)) return false;
+      if (![el.label, el.title, el.value, el.identifier, el.help].some((v) => v != null && String(v).trim().toLowerCase() === q)) return false;
     } else {
-      if (![el.label, el.title, el.value, el.role, el.subrole].some((v) => String(v ?? "").toLowerCase().includes(q))) return false;
+      if (![el.label, el.title, el.value, el.identifier, el.help, el.role, el.subrole].some((v) => String(v ?? "").toLowerCase().includes(q))) return false;
     }
   }
   if (check.text) {
@@ -329,7 +418,7 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
   }
 }
 
-export async function pollFindFields(finds, { computer, callTool, filterElements, appStates, fail, deadline }) {
+export async function pollFindFields(finds, { computer, callTool, filterElements, appStates, fail, deadline, toolName = null }) {
   const entries = Object.entries(finds);
   const multiple = entries.length > 1;
   const firstSel = entries[0][1];
@@ -339,10 +428,17 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
   for (;;) {
     throwIfAborted();
     const lookup = multiple
-      ? { app_ref: firstSel.app_ref, window_id: firstSel.window_id, detail: "full", limit: 200 }
+      ? {
+          app_ref: firstSel.app_ref,
+          window_id: firstSel.window_id,
+          ...(firstSel.root_ref !== undefined ? { root_ref: firstSel.root_ref } : {}),
+          detail: "full",
+          limit: 200,
+        }
       : {
           app_ref: firstSel.app_ref,
           window_id: firstSel.window_id,
+          ...(firstSel.root_ref !== undefined ? { root_ref: firstSel.root_ref } : {}),
           query: firstSel.query,
           role: firstSel.role,
           ...(firstSel.exact ? { exact: true } : {}),
@@ -391,7 +487,12 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
         ref: `${state.state_id}:${el.index}`,
       }));
 
-      if (allHits.length <= 1 && state.tree_truncated && query.nth === undefined) {
+      const hasQuery = typeof query.query === "string" && query.query.trim().length > 0;
+      if (allHits.length === 0 && state.tree_truncated && query.nth === undefined) {
+        retryableMiss = fail(computer, "observation_incomplete", "Named lookup matched 0 elements in a truncated observation. Narrow query/role, pass root_ref/window_id, or observe explicitly.", { phase: "find", target_field: field, candidates, matched: 0 });
+        break;
+      }
+      if (allHits.length === 1 && state.tree_truncated && query.nth === undefined && !hasQuery) {
         hardFailure = fail(computer, "observation_incomplete", "Named lookup cannot prove uniqueness in an incomplete observation. Narrow the app/window or observe and select a target explicitly.", { phase: "find", target_field: field, candidates, matched: allHits.length });
         break;
       }
@@ -415,6 +516,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
       }
 
       if (allHits.length > 1) {
+        let pool = allHits;
         if (query.query && !query.exact) {
           const qLower = query.query.trim().toLowerCase();
           const exactHits = allHits.filter((el) => [el.label, el.title].some((v) => v != null && String(v).trim().toLowerCase() === qLower));
@@ -424,6 +526,14 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
             matchedElements[field] = { ...picked, ref: `${state.state_id}:${picked.index}` };
             continue;
           }
+          if (exactHits.length > 1) pool = exactHits;
+        }
+        const compat = actionCompatibleHits(pool, toolName);
+        if (compat.length === 1) {
+          const picked = compat[0];
+          resolvedTargets[field] = { type: "element", state_id: state.state_id, index: picked.index };
+          matchedElements[field] = { ...picked, ref: `${state.state_id}:${picked.index}` };
+          continue;
         }
         hardFailure = fail(computer, "element_ambiguous", "Named batch target must match exactly one element. Narrow query/role or observe the app before acting.", { phase: "find", target_field: field, candidates, matched: allHits.length });
         break;
@@ -442,7 +552,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
   }
 }
 
-function lookupCachedTargetMeta(target, computerId, appStates) {
+export function lookupCachedTargetMeta(target, computerId, appStates) {
   let parsed = null;
   if (typeof target === "string") parsed = elementRefTarget(target);
   else if (isPlainObject(target) && target.type === "element" && target.state_id && Number.isSafeInteger(target.index)) {
@@ -482,6 +592,10 @@ export async function executeBatch(computer, args, switched, ctx) {
     plan = validateBatchPlan(args, { ...ctx, computer });
     if (args.observe !== undefined && args.observe !== false) {
       observe = parseObserveOption(computer, args.observe, { defaultSince: true });
+      if (plan.defaultScope) {
+        if (observe.app_ref === undefined && plan.defaultScope.app_ref !== undefined) observe.app_ref = plan.defaultScope.app_ref;
+        if (observe.window_id === undefined && plan.defaultScope.window_id !== undefined) observe.window_id = plan.defaultScope.window_id;
+      }
       await prepareArgs(computer, "get_app_state", observe, null, {});
     }
   } catch (error) {
@@ -569,7 +683,7 @@ export async function executeBatch(computer, args, switched, ctx) {
 
       const input = { ...step.arguments, computer: computer.id };
       if (!body && step.tool !== null && Object.keys(step.finds).length) {
-        const found = await pollFindFields(step.finds, { computer, callTool, filterElements, appStates, fail, deadline: batchDeadline });
+        const found = await pollFindFields(step.finds, { computer, callTool, filterElements, appStates, fail, deadline: batchDeadline, toolName: step.resolvedName ?? step.tool });
         if (!found.ok) {
           failPhase = "find";
           body = found.body;
@@ -601,7 +715,7 @@ export async function executeBatch(computer, args, switched, ctx) {
               ...(cachedMeta.window_id !== undefined ? { window_id: cachedMeta.window_id } : {}),
               timeout_ms: STALE_RECOVERY_TIMEOUT_MS,
             },
-          }, { computer, callTool, filterElements, appStates, fail, deadline: batchDeadline });
+          }, { computer, callTool, filterElements, appStates, fail, deadline: batchDeadline, toolName: step.resolvedName ?? step.tool });
           if (recovered.ok && recovered.resolvedTargets?.target) {
             result = await callTool({ name: step.tool, arguments: { ...input, target: recovered.resolvedTargets.target, _step_pacing: stepPacing } });
             body = JSON.parse(result.content[0].text);
