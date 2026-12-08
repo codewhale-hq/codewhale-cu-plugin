@@ -735,10 +735,10 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
   if (query) {
     if (exact) {
       const q = String(query).trim().toLowerCase();
-      rows = rows.filter((el) => [el.label, el.title, el.value, el.identifier, el.help].some((v) => v != null && String(v).trim().toLowerCase() === q));
+      rows = rows.filter((el) => [el.label, el.title, el.value, el.description, el.identifier, el.help].some((v) => v != null && String(v).trim().toLowerCase() === q));
     } else {
       const q = String(query).toLowerCase();
-      rows = rows.filter((el) => [el.label, el.value, el.role, el.subrole, el.identifier, el.help].some((v) => String(v ?? "").toLowerCase().includes(q)));
+      rows = rows.filter((el) => [el.label, el.title, el.value, el.description, el.role, el.subrole, el.identifier, el.help].some((v) => String(v ?? "").toLowerCase().includes(q)));
     }
   }
   const roleCounts = {};

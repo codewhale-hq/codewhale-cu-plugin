@@ -1541,3 +1541,124 @@ test("Addendum #2: browser-cdp selector click refuses outside_viewport and cover
     );
   }
 });
+
+test("pollCheck forwards trimmed query/text/role/exact, guards gone against body.truncated, and win32 delegates cross-platform role/query filtering to MCP", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-sota-pollcheck-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, "state.json");
+  const logFile = path.join(dir, "calls.jsonl");
+  const backendFile = path.join(dir, "backend.mjs");
+
+  const filler = Array.from({ length: 240 }, (_, i) => ({
+    index: i,
+    windowIndex: 0,
+    path: [0, i],
+    role: "AXStaticText",
+    label: `Sidebar history item ${i} with long filler text to exceed summary char budget quickly`,
+    value: i === 235 ? "still-here" : `payload-${i}-`.repeat(12),
+    position: { x: 10, y: 20 + i * 24 },
+    size: { w: 240, h: 20 },
+    actions: [],
+  }));
+  const deepTarget = {
+    index: 240,
+    windowIndex: 0,
+    path: [0, 240],
+    role: "AXButton",
+    label: "Show sidebar",
+    description: "Expand navigation rail",
+    position: { x: 298, y: 268 },
+    size: { w: 28, h: 28 },
+    actions: ["AXPress"],
+  };
+  const exactDeepTarget = {
+    index: 241,
+    windowIndex: 0,
+    path: [0, 241],
+    role: "AXStaticText",
+    label: "Sidebar history item",
+    position: { x: 10, y: 5800 },
+    size: { w: 240, h: 20 },
+    actions: [],
+  };
+  fs.writeFileSync(stateFile, JSON.stringify({ elements: [...filler, deepTarget, exactDeepTarget], truncated: false, stateCalls: 0 }));
+  createSotaMockBackend(backendFile, stateFile, logFile);
+
+  const { rpc, tool } = startMcpServer(t, {
+    CODEWHALE_CU_STATE_DIR: dir,
+    CODEWHALE_CU_TEST_BACKEND: backendFile,
+  });
+  await rpc("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "test", version: "1" } });
+
+  clearLog(logFile);
+  const batchRes = await tool("run_actions", {
+    app_ref: { name: "SotaApp" },
+    steps: [
+      { wait_for: { role: " button ", name: "  Show sidebar  ", timeout_ms: 1000 } },
+      { expect: { text: "  Expand navigation rail  ", timeout_ms: 1000 } },
+      { expect: { query: "  Sidebar history item  ", exact: true, timeout_ms: 1000 } },
+      { expect: { query: "Show", text: "Expand navigation rail", timeout_ms: 1000 } },
+    ],
+  });
+  assert.equal(batchRes.ok, true, JSON.stringify(batchRes));
+  const stateCalls = readLog(logFile).filter((e) => e.method === "get_app_state");
+  assert.ok(stateCalls.some((c) => c.args?.query === "Show sidebar" && c.args?.role === "button"));
+  assert.ok(stateCalls.some((c) => c.args?.query === "Expand navigation rail"));
+  assert.ok(stateCalls.some((c) => c.args?.query === "Sidebar history item"));
+
+  const paddedGonePresent = await tool("run_actions", {
+    app_ref: { name: "SotaApp" },
+    steps: [{ wait_for: { role: "button", query: "  Show sidebar  ", gone: true, timeout_ms: 150 } }],
+  });
+  assert.equal(paddedGonePresent.ok, false, JSON.stringify(paddedGonePresent));
+  assert.equal(paddedGonePresent.error.code, "condition_not_met");
+
+  const truncatedGone = await tool("run_actions", {
+    app_ref: { name: "SotaApp" },
+    steps: [{ wait_for: { role: "statictext", query: "Sidebar history item", value: "still-here", gone: true, timeout_ms: 150 } }],
+  });
+  assert.equal(truncatedGone.ok, false, JSON.stringify(truncatedGone));
+  assert.equal(truncatedGone.error.code, "condition_not_met");
+
+  const goneAbsent = await tool("run_actions", {
+    app_ref: { name: "SotaApp" },
+    steps: [{ wait_for: { role: "button", query: "  Nonexistent button  ", gone: true, timeout_ms: 400 } }],
+  });
+  assert.equal(goneAbsent.ok, true, JSON.stringify(goneAbsent));
+
+  const scriptRes = await tool("run_script", {
+    code: `
+      const app = await cu.app("SotaApp");
+      const hit = await app.waitFor({ role: "button", name: "  Show sidebar  ", timeout_ms: 1000 });
+      return hit;
+    `,
+  });
+  assert.equal(scriptRes.ok, true, JSON.stringify(scriptRes));
+  assert.equal(scriptRes.result.ok, true);
+
+  const win32Mod = await import("../src/backends/win32.mjs");
+  const winCalls = [];
+  const winBackend = win32Mod.default.create({
+    exec: {
+      persistentInputOwner: true,
+      win32Agent: {
+        async request(toolName, reqArgs) {
+          winCalls.push({ tool: toolName, args: reqArgs });
+          if (toolName === "get_app_state") {
+            return { found: true, name: "Notepad", window_id: 90001, truncated: false, elements: [] };
+          }
+          return { ok: true };
+        },
+        async close() {},
+      },
+    },
+  });
+  await winBackend.get_app_state({ app_ref: { name: "Notepad" }, detail: "summary", role: "textfield", query: "Search" });
+  await winBackend.get_app_state({ app_ref: { name: "Notepad" }, detail: "summary" });
+  const filteredWinCall = winCalls[0];
+  const plainWinCall = winCalls[1];
+  assert.equal(filteredWinCall.args.detail, "full");
+  assert.equal("role" in filteredWinCall.args, false);
+  assert.equal("query" in filteredWinCall.args, false);
+  assert.equal(plainWinCall.args.detail, "summary");
+});

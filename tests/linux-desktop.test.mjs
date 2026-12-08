@@ -382,10 +382,10 @@ const SWAY_TREE = { type: "root", nodes: [
 ] };
 
 function swayEnv(t, tree = SWAY_TREE) {
-  const saved = Object.fromEntries(["DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE"].map((k) => [k, process.env[k]]));
+  const saved = Object.fromEntries(["DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "CODEWHALE_CU_DEMO_MODE"].map((k) => [k, process.env[k]]));
   t.after(() => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
   delete process.env.DISPLAY;
-  Object.assign(process.env, { WAYLAND_DISPLAY: "wayland-1", XDG_SESSION_TYPE: "wayland" });
+  Object.assign(process.env, { WAYLAND_DISPLAY: "wayland-1", XDG_SESSION_TYPE: "wayland", CODEWHALE_CU_DEMO_MODE: "0" });
   const ok = (v) => ({ code: 0, stdout: JSON.stringify(v), stderr: "", timedOut: false, signal: null });
   return fakeDesktop({ onCommand: (cmd, args) => {
     if (cmd === "hyprctl") return { code: 1, stdout: "", stderr: "", timedOut: false, signal: null };

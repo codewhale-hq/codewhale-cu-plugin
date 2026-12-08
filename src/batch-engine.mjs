@@ -362,9 +362,14 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
   for (;;) {
     throwIfAborted();
     polls += 1;
+    const obsQuery = (typeof check.query === "string" && check.query.trim()) || (typeof check.text === "string" && check.text.trim()) || "";
+    const obsRole = typeof check.role === "string" ? check.role.trim() : "";
     const obsArgs = {
       ...(check.app_ref !== undefined ? { app_ref: check.app_ref } : {}),
       ...(check.window_id !== undefined ? { window_id: check.window_id } : {}),
+      ...(obsQuery ? { query: obsQuery } : {}),
+      ...(obsRole ? { role: obsRole } : {}),
+      ...(obsQuery && check.exact === true ? { exact: true } : {}),
       ...(check.interactive === true ? { interactive: true } : {}),
       detail: "summary",
       limit: 200,
@@ -396,7 +401,7 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
         ...(el.enabled === false ? { enabled: false } : {}),
       }));
       if (check.gone) {
-        if (!body.tree_truncated && fullHits.length === 0) {
+        if (!body.tree_truncated && !body.truncated && fullHits.length === 0) {
           return { ok: true, phase, polls, matched_count: 0 };
         }
       } else if (fullHits.length > 0) {
@@ -414,7 +419,7 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
         polls,
       };
     }
-    await wait(Math.min(150, Math.max(10, remaining)));
+    await wait(Math.min(80, Math.max(10, remaining)));
   }
 }
 
@@ -454,7 +459,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
         return { ok: false, phase: "find", body: state };
       }
       lastFailure = state;
-      await wait(Math.min(150, Math.max(10, effectiveDeadline - Date.now())));
+      await wait(Math.min(80, Math.max(10, effectiveDeadline - Date.now())));
       continue;
     }
     const cached = appStates.get(state.state_id);
@@ -548,7 +553,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
     lastFailure = retryableMiss;
     const remaining = effectiveDeadline - Date.now();
     if (remaining <= 0) return { ok: false, phase: "find", body: lastFailure };
-    await wait(Math.min(150, Math.max(10, remaining)));
+    await wait(Math.min(80, Math.max(10, remaining)));
   }
 }
 

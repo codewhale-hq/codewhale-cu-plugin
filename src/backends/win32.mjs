@@ -897,9 +897,7 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
         const j = await agentCall("get_app_state", {
           ...(targetAppRef ? { app_ref: targetAppRef } : {}),
           ...(targetWindowId !== undefined ? { window_id: targetWindowId } : {}),
-          ...(args.detail ? { detail: args.detail } : {}),
-          ...(args.query ? { query: args.query } : {}),
-          ...(args.role ? { role: args.role } : {}),
+          ...(args.detail === "full" || args.query || args.role ? { detail: "full" } : args.detail ? { detail: args.detail } : {}),
           ...(args.interactive === true ? { interactive: true } : {}),
           ...(Array.isArray(args.root_path) && args.root_path.length ? { root_path: args.root_path } : {}),
         }, { timeoutMs: 45_000 });
@@ -913,7 +911,7 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
         throw unsupportedSelector("Windows get_app_state supports only app_ref: { name: exact window title }; PID, bundle_id and other references are unsupported");
       }
       const filter = Buffer.from(app_ref?.name ?? "", "utf16le").toString("base64");
-      const maxEls = detail === "full" ? 800 : 400;
+      const maxEls = (detail === "full" || args.query || args.role) ? 800 : 400;
       const j = await psJson(`${UIA_PRELUDE}
 $max = ${maxEls};
 $filter = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${filter}'));
