@@ -32,6 +32,9 @@ function log(entry) {
 
 export function create() {
   return {
+    async list_apps() {
+      return { apps: [{ pid: 555, name: "DemoApp", bundle_id: "com.demo.app", frontmost: true }] };
+    },
     async open_application(args) {
       log({ method: "open_application", args });
       return { ok: true, resolved: { pid: 555, name: args.name || "DemoApp", bundle_id: "com.demo.app" } };

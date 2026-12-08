@@ -204,7 +204,7 @@ test("native macOS AX engine compiles cleanly and enforces 10-attr batch, lazy a
   assert.equal(deadlineRes.truncated, true);
   assert.ok(deadlineRes.elements.length < 41, `expected deadline to cut walk short, got ${deadlineRes.elements.length}`);
 
-  const agent = spawn(testBin, ["agent"], { stdio: ["pipe", "pipe", "pipe"] });
+  const agent = spawn(testBin, [JSON.stringify({ tool: "agent", args: {} })], { stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => { try { agent.kill("SIGKILL"); } catch {} });
   let abuf = "";
   const replies = new Map();
@@ -225,11 +225,11 @@ test("native macOS AX engine compiles cleanly and enforces 10-attr batch, lazy a
     }
   });
   let seq = 1;
-  const req = (op, payload = {}) => new Promise((resolve, reject) => {
+  const req = (cmd, payload = {}) => new Promise((resolve, reject) => {
     const id = `r-${seq++}`;
-    const timer = setTimeout(() => { replies.delete(id); reject(new Error(`agent timeout on ${op}`)); }, 5000);
+    const timer = setTimeout(() => { replies.delete(id); reject(new Error(`agent timeout on ${cmd}`)); }, 5000);
     replies.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
-    agent.stdin.write(`${JSON.stringify({ id, op, ...payload })}\n`);
+    agent.stdin.write(`${JSON.stringify({ id, cmd, ...payload })}\n`);
   });
 
   const helloRes = await req("hello");
