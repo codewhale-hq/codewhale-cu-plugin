@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.17.5 — 2026-12-07
 
 - **SOTA speed, Electron/macOS reliability, cross-platform ergonomics, and skill-pack cutover:**
   - **1-turn AX + visual inspection, `AXIdentifier`/`AXHelp`, overlay priority, and identity-keyed diffs (`src/backends/darwin-accessibility.m`, `src/observation-format.mjs`, `mcp/server.mjs`, `src/tools.mjs`):** Added `include_screenshot: true` + `max_dimension` on `get_app_state` to capture AX state and a pinned window screenshot (`raster_id` + inline image block) in parallel in one tool turn; extended macOS's single-IPC AX attribute batch from 10 to 12 attributes (`AXIdentifier`, `AXHelp`, surfaced in compact/markdown output and `query` matching with `AXHelp` fallback for unlabeled interactive controls); prioritized modal sheets and non-standard overlay windows ahead of primary windows during observation and raised filtered AX walk budgets (`max_depth: 36`, `max_elements: 1600`, `max_visited: 6000`); exposed `AXShowAlternateUI`/`AXShowDefaultUI` under `interactive: true` and markdown `actions=[...]` so hover-only controls can be revealed via `perform_action`; and upgraded `since` markdown diffs to identity-keyed `(windowIndex, role, label)` matching with `reindexed` counts and partial-tree truncation footers.
