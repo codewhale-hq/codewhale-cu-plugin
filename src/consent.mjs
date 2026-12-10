@@ -93,6 +93,17 @@ function save(data) {
   fs.renameSync(tmp, consentPath());
 }
 
+export function normalizeAppName(name) {
+  const trimmed = String(name ?? "").trim();
+  if (!trimmed) return "";
+  const withoutTrailingSlash = trimmed.replace(/\/+$/, "");
+  if (/\.app$/i.test(withoutTrailingSlash)) {
+    const base = path.posix.basename(withoutTrailingSlash).replace(/\.app$/i, "").trim();
+    return base || trimmed;
+  }
+  return trimmed;
+}
+
 /**
  * Identity keys for an app reference. name/bundle match the native resolver's
  * case-insensitive compare, so keys normalize lowercase. pid entries are
@@ -103,9 +114,9 @@ export function appKeys(ref) {
   const keys = [];
   if (!ref || typeof ref !== "object") return keys;
   if (typeof ref.bundle_id === "string" && ref.bundle_id.trim()) keys.push(`bundle:${ref.bundle_id.trim().toLowerCase()}`);
-  // A ".app" suffix is a filesystem spelling, not part of the name — the
-  // native resolver strips it, and so must the ledger.
-  if (typeof ref.name === "string" && ref.name.trim()) keys.push(`name:${ref.name.trim().replace(/\.app$/i, "").toLowerCase()}`);
+  // A ".app" path or suffix is a filesystem spelling, not part of the name —
+  // the native resolver matches the running app name, and so must the ledger.
+  if (typeof ref.name === "string" && ref.name.trim()) keys.push(`name:${normalizeAppName(ref.name).toLowerCase()}`);
   if (Number.isInteger(ref.pid) && ref.pid > 0) keys.push(`pid:${ref.pid}`);
   return keys;
 }
@@ -122,7 +133,7 @@ export function parseAppArg({ app, name, bundle_id, pid } = {}) {
     else if (/^\d+$/.test(s)) ref.pid = Number(s);
     // ".app" is a filename spelling and always means a name — it must be
     // checked before the reverse-DNS shape, which it also satisfies.
-    else if (/\.app$/i.test(s)) ref.name = s.replace(/\.app$/i, "");
+    else if (/\.app\/*$/i.test(s)) ref.name = normalizeAppName(s);
     // Reverse-DNS shape (com.foo.bar, no spaces) reads as a bundle id.
     else if (/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(s) && !s.includes(" ")) ref.bundle_id = s;
     else ref.name = s;
@@ -146,7 +157,7 @@ export function legacyExclusions(computerId) {
  * allow, and "always allow" followed by a session deny yields deny. Returns
  * {state: allowed|denied|undecided, via, persisted}.
  */
-const comparable = (name) => (typeof name === "string" ? name.trim().replace(/\.app$/i, "").toLowerCase() : null);
+const comparable = (name) => (typeof name === "string" ? normalizeAppName(name).toLowerCase() : null);
 
 export function decisionFor(computerId, keys, { pidName } = {}) {
   const host = hostGrant(computerId);
@@ -244,7 +255,7 @@ export function noteLaunched(computerId, app) {
   launched.get(key).set(app.pid, { bundle_id: app.bundle_id ?? null, name: app.name ?? null });
 }
 export function ownsKill(computerId, apps, want) {
-  const stripped = (name) => String(name ?? "").trim().replace(/\.app$/i, "").toLowerCase();
+  const stripped = (name) => normalizeAppName(name).toLowerCase();
   const hits = (Array.isArray(apps) ? apps : []).filter((a) => (want.pid == null || a.pid === want.pid)
     && (!want.bundle_id || String(a.bundle_id ?? "").toLowerCase() === String(want.bundle_id).trim().toLowerCase())
     && (!want.name || stripped(a.name) === stripped(want.name)));

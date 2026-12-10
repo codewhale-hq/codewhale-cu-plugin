@@ -507,7 +507,10 @@ export function create() {
   const sid = "bundle-deny-session";
   for (const req of [
     { tool: "open_application", args: { name: "VisibleName" } },
+    { tool: "open_application", args: { name: "/Applications/VisibleName.app" } },
+    { tool: "open_application", args: { name: "/Applications/VisibleName.app/" } },
     { tool: "kill_app", args: { name: "VisibleName" } },
+    { tool: "kill_app", args: { name: "/Applications/VisibleName.app/" } },
     { tool: "app_script", args: { script: 'tell application "VisibleName" to activate' } },
     { tool: "left_click", args: { target: { type: "coordinate", x: 50, y: 50 } } },
     { tool: "left_mouse_up", args: { target: { type: "coordinate", x: 50, y: 50 } } },

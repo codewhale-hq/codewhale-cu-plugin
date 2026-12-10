@@ -414,6 +414,38 @@ test('macOS open_application reports launched only when it actually launched the
   assert.ok(opens[0].includes('-g'),'background launch stays in the background');
 });
 
+test('macOS open_application normalizes absolute .app paths for app_info while passing the bundle path to open', async t => {
+  const bundle=fs.mkdtempSync(path.join(os.tmpdir(),'cu-launch-path-'));
+  const old=process.env.CODEWHALE_CU_APP_BUNDLE;
+  t.after(()=>{ if(old===undefined) delete process.env.CODEWHALE_CU_APP_BUNDLE; else process.env.CODEWHALE_CU_APP_BUNDLE=old; fs.rmSync(bundle,{recursive:true,force:true}); });
+  fs.mkdirSync(path.join(bundle,'Contents','MacOS'),{recursive:true});
+  fs.writeFileSync(path.join(bundle,'Contents','MacOS','accessibility'),'');
+  process.env.CODEWHALE_CU_APP_BUNDLE=bundle;
+  for (const inputPath of ['/Applications/Custom/Codewhale QA.app', '/Applications/Custom/Codewhale QA.app/']) {
+    let running=false;
+    const opens=[];
+    const lookedUp=[];
+    const backend=create({exec:{run:async(cmd,args)=>{
+      if(cmd==='open'){ opens.push(args); running=true; return {code:0,stderr:'',stdout:''}; }
+      const request=JSON.parse(args[0]);
+      if(request.tool==='app_info'){
+        lookedUp.push(request.args.app_ref);
+        if(!running) return {code:1,stderr:'application not found',stdout:''};
+        assert.equal(request.args.app_ref.name,'Codewhale QA');
+        return {code:0,stderr:'',stdout:JSON.stringify({found:true,pid:412,name:'Codewhale QA',bundle_id:'net.codewhale.desktop.qa',frontmost:false})};
+      }
+      return {code:0,stderr:'',stdout:JSON.stringify({action_sent:true})};
+    }}});
+    const res=await backend.open_application({name:inputPath});
+    assert.equal(res.launched,true);
+    assert.equal(res.resolved.name,'Codewhale QA');
+    assert.equal(res.resolved.pid,412);
+    assert.deepEqual(opens,[['-g','-a',inputPath]]);
+    assert.ok(lookedUp.length>=2);
+    assert.ok(lookedUp.every((ref)=>ref.name==='Codewhale QA'));
+  }
+});
+
 test('macOS app-scoped fallback also refuses with an older helper', async t => {
   const {backend,calls}=stubBackend(t,r=>r.tool==='input_capabilities'?{input_lease:1}:r.tool==='hit_test'?NOT_PRESSABLE:null);
   await backend.open_application({name:'Fixture'});
@@ -982,6 +1014,10 @@ test('kill_app validates its identity client-side and passes the native receipt 
   assert.equal(sent.args.force, false, 'force defaults to a graceful quit');
   await backend.kill_app({ name: 'TextEdit', force: true });
   assert.equal(calls.filter((c) => c.tool === 'kill_app').at(-1).args.force, true, 'force passes through');
+  await backend.kill_app({ name: '/Applications/Custom/Codewhale QA.app/' });
+  assert.equal(calls.filter((c) => c.tool === 'kill_app').at(-1).args.name, 'Codewhale QA');
+  await assert.rejects(backend.kill_app({ name: '   ' }), (e) => e.code === 'bad_args');
+  await assert.rejects(backend.open_application({ name: '   ' }), /open_application needs name/);
 });
 
 // A 1x1 PNG is enough: screenshot reads its IHDR for the pixel ground truth.

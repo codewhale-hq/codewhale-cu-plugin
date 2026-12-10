@@ -48,6 +48,16 @@ test("appKeys normalize identity; parseAppArg reads every spelling", () => {
   assert.deepEqual(consent.parseAppArg({ app: "77" }), ["pid:77"]);
   assert.deepEqual(consent.parseAppArg({ app: "com.apple.Safari" }), ["bundle:com.apple.safari"]);
   assert.deepEqual(consent.parseAppArg({ app: "Safari.app" }), ["name:safari"]);
+  assert.deepEqual(consent.parseAppArg({ app: "/Applications/Safari.app" }), ["name:safari"]);
+  assert.deepEqual(consent.parseAppArg({ app: "/path/to/Codewhale QA.app/" }), ["name:codewhale qa"]);
+  assert.deepEqual(consent.parseAppArg({ app: "/path/to/Codewhale QA.app//" }), ["name:codewhale qa"]);
+  assert.deepEqual(consent.parseAppArg({ app: "/Applications/Safari.APP" }), ["name:safari"]);
+  assert.deepEqual(consent.appKeys({ name: "/path/to/Codewhale QA.app" }), ["name:codewhale qa"]);
+  assert.equal(consent.normalizeAppName(""), "");
+  assert.equal(consent.normalizeAppName("   "), "");
+  assert.equal(consent.normalizeAppName(".app"), ".app");
+  assert.equal(consent.normalizeAppName("/.app/"), "/.app/");
+  assert.equal(consent.normalizeAppName("/path/to/   .app"), "/path/to/   .app");
   assert.deepEqual(consent.parseAppArg({ app: "My App" }), ["name:my app"]);
   // Explicit fields win over the app string entirely.
   assert.deepEqual(consent.parseAppArg({ app: "Other", name: "Chosen" }), ["name:chosen"]);

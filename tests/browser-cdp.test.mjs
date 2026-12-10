@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createBrowser, checkBrowserUrl, findBrowserApp } from "../src/browser-cdp.mjs";
+import { EventEmitter } from "node:events";
+import { createBrowser, checkBrowserUrl, findBrowserApp, defaultLaunch } from "../src/browser-cdp.mjs";
 
 class FakeWs {
   constructor(script) { this.listeners = {}; this.sent = []; this.script = script; this.closed = false; }
@@ -430,4 +431,200 @@ test("browser type clear and key modifiers adapt cleanly to Windows and Linux", 
     assert.equal(winKey.modifiers, 4);
     assert.equal(winKey.key, "k");
   }
+});
+
+test("darwin open handoff clean exit waits for DevToolsActivePort while real failures still fail fast", async (t) => {
+  const mkChild = () => {
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.unref = () => {};
+    return child;
+  };
+  let spawned = null;
+  const darwinChild = mkChild();
+  const darwinHandle = defaultLaunch({
+    app: "/Applications/Google Chrome.app",
+    profileDir: "/tmp/cu-profile",
+    url: "about:blank",
+    platform: "darwin",
+    spawnProcess: (cmd, args) => { spawned = { cmd, args }; return darwinChild; },
+  });
+  assert.equal(spawned.cmd, "open");
+  assert.equal(darwinHandle.handoff, true);
+  darwinChild.emit("exit", 0, null);
+  assert.equal(darwinHandle.exit, null);
+
+  const darwinFailChild = mkChild();
+  const darwinFailHandle = defaultLaunch({
+    app: "/Applications/Missing.app",
+    profileDir: "/tmp/cu-profile",
+    url: "about:blank",
+    platform: "darwin",
+    spawnProcess: () => darwinFailChild,
+  });
+  darwinFailChild.stderr.emit("data", "Unable to find application");
+  darwinFailChild.emit("exit", 1, null);
+  assert.deepEqual(darwinFailHandle.exit, { code: 1, signal: null });
+
+  const darwinSigChild = mkChild();
+  const darwinSigHandle = defaultLaunch({
+    app: "/Applications/Google Chrome.app",
+    profileDir: "/tmp/cu-profile",
+    url: "about:blank",
+    platform: "darwin",
+    spawnProcess: () => darwinSigChild,
+  });
+  darwinSigChild.emit("exit", null, "SIGKILL");
+  assert.deepEqual(darwinSigHandle.exit, { code: null, signal: "SIGKILL" });
+
+  const darwinErrChild = mkChild();
+  const darwinErrHandle = defaultLaunch({
+    app: "/Applications/Google Chrome.app",
+    profileDir: "/tmp/cu-profile",
+    url: "about:blank",
+    platform: "darwin",
+    spawnProcess: () => darwinErrChild,
+  });
+  darwinErrChild.emit("error", new Error("spawn open ENOENT"));
+  assert.deepEqual(darwinErrHandle.exit, { code: null, signal: null, error: "spawn open ENOENT" });
+
+  const linuxChild = mkChild();
+  const linuxHandle = defaultLaunch({
+    app: "/usr/bin/chromium",
+    profileDir: "/tmp/cu-profile",
+    url: "about:blank",
+    platform: "linux",
+    spawnProcess: () => linuxChild,
+  });
+  assert.equal(linuxHandle.handoff, false);
+  linuxChild.emit("exit", 0, null);
+  assert.deepEqual(linuxHandle.exit, { code: 0, signal: null });
+
+  const mkState = () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "cu-browser-handoff-"));
+    t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+    process.env.CODEWHALE_CU_STATE_DIR = d;
+    return d;
+  };
+  const recDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-browser-handoff-rec-"));
+  t.after(() => fs.rmSync(recDir, { recursive: true, force: true }));
+  const prior = process.env.CODEWHALE_CU_STATE_DIR;
+  t.after(() => { if (prior === undefined) delete process.env.CODEWHALE_CU_STATE_DIR; else process.env.CODEWHALE_CU_STATE_DIR = prior; });
+
+  mkState();
+  const page = pageState();
+  let launches = 0;
+  const darwinBrowser = createBrowser({
+    platform: "darwin",
+    findApp: () => "/Applications/Google Chrome.app",
+    launch: async ({ profileDir }) => {
+      launches += 1;
+      const handle = { stderr: "", exit: { code: 0, signal: null }, handoff: true };
+      setTimeout(() => {
+        fs.mkdirSync(profileDir, { recursive: true });
+        fs.writeFileSync(path.join(profileDir, "DevToolsActivePort"), "4343\n/devtools/browser/handoff\n");
+      }, 350);
+      return handle;
+    },
+    connect: async () => new FakeWs(defaultScript(page)),
+    recordingsDir: () => recDir,
+  });
+  const started = await darwinBrowser.start({});
+  assert.equal(started.running, true);
+  assert.equal(started.launched, true);
+  assert.equal(started.reused, false);
+  assert.equal(launches, 1);
+  await darwinBrowser.stop();
+
+  mkState();
+  const failingDarwin = createBrowser({
+    platform: "darwin",
+    findApp: () => "/Applications/Missing.app",
+    launch: async () => ({ stderr: "Unable to find application", exit: { code: 1, signal: null }, handoff: true }),
+    connect: async () => new FakeWs(defaultScript(pageState())),
+    recordingsDir: () => recDir,
+  });
+  await assert.rejects(
+    failingDarwin.start({}),
+    (e) => e.code === "browser_unavailable" && /code 1/.test(e.message) && /Unable to find application/.test(e.message),
+  );
+
+  mkState();
+  const failingLinux = createBrowser({
+    platform: "linux",
+    findApp: () => "/usr/bin/chromium",
+    launch: async () => ({ stderr: "", exit: { code: 0, signal: null }, handoff: false }),
+    connect: async () => new FakeWs(defaultScript(pageState())),
+    recordingsDir: () => recDir,
+  });
+  await assert.rejects(
+    failingLinux.start({}),
+    (e) => e.code === "browser_unavailable" && /code 0/.test(e.message),
+  );
+
+  mkState();
+  const failingWin = createBrowser({
+    platform: "win32",
+    findApp: () => "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    launch: async () => ({ stderr: "", exit: { code: 0, signal: null }, handoff: false }),
+    connect: async () => new FakeWs(defaultScript(pageState())),
+    recordingsDir: () => recDir,
+  });
+  await assert.rejects(
+    failingWin.start({}),
+    (e) => e.code === "browser_unavailable" && /code 0/.test(e.message),
+  );
+
+  mkState();
+  const explicitDirectDarwin = createBrowser({
+    platform: "darwin",
+    findApp: () => "/Applications/Google Chrome.app",
+    launch: async () => ({ stderr: "", exit: { code: 0, signal: null }, handoff: false }),
+    connect: async () => new FakeWs(defaultScript(pageState())),
+    recordingsDir: () => recDir,
+  });
+  await assert.rejects(
+    explicitDirectDarwin.start({}),
+    (e) => e.code === "browser_unavailable" && /code 0/.test(e.message),
+  );
+
+  mkState();
+  const signalDarwin = createBrowser({
+    platform: "darwin",
+    findApp: () => "/Applications/Google Chrome.app",
+    launch: async () => ({ stderr: "", exit: { code: null, signal: "SIGKILL" }, handoff: true }),
+    connect: async () => new FakeWs(defaultScript(pageState())),
+    recordingsDir: () => recDir,
+  });
+  await assert.rejects(
+    signalDarwin.start({}),
+    (e) => e.code === "browser_unavailable" && /SIGKILL/.test(e.message),
+  );
+
+  mkState();
+  const spawnErrDarwin = createBrowser({
+    platform: "darwin",
+    findApp: () => "/Applications/Google Chrome.app",
+    launch: async () => ({ stderr: "", exit: { code: null, signal: null, error: "spawn open ENOENT" }, handoff: true }),
+    connect: async () => new FakeWs(defaultScript(pageState())),
+    recordingsDir: () => recDir,
+  });
+  await assert.rejects(
+    spawnErrDarwin.start({}),
+    (e) => e.code === "browser_unavailable" && /spawn open ENOENT/.test(e.message),
+  );
+
+  mkState();
+  const timedOutDarwin = createBrowser({
+    platform: "darwin",
+    startTimeoutMs: 50,
+    findApp: () => "/Applications/Google Chrome.app",
+    launch: async () => ({ stderr: "", exit: { code: 0, signal: null }, handoff: true }),
+    connect: async () => new FakeWs(defaultScript(pageState())),
+    recordingsDir: () => recDir,
+  });
+  await assert.rejects(
+    timedOutDarwin.start({}),
+    (e) => e.code === "browser_unavailable" && /debugging endpoint never came up/.test(e.message) && !/code 0/.test(e.message),
+  );
 });

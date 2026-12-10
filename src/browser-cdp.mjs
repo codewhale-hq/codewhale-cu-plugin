@@ -96,19 +96,23 @@ export function findBrowserApp(platform = process.platform, env = process.env, e
  * reap. Returns a handle that keeps the tail of its stderr and its exit, so a
  * browser that dies at start can say why instead of timing out silently.
  */
-function defaultLaunch({ app, profileDir, url, platform = process.platform }) {
+export function defaultLaunch({ app, profileDir, url, platform = process.platform, spawnProcess = spawn }) {
   const flags = ["--remote-debugging-port=0", `--user-data-dir=${profileDir}`, "--no-first-run", "--no-default-browser-check"];
   const target = url || "about:blank";
+  const handoff = platform === "darwin";
   let cmd, args;
   // -n (new instance) matters: without it, `open --args` is ignored whenever
   // the person already has Chrome running — the args never reach a new process.
-  if (platform === "darwin") { cmd = "open"; args = ["-g", "-n", "-a", app, "--args", ...flags, target]; }
+  if (handoff) { cmd = "open"; args = ["-g", "-n", "-a", app, "--args", ...flags, target]; }
   else { cmd = app; args = [...flags, target]; }
-  const child = spawn(cmd, args, { detached: true, stdio: ["ignore", "ignore", "pipe"] });
-  const handle = { stderr: "", exit: null };
+  const child = spawnProcess(cmd, args, { detached: true, stdio: ["ignore", "ignore", "pipe"] });
+  const handle = { stderr: "", exit: null, handoff };
   child.stderr.on("data", (chunk) => { handle.stderr = (handle.stderr + chunk).slice(-4000); });
   child.on("error", (error) => { handle.exit = { code: null, signal: null, error: error.message }; });
-  child.on("exit", (code, signal) => { handle.exit = { code, signal }; });
+  child.on("exit", (code, signal) => {
+    if (handoff && code === 0 && !signal) return;
+    handle.exit = { code, signal };
+  });
   child.unref();
   return handle;
 }
@@ -321,6 +325,7 @@ export function createBrowser({
   platform = process.platform,
   attach = attachSocket(),
   connectAttach = connectPipeSocket,
+  startTimeoutMs = 20_000,
 } = {}) {
   const state = { channel: null, port: null, profileDir: null, app: null, targetId: null, sessionId: null, pageEnabled: false, domEnabled: false, attached: false, product: null, closeReason: null };
 
@@ -489,7 +494,7 @@ export function createBrowser({
       }
       if (!ws) {
         const launched = await launch({ app, profileDir: dir, url: "about:blank", platform });
-        const deadline = Date.now() + 20_000;
+        const deadline = Date.now() + startTimeoutMs;
         for (;;) {
           if (currentSignal()?.aborted) throw Object.assign(new ExecError("computer request cancelled"), { code: "cancelled" });
           const file = readPortFile();
@@ -499,7 +504,13 @@ export function createBrowser({
           }
           // A browser that already exited will not open the endpoint: report
           // now, with its stderr, rather than after the full timeout.
-          if (launched?.exit || Date.now() > deadline) throw browserStartFailure(launched, dir);
+          const exit = launched?.exit;
+          const cleanHandoff = Boolean(
+            exit && !exit.error && exit.code === 0 && !exit.signal && (launched?.handoff ?? platform === "darwin")
+          );
+          if ((exit && !cleanHandoff) || Date.now() > deadline) {
+            throw browserStartFailure(cleanHandoff ? { ...launched, exit: null } : launched, dir);
+          }
           await sleep(300);
         }
       }

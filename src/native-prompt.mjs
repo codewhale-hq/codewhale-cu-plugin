@@ -180,7 +180,9 @@ export function liveMarker({ fs, dir, ...options } = {}) {
 /** Whether a process reference names osascript or a process behind a live dialog. */
 export function isPromptProcess(ref, pids = []) {
   if (!ref || typeof ref !== "object") return false;
-  const name = String(ref.name ?? "").trim().replace(/\.app$/i, "").toLowerCase();
+  const raw = String(ref.name ?? "").trim();
+  const stripped = raw.replace(/\/+$/, "");
+  const name = (/\.app$/i.test(stripped) ? stripped.slice(stripped.lastIndexOf("/") + 1).replace(/\.app$/i, "").trim() || raw : raw).toLowerCase();
   const bundle = String(ref.bundle_id ?? "").trim().toLowerCase();
   return name === "osascript" || bundle === "com.apple.osascript" || (Number.isInteger(ref.pid) && pids.includes(ref.pid));
 }

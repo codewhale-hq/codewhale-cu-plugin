@@ -372,7 +372,7 @@ export function create({ exec }) {
     if (Number.isInteger(appRef.pid)) return appRef.pid === c.pid;
     if (state.inputApp && c.pid === state.inputApp.pid) {
       if (appRef.bundle_id && state.inputApp.bundle_id && String(appRef.bundle_id).toLowerCase() === String(state.inputApp.bundle_id).toLowerCase()) return true;
-      if (appRef.name && state.inputApp.name && String(appRef.name).replace(/\.app$/i, "").toLowerCase() === String(state.inputApp.name).replace(/\.app$/i, "").toLowerCase()) return true;
+      if (appRef.name && state.inputApp.name && consent.normalizeAppName(appRef.name).toLowerCase() === consent.normalizeAppName(state.inputApp.name).toLowerCase()) return true;
     }
     return false;
   }
@@ -2024,7 +2024,9 @@ export function create({ exec }) {
   async function openApplication({ name, bundle_id: bid, pid, url: urlArg, activate = false } = {}) {
     await checkAgentSharingRevoked();
     syncContainerGeneration();
-    if (!name && !bid && !pid) throw new ExecError("open_application needs name, bundle_id or pid");
+    const rawName = typeof name === "string" ? name.trim() : "";
+    const normalizedName = rawName ? consent.normalizeAppName(rawName) : "";
+    if (!normalizedName && !bid && !pid) throw new ExecError("open_application needs name, bundle_id or pid");
     const shouldActivate = Boolean(activate);
     const prevContainer = state.container;
     const prevAgentGen = containerAgentGen;
@@ -2036,7 +2038,7 @@ export function create({ exec }) {
     state.nonChromiumPids.clear();
     const cleanStage = shouldActivate && demoCleanStageEnabled();
     const find = {};
-    if (pid) find.pid = pid; else if (bid) find.bundle_id = bid; else find.name = String(name).replace(/\.app$/, "");
+    if (pid) find.pid = pid; else if (bid) find.bundle_id = bid; else find.name = normalizedName;
     let p;
     let launched = false;
     let link = null, armed = null, firstWindow;
@@ -2057,10 +2059,10 @@ export function create({ exec }) {
         p = await native("app_info", { app_ref: { pid: p.pid }, activate: true }, cleanStage ? { demo_clean_stage: true } : {});
       }
       if (!p?.found) {
-        if (!name && !bid) throw Object.assign(new ExecError(`no running application with pid ${pid}; call list_apps for the current processes`), { code: "app_not_found" });
+        if (!rawName && !bid) throw Object.assign(new ExecError(`no running application with pid ${pid}; call list_apps for the current processes`), { code: "app_not_found" });
         const args = [];
         if (urlArg) args.push(urlArg);
-        if (bid) args.unshift("-b", bid); else args.unshift("-a", name);
+        if (bid) args.unshift("-b", bid); else args.unshift("-a", rawName);
         if (!shouldActivate) args.unshift("-g");
         link = await agent();
         if (shouldActivate) await link?.request("intent");
@@ -2792,18 +2794,20 @@ export function create({ exec }) {
     }),
     kill_app: async (args = {}) => {
       const { name, bundle_id, pid, force } = args;
-      if (!name && !bundle_id && pid == null) throw Object.assign(new ExecError("kill_app needs name, bundle_id or pid"), { code: "bad_args" });
-      const res = await native("kill_app", { name, bundle_id, pid, force: force === true });
+      const normalizedName = typeof name === "string" ? consent.normalizeAppName(name) : "";
+      if (name !== undefined && !normalizedName) throw Object.assign(new ExecError("kill_app needs a non-empty name"), { code: "bad_args" });
+      if (!normalizedName && !bundle_id && pid == null) throw Object.assign(new ExecError("kill_app needs name, bundle_id or pid"), { code: "bad_args" });
+      const res = await native("kill_app", { ...(normalizedName ? { name: normalizedName } : {}), bundle_id, pid, force: force === true });
       if (res?.killed !== true) return res;
       syncContainerGeneration();
       const killedPid = Number.isInteger(res?.pid) ? res.pid : (Number.isInteger(pid) ? pid : null);
       const killedBundle = typeof (res?.bundle_id ?? bundle_id) === "string" ? String(res?.bundle_id ?? bundle_id).trim().toLowerCase() : null;
-      const killedName = typeof (res?.name ?? name) === "string" ? String(res?.name ?? name).trim().replace(/\.app$/i, "").toLowerCase() : null;
+      const killedName = typeof (res?.name ?? normalizedName) === "string" ? consent.normalizeAppName(res?.name ?? normalizedName).toLowerCase() : null;
       const matchesRef = (ref) => {
         if (!ref) return false;
         if (killedPid != null) return ref.pid === killedPid;
         if (killedBundle && String(ref.bundle_id ?? "").trim().toLowerCase() === killedBundle) return true;
-        if (killedName && String(ref.name ?? "").trim().replace(/\.app$/i, "").toLowerCase() === killedName) return true;
+        if (killedName && consent.normalizeAppName(ref.name ?? "").toLowerCase() === killedName) return true;
         return false;
       };
       const matchesInput = matchesRef(state.inputApp);

@@ -1,5 +1,10 @@
 # Release notes
 
+## Unreleased
+
+- **macOS `browser` launch handoff (`src/browser-cdp.mjs`):** Treat a clean exit (`code 0`, no signal) from macOS `open -g -n -a ...` as a LaunchServices handoff rather than an immediate browser crash while continuing to fail fast on non-zero exits, signals, or spawn errors, so `browser { action: "start" }` connects on the first call once Chromium writes `DevToolsActivePort`.
+- **macOS `open_application` with absolute `.app` paths (`src/backends/darwin.mjs`, `src/app-handler.mjs`, `src/consent.mjs`, `mcp/server.mjs`):** Keep passing the full bundle path to `open -a` while normalizing `.app` paths (with or without trailing slashes) to the app basename for `app_info` polling, `kill_app`, writer locking, and consent/exclusion matching so launching a `.app` by absolute path binds immediately instead of hitting a 10 s `app_not_found` timeout.
+
 ## 0.17.5 — 2026-12-07
 
 - **SOTA speed, Electron/macOS reliability, cross-platform ergonomics, and skill-pack cutover:**

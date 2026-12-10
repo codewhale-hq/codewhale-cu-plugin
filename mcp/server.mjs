@@ -1167,7 +1167,7 @@ function refFromConsentArgs(args) {
     else if (/^\d+$/.test(s)) ref.pid = Number(s);
     // ".app" is a filename spelling and always means a name — checked
     // before the reverse-DNS shape it also satisfies.
-    else if (/\.app$/i.test(s)) ref.name = s.replace(/\.app$/i, "");
+    else if (/\.app\/*$/i.test(s)) ref.name = consent.normalizeAppName(s);
     else if (/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(s) && !s.includes(" ")) ref.bundle_id = s;
     else ref.name = s;
   }
@@ -1190,11 +1190,11 @@ async function resolveAppIdentity(computer, ref) {
     apps = body?.apps ?? null;
   } catch { return null; }
   if (!Array.isArray(apps)) return null;
-  const wantName = ref.name?.toLowerCase(), wantBundle = ref.bundle_id?.toLowerCase();
+  const wantName = ref.name ? consent.normalizeAppName(ref.name).toLowerCase() : undefined, wantBundle = ref.bundle_id?.toLowerCase();
   const hit = apps.find((a) =>
     (ref.pid != null && a.pid === ref.pid) ||
     (wantBundle && String(a.bundle_id ?? "").toLowerCase() === wantBundle) ||
-    (wantName && String(a.name ?? "").toLowerCase() === wantName));
+    (wantName && consent.normalizeAppName(a.name).toLowerCase() === wantName));
   return hit ? { name: hit.name ?? null, pid: hit.pid ?? null, bundle_id: hit.bundle_id ?? null } : null;
 }
 
@@ -2392,11 +2392,11 @@ async function callTool(params, bindWhen = null) {
       if (bound) {
         const killedPid = Number.isInteger(data?.pid) ? data.pid : (Number.isInteger(args.pid) ? args.pid : null);
         const killedBundle = typeof (data?.bundle_id ?? args.bundle_id) === "string" ? String(data?.bundle_id ?? args.bundle_id).trim().toLowerCase() : null;
-        const killedName = typeof (data?.name ?? args.name) === "string" ? String(data?.name ?? args.name).trim().replace(/\.app$/i, "").toLowerCase() : null;
+        const killedName = typeof (data?.name ?? args.name) === "string" ? consent.normalizeAppName(data?.name ?? args.name).toLowerCase() : null;
         const matches = killedPid != null
           ? bound.pid === killedPid
           : Boolean((killedBundle && String(bound.bundle_id ?? "").trim().toLowerCase() === killedBundle)
-            || (killedName && String(bound.name ?? "").trim().replace(/\.app$/i, "").toLowerCase() === killedName));
+            || (killedName && consent.normalizeAppName(bound.name ?? "").toLowerCase() === killedName));
         if (matches) {
           boundApps.delete(computer.id);
           boundContainers.delete(computer.id);
@@ -2577,7 +2577,7 @@ async function callTool(params, bindWhen = null) {
         sameAsBound = Boolean(bound && (
           (capturedPid != null && bound.pid === capturedPid)
           || (args.app_ref.bundle_id && bound.bundle_id && String(args.app_ref.bundle_id).toLowerCase() === String(bound.bundle_id).toLowerCase())
-          || (args.app_ref.name && bound.name && String(args.app_ref.name).replace(/\.app$/i, "").toLowerCase() === String(bound.name).replace(/\.app$/i, "").toLowerCase())
+          || (args.app_ref.name && bound.name && consent.normalizeAppName(args.app_ref.name).toLowerCase() === consent.normalizeAppName(bound.name).toLowerCase())
         ));
         if (!sameAsBound) {
           viewportTarget = {

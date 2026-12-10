@@ -139,7 +139,7 @@ function conflictingAppWriter(computerId, selfKey, ref) {
   if (!ref || typeof ref !== "object") return null;
   const wantPid = Number.isInteger(ref.pid) && ref.pid > 0 ? ref.pid : null;
   const wantBundle = typeof ref.bundle_id === "string" && ref.bundle_id.trim() ? ref.bundle_id.trim().toLowerCase() : null;
-  const wantName = typeof ref.name === "string" && ref.name.trim() ? ref.name.trim().replace(/\.app$/i, "").toLowerCase() : null;
+  const wantName = typeof ref.name === "string" && ref.name.trim() ? consent.normalizeAppName(ref.name).toLowerCase() : null;
   if (wantPid != null) {
     const writer = appWriters.get(`${computerId}:${wantPid}`);
     if (writer && writer.key !== selfKey && !inputOwnerIdle(writer.key)) {
@@ -152,7 +152,7 @@ function conflictingAppWriter(computerId, selfKey, ref) {
     if (!appKey.startsWith(`${computerId}:`) || writer.key === selfKey || inputOwnerIdle(writer.key)) continue;
     const ownerSession = sessions.get(writer.key);
     const ownerBundle = String(ownerSession?.targetRef?.bundle_id ?? "").trim().toLowerCase();
-    const ownerName = String(ownerSession?.target?.name ?? ownerSession?.targetRef?.name ?? "").trim().replace(/\.app$/i, "").toLowerCase();
+    const ownerName = consent.normalizeAppName(ownerSession?.target?.name ?? ownerSession?.targetRef?.name ?? "").toLowerCase();
     if ((wantBundle && ownerBundle === wantBundle) || (wantName && ownerName === wantName)) {
       return ownerSession?.target?.name ?? ref.name ?? ref.bundle_id;
     }
@@ -885,11 +885,11 @@ async function decisionForLocalRef(instance, computerId, ref, cachedApps) {
   if (direct.state === "denied" || (direct.state === "allowed" && direct.via !== "scope:host" && !restricted && !consent.anyDenied(computerId))) return { state: direct.state, ref };
   const apps = cachedApps.value === undefined ? (cachedApps.value = await listBackendApps(instance)) : cachedApps.value;
   if (!Array.isArray(apps)) return { state: restricted ? "undecided" : direct.state, ...(restricted ? { unverified: true } : {}), ref };
-  const wantName = ref.name?.trim().replace(/\.app$/i, "").toLowerCase();
+  const wantName = ref.name ? consent.normalizeAppName(ref.name).toLowerCase() : "";
   const wantBundle = ref.bundle_id?.trim().toLowerCase();
   const matches = (a) => (ref.pid == null || a.pid === ref.pid)
     && (!wantBundle || String(a.bundle_id ?? "").trim().toLowerCase() === wantBundle)
-    && (!wantName || String(a.name ?? "").trim().replace(/\.app$/i, "").toLowerCase() === wantName);
+    && (!wantName || consent.normalizeAppName(a.name).toLowerCase() === wantName);
   let hits = apps.filter(matches);
   if (!hits.length && (restricted || consent.anyDenied(computerId)) && ref.pid == null) hits = (await listBackendApps(instance, true) ?? []).filter(matches);
   if (hits.length > 1) {
@@ -1227,12 +1227,12 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       if (tool === "kill_app" && data?.killed === true) {
         const killedPid = Number.isInteger(data.pid) ? data.pid : (Number.isInteger(callArgs.pid) ? callArgs.pid : null);
         const killedBundle = typeof (data.bundle_id ?? callArgs.bundle_id) === "string" ? String(data.bundle_id ?? callArgs.bundle_id).trim().toLowerCase() : null;
-        const killedName = typeof (data.name ?? callArgs.name) === "string" ? String(data.name ?? callArgs.name).trim().replace(/\.app$/i, "").toLowerCase() : null;
+        const killedName = typeof (data.name ?? callArgs.name) === "string" ? consent.normalizeAppName(data.name ?? callArgs.name).toLowerCase() : null;
         const matchesKilled = (t, ref) => {
           if (!t && !ref) return false;
           if (killedPid != null) return t?.pid === killedPid || ref?.pid === killedPid;
           if (killedBundle && String(ref?.bundle_id ?? "").trim().toLowerCase() === killedBundle) return true;
-          if (killedName && String(t?.name ?? ref?.name ?? "").trim().replace(/\.app$/i, "").toLowerCase() === killedName) return true;
+          if (killedName && consent.normalizeAppName(t?.name ?? ref?.name ?? "").toLowerCase() === killedName) return true;
           return false;
         };
         let cleared = false;
