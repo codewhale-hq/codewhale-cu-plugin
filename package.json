@@ -11,8 +11,7 @@
   "main": "./mcp/server.mjs",
   "bin": {
     "codewhale-cu": "./mcp/server.mjs",
-    "codewhale-cu-app": "./app/daemon.mjs",
-    "codewhale-cu-turn-hold": "./mcp/turn-hold.mjs"
+    "codewhale-cu-app": "./app/daemon.mjs"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
