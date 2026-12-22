@@ -20,7 +20,7 @@ export function create(options) {
       if (window_id === undefined || window_id === 777777) return { name: "Calculator", pid: 4242, window_id: 777777, aliases: ["Windows Calculator"] };
       return { name: "Notes", pid: 5151, window_id };
     },
-    async list_apps() { return { apps: [{ name: "Calculator", pid: 4242, frontmost: true }, { name: "Notes", pid: 5151, frontmost: false }] }; },
+    async list_apps() { return { apps: [{ name: "Calculator", pid: 4242, frontmost: true }, { name: "Notes", pid: 5151, frontmost: false }, ...JSON.parse(process.env.FAKE_APPS || "[]")] }; },
     async rollbackBinding() { rolledBack += 1; },
     async get_app_state(args) { return { ...await backend.get_app_state(args), rolled_back: rolledBack }; },
   };

@@ -21,6 +21,14 @@ Windows, checked in Calculator, Notepad, File Explorer, Settings, Paint, Chrome,
 - **A paused or stopped session says so:** Clicking a control while paused reported that the control was out of date. It now reports `control_paused` or `control_stopped`. On Windows the message points to the notification area.
 - **Tests no longer touch the person's computer:** `npm test` could delete old captures from the real Computer Use folder and, on Windows, sent one real click near the top left of the screen. It now uses its own temporary folder and a stand-in desktop.
 
+macOS, checked with a simulated Mac app on Windows, not on a real Mac:
+
+- **A blocked app stays blocked on a Mac:** An app blocked before the Computer Use app was running, or before it restarted, could be read and captured again with no warning. The connection now sends its blocks again before it asks for anything else. This also covers blocks made while Computer Use is stopped or has quit, and blocks the Mac app could not save.
+- **Removing app restrictions in the Mac app is final:** Blocks from before the removal are not sent again by a connected session, or once the Mac app has saved them. Removal now also works when the connection had done nothing but block an app.
+- **A block the Mac app cannot store** (a name with invisible characters, an unusual bundle id, or more than 128 exclusions) is kept for the session instead of shutting a trusted connection out of every app. This needs the updated Mac app: with 0.17.6 or earlier, such a block now shuts every trusted connection out until the session that made it ends, not only until the app restarts.
+- **`consent` status** lists blocks the Computer Use app may not have yet as `blocks_not_applied_yet`.
+- One gap remains for blocks remembered from an earlier session. See [limitations](docs/LIMITATIONS.md).
+
 ## 0.17.6 — 2026-12-21
 
 - **macOS `browser` launch handoff (`src/browser-cdp.mjs`):** Treat a clean exit (`code 0`, no signal) from macOS `open -g -n -a ...` as a LaunchServices handoff rather than an immediate browser crash while continuing to fail fast on non-zero exits, signals, or spawn errors, so `browser { action: "start" }` connects on the first call once Chromium writes `DevToolsActivePort`.

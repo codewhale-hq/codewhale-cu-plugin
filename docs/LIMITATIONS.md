@@ -56,6 +56,23 @@ If the program behind a title cannot be checked, for example while Computer Use 
 stopped, only the title is blocked, and the
 reply says so.
 
+On a Mac, a session sends its blocks to the Computer Use app again whenever that
+app starts, before it asks for anything else. If the connection is already saved
+as trusted, the app also saves the block for every session of that connection,
+and "Remove app restrictions…" lifts it. A block made before the connection is
+trusted holds only in its own session until it is sent again. If the connection
+is not trusted, or the app cannot store the block, it lasts until the session
+ends. A block that was never saved is sent again if the restrictions are removed
+while its session is not connected. A saved block can also come back after its
+removal if the session was not connected at the time and the app then starts
+while the Keychain cannot be read. In both cases the restriction can be removed
+again. This was tested with a simulated Mac app, not on a real Mac.
+
+**Known gap on macOS:** a block made with `remember` while the Computer Use app
+is not running is not passed on if that session ends before the app starts.
+Later sessions of a connection that is already saved as trusted can then use the
+blocked app. Block it again while Computer Use is running.
+
 If Windows cannot list the Start menu, input is refused while an app is blocked,
 because the blocked app could not be recognized under its other names.
 

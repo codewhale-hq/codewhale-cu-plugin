@@ -363,10 +363,10 @@ export function reopenSession(sessionId, computerId = "local") {
   sessions.delete(`${computerId}:${sessionId}`);
 }
 
-export function closeAllSessions() {
+export function closeAllSessions(options) {
   return Promise.allSettled([...sessions.keys()].map((key) => {
     const colon = key.indexOf(":");
-    return closeSession(key.slice(colon + 1), key.slice(0, colon));
+    return closeSession(key.slice(colon + 1), key.slice(0, colon), options);
   }));
 }
 
