@@ -9,7 +9,7 @@ true so they do not re-derive it.
 |---|---|---|---|
 | macOS (Aqua) | `src/backends/darwin.mjs` + `darwin-accessibility.m` | `scripts/lib/desktop-darwin.mjs` | 27 tasks × 5 repeats, 24 demonstrated — `parity/results/darwin-aqua-2026-09-07.json` |
 | Linux (X11) | `src/backends/linux.mjs` | `scripts/lib/desktop-x11.mjs` | 27 tasks × 5 repeats, 25 demonstrated + 2 documented skips on the isolated surface — `parity/results/linux-xvfb-isolated-2026-09-16.json`; the 2026-09-07 receipts predate the engine/driver split and are stale |
-| Windows | `src/backends/win32.mjs` | `scripts/lib/desktop-win32.mjs` | none committed yet — the suite runs on a real Windows 11 desktop (see below) |
+| Windows | `src/backends/win32.mjs` | `scripts/lib/desktop-win32.mjs` | 27 tasks × 5 repeats on a real Windows 11 desktop at 100% scaling, 24 demonstrated + 3 documented skips — `parity/results/win32-desktop-2026-12-22.json` |
 | Wayland (sway) | `src/backends/linux-wayland.mjs` + `wayland-input.py` | `scripts/lib/desktop-wayland.mjs` (`--wayland`, `--isolated` starts a headless sway) | 27 tasks × 5 repeats on headless sway, 21 demonstrated — `parity/results/linux-wayland-isolated-sway-2026-10-11.json` |
 
 **You do not need an Ubuntu machine to start.** `docker/run.sh parity` builds
@@ -40,7 +40,10 @@ drive a small WinForms app on the real desktop when
 second session is a different user's desktop, so the shared console session
 is the only surface and interference is measured, not engineered away.
 A CI `windows-latest` run is not a user's desktop; say plainly which produced
-any receipt. The suite file is `parity/tasks.win32.json`: held-input rows and
+any receipt. In the 2026-12-22 receipt the foreground column says "taken"
+because the driver identifies a window by its title and the test page and app
+write their state into theirs; no action receipt in that run reports taking the
+foreground. The suite file is `parity/tasks.win32.json`: held-input rows and
 `control.permission_denied` carry committed skip reasons, and `browser.upload`
 drives the common "Open" dialog (typed path + Return commits; no
 `window_title` click needed).
