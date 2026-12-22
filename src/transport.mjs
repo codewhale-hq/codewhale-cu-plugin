@@ -5,7 +5,7 @@
 //           so no tool argument can ever become remote shell syntax)
 //  - hdc:   HarmonyOS device over `hdc` shell / file push-pull
 import { run, runOk, runInputLease, startAgent, ExecError, currentSignal } from "./exec.mjs";
-import { ensureApp, appSessionRequest, getLocalSessionEpoch, onAppSessionReconnect } from "./app-socket.mjs";
+import { ensureApp, appSessionRequest, getLocalSessionEpoch, onAppSessionReconnect, setSessionBlocks, syncSessionBlocks } from "./app-socket.mjs";
 import { sshArgv, sshDestination, sshOptions, validateSshTarget } from "./ssh-args.mjs";
 import { PLATFORMS } from "./registry.mjs";
 import { effectiveDemoMode } from "./settings.mjs";
@@ -69,7 +69,7 @@ export function localExec() {
  * App executor: the local computer driven through the desktop app's socket.
  * Same `remote()` contract as ssh, but files the app writes are on this disk.
  */
-export { getLocalSessionEpoch as localSessionEpoch, onAppSessionReconnect as onLocalSessionReconnect };
+export { getLocalSessionEpoch as localSessionEpoch, onAppSessionReconnect as onLocalSessionReconnect, setSessionBlocks, syncSessionBlocks };
 const APP_SAFE_AFTER_RESTART = new Set([
   "platform", "probe", "list_displays", "switch_display", "list_apps", "list_windows", "list_sessions",
   "get_app_state", "resolve_element", "screenshot", "cursor_position", "read_clipboard",

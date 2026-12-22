@@ -92,6 +92,24 @@ test("the helper keeps an app blocked by its window title, for input and when re
   }
 });
 
+test("declining the approval dialog for a window title blocks its program, and a stopped session keeps its blocks", async () => {
+  const consent = await import("../src/consent.mjs");
+  const { createConsentController, closeSession } = await import("../src/app-handler.mjs");
+  const controller = createConsentController({ resolveApp: async (ref) => ({ resolved: ref, keys: consent.appKeys(ref), running: false, title_checked: true, program: "Notes" }) });
+  controller.handleControlMessage({ command: "capabilities", consent: 1 });
+  const state = (name) => consent.withSession("declined", () => consent.decisionFor("local", consent.appKeys({ name })).state);
+  const asked = consent.withSession("declined", () => controller.request({ kind: "allow_app", app: { name: "Quarterly plan" }, sessionId: "declined" }));
+  await new Promise((resolve) => setImmediate(resolve));
+  controller.handleControlMessage({ command: "consent_decision", consent: controller.activePromptPayload().id, decision: "deny", auth: "none" });
+  assert.equal((await asked).ok, false);
+  assert.deepEqual(["Quarterly plan", "Notes"].map(state), ["denied", "denied"]);
+  consent.withSession("declined", () => consent.record("local", ["name:paint"], "allow"));
+  await closeSession("declined", "local", { keepDenials: true });
+  assert.deepEqual(["Notes", "Paint"].map(state), ["denied", "undecided"]);
+  await closeSession("declined");
+  assert.equal(state("Notes"), "undecided");
+});
+
 test("the helper refuses input itself when an app's other names cannot be read and an app is blocked", async () => {
   const calls = path.join(stateDir, "calls.jsonl");
   const names = ["FAKE_BACKEND_CALLS", "FAKE_BACKEND_OWNER"];

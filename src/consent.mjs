@@ -64,6 +64,9 @@ export function setHostAccess(sessionId, grant) {
 }
 const hostGrant = (computerId) => computerId === "local" ? hostAccess.get(currentSession()) : null;
 export const hostExclusions = (computerId) => [...(hostGrant(computerId)?.exclusions ?? [])];
+export function sessionDenials(computerId) {
+  return [...(session.get(sessionKey(computerId)) ?? [])].filter(([, entry]) => entry.decision === "deny").map(([key]) => key);
+}
 export function clearSessionDenials(computerId) {
   const entries = session.get(sessionKey(computerId));
   for (const [key, entry] of entries ?? []) if (entry.decision === "deny") entries.delete(key);
@@ -362,8 +365,10 @@ export function status(computerId) {
 }
 
 /** Drop this session's grants for a computer whose route went away. */
-export function dropSession(computerId) {
+export function dropSession(computerId, { keepDenials = false } = {}) {
+  const denied = keepDenials ? [...(session.get(sessionKey(computerId)) ?? [])].filter(([, entry]) => entry.decision === "deny") : [];
   session.delete(sessionKey(computerId));
+  if (denied.length) session.set(sessionKey(computerId), new Map(denied));
   launched.delete(sessionKey(computerId));
   if (computerId === "local") hostAccess.delete(currentSession());
 }

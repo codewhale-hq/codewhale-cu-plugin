@@ -903,7 +903,7 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
         throw Object.assign(new ExecError("set_window_frame needs frame {x,y,w,h} with positive w/h"), { code: "bad_args" });
       }
       if (!Number.isSafeInteger(window_id) || window_id < 0) {
-        throw Object.assign(new ExecError("set_window_frame needs window_id (a non-negative window handle or index from list_windows)"), { code: "bad_args" });
+        throw Object.assign(new ExecError("set_window_frame needs window_id (a window handle from list_windows)"), { code: "bad_args" });
       }
       const targetAppRef = app_ref === undefined ? boundApp ?? undefined : app_ref;
       const r = await agentCall("set_window_frame", {

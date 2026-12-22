@@ -172,22 +172,87 @@ test("a blocked app is not read or captured through its window, by being in fron
 });
 
 async function helper(t, env) {
-  const child = spawn(process.execPath, [path.join(ROOT, "app", "daemon.mjs")], { stdio: ["ignore", "ignore", "ignore"], env });
-  const exited = new Promise((resolve) => child.once("exit", resolve));
-  t.after(async () => { child.kill(); await exited; });
   const before = process.env.CODEWHALE_CU_STATE_DIR;
-  process.env.CODEWHALE_CU_STATE_DIR = env.CODEWHALE_CU_STATE_DIR;
-  try {
-    const { hello } = await import("../src/app-socket.mjs");
-    let ready = null;
-    for (let i = 0; i < 100 && !ready; i += 1) {
-      ready = await hello({ timeoutMs: 200 }).catch(() => null);
-      if (!ready) await new Promise((resolve) => setTimeout(resolve, 100));
+  let child;
+  let exited;
+  let next = 0;
+  const replies = new Map();
+  const send = (command, extra = {}) => new Promise((resolve) => {
+    const id = `t${next += 1}`;
+    replies.set(id, resolve);
+    child.stdin.write(`${JSON.stringify({ id, command, ...extra })}\n`);
+  });
+  const start = async () => {
+    child = spawn(process.execPath, [path.join(ROOT, "app", "daemon.mjs")], { stdio: ["pipe", "pipe", "ignore"], env: { ...env, CODEWHALE_CU_CONTROL_FD: "stdio" } });
+    exited = new Promise((resolve) => child.once("exit", resolve));
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      const message = JSON.parse(line);
+      replies.get(message.id)?.(message);
+    });
+    child.stdin.write(`${JSON.stringify({ id: "capabilities", command: "capabilities", hostTrust: 0 })}\n`);
+    process.env.CODEWHALE_CU_STATE_DIR = env.CODEWHALE_CU_STATE_DIR;
+    try {
+      const { hello } = await import("../src/app-socket.mjs");
+      let ready = null;
+      for (let i = 0; i < 100 && !ready; i += 1) {
+        ready = await hello({ timeoutMs: 200 }).catch(() => null);
+        if (!ready) await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.ok(ready, "the helper never started");
+    } finally {
+      if (before === undefined) delete process.env.CODEWHALE_CU_STATE_DIR; else process.env.CODEWHALE_CU_STATE_DIR = before;
     }
-    assert.ok(ready, "the helper never started");
-  } finally {
-    if (before === undefined) delete process.env.CODEWHALE_CU_STATE_DIR; else process.env.CODEWHALE_CU_STATE_DIR = before;
-  }
+  };
+  const stop = async () => { child.kill(); await exited; };
+  await start();
+  t.after(stop);
+  return { send, restart: async () => { await stop(); await start(); } };
+}
+
+async function withHelper(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-win-helper-"));
+  const env = { CODEWHALE_CU_STATE_DIR: path.join(dir, "state"), CODEWHALE_CU_APP: "", CODEWHALE_CU_APP_WARM: "off" };
+  const handled = path.join(dir, "helper.jsonl");
+  const app = await helper(t, { ...process.env, ...env, CODEWHALE_CU_APPROVAL: "standard", CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "many-names-backend.mjs"), FAKE_BACKEND_PLATFORM: "win32", FAKE_BACKEND_CALLS: handled });
+  const s = await server(t, { backend: "many-names-backend.mjs", env });
+  return { ...s, app, handled: () => (fs.existsSync(handled) ? fs.readFileSync(handled, "utf8") : "") };
+}
+
+const NOTES = [["get_app_state", { window_id: 888888 }], ["screenshot", { window_id: 888888 }], ["get_app_state", { app_ref: { pid: 5151 } }]];
+
+test("a block made while Computer Use is stopped holds after it is resumed", { timeout: 40_000 }, async (t) => {
+  const s = await withHelper(t);
+  assert.equal((await s.tool("get_app_state", { app_ref: { pid: 4242 } })).ok, true);
+  await s.app.send("stop");
+  for (const app of ["Notes", "Quarterly plan"]) assert.match((await s.tool("consent", { action: "deny", app })).note, /has not recorded this yet/);
+  assert.equal((await s.tool("get_app_state", { window_id: 888888 })).error?.code, "control_stopped");
+  await s.app.send("resume");
+  for (const [tool, args] of NOTES) assert.equal((await s.tool(tool, args)).error?.code, "app_denied", `${tool} ${JSON.stringify(args)}`);
+  assert.equal((await s.tool("get_app_state", { app_ref: { pid: 4242 } })).ok, true);
+});
+
+test("a block holds after the helper restarts", { timeout: 40_000 }, async (t) => {
+  const s = await withHelper(t);
+  assert.equal((await s.tool("get_app_state", { app_ref: { pid: 4242 } })).ok, true);
+  assert.doesNotMatch((await s.tool("consent", { action: "deny", app: "Notes" })).note, /has not recorded/);
+  await s.app.restart();
+  await s.tool("list_apps");
+  for (const [tool, args] of NOTES) assert.equal((await s.tool(tool, args)).error?.code, "app_denied", `${tool} ${JSON.stringify(args)}`);
+  assert.equal((await s.tool("get_app_state", { app_ref: { pid: 4242 } })).ok, true);
+  await s.tool("consent", { action: "revoke", app: "Notes" });
+  await s.app.restart();
+  await s.tool("list_apps");
+  assert.equal((await s.tool("get_app_state", { window_id: 888888 })).ok, true, "a lifted block came back");
+});
+
+for (const route of ["direct", "helper"]) {
+  test(`${route}: a window number that is only a position never moves a window while an app is blocked`, { timeout: 40_000 }, async (t) => {
+    const s = route === "helper" ? await withHelper(t) : await server(t, { backend: "many-names-backend.mjs" });
+    await s.tool("consent", { action: "deny", app: "Notes" });
+    const moved = await s.tool("set_window_frame", { window_id: 3, frame: { x: 1, y: 1, w: 300, h: 300 } });
+    assert.equal(moved.error?.code, "window_not_found", JSON.stringify(moved));
+    assert.equal(route === "helper" ? /"set_window_frame"/.test(s.handled()) : s.sent("set_window_frame").length > 0, false);
+  });
 }
 
 for (const route of ["direct", "helper"]) {

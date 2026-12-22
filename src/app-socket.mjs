@@ -257,6 +257,34 @@ export function onAppSessionReconnect(fn) {
   return () => reconnectListeners.delete(fn);
 }
 
+const sessionBlocks = new Map();
+const WITHOUT_BLOCKS = new Set(["close_session", "release_session_input", "unpark_container", "consent_deny", "consent_revoke", "consent_status"]);
+
+export function setSessionBlocks(sessionId, read) {
+  sessionBlocks.set(sessionId, { version: (sessionBlocks.get(sessionId)?.version ?? 0) + 1, read });
+}
+
+async function sendBlocks(sessionId, lease, signal) {
+  const blocks = sessionBlocks.get(sessionId);
+  if (!blocks || lease.hostTrust || lease.blocksVersion === blocks.version) return null;
+  const { keys, foreground } = blocks.read();
+  try {
+    for (const block of [...(keys.length ? [{ scope: "app", keys }] : []), ...(foreground ? [{ scope: "foreground" }] : [])]) {
+      const reply = await appRequest({ tool: "consent_deny", ...block, sessionId, leaseToken: lease.token }, { timeoutMs: 3_000, ...(signal === undefined ? {} : { signal }) });
+      if (!reply?.ok) return reply ?? { ok: false, error: { code: "app_bad_reply", message: "The Computer Use helper did not record the blocked apps" } };
+    }
+  } catch (error) {
+    if (error && typeof error === "object") delete error.requestDispatched;
+    throw error;
+  }
+  lease.blocksVersion = blocks.version;
+  return null;
+}
+
+export async function syncSessionBlocks(sessionId) {
+  return await sendBlocks(sessionId, await openAppSession(sessionId)) ?? { ok: true };
+}
+
 export function openAppSession(sessionId) {
   if (!sessionLeases.has(sessionId)) {
     // Carry the capability grant to the daemon so a narrowed server cannot
@@ -279,7 +307,7 @@ export function openAppSession(sessionId) {
         socket.destroy();
         throw Object.assign(new ExecError(reply?.error?.message ?? "Computer session lease was refused"), { code: reply?.error?.code ?? "app_session_closed" });
       }
-      const lease = { token: reply.leaseToken, socket, closed: socket.destroyed, deliberate: false, epoch: localSessionEpoch };
+      const lease = { token: reply.leaseToken, socket, closed: socket.destroyed, deliberate: false, epoch: localSessionEpoch, hostTrust: Number(reply.hostTrustProtocol) >= 1 };
       socket.once("close", () => {
         lease.closed = true;
         if (sessionLeases.get(sessionId) === pending && !lease.deliberate) sessionLeases.delete(sessionId);
@@ -345,7 +373,8 @@ export async function appSessionRequest(request, options = {}) {
     throw Object.assign(new ExecError("the local helper session restarted — rebind with open_application and observe before acting"), { code: "remote_session_restarted" });
   }
   try {
-    let reply = await appRequest({ ...request, leaseToken: lease.token }, options);
+    const withBlocks = async () => (WITHOUT_BLOCKS.has(request.tool) ? null : await sendBlocks(sessionId, lease, options.signal)) ?? await appRequest({ ...request, leaseToken: lease.token }, options);
+    let reply = await withBlocks();
     if (reply?.ok === false && reply.error?.code === "session_owner_required" && !lease.deliberate && request.tool !== "close_session") {
       const current = sessionLeases.get(sessionId);
       if (current && (await current.catch(() => null)) === lease) {
@@ -358,7 +387,7 @@ export async function appSessionRequest(request, options = {}) {
       if (safeAfterRestart && !safeAfterRestart.has(request.tool)) {
         throw Object.assign(new ExecError("the local helper session restarted — rebind with open_application and observe before acting"), { code: "remote_session_restarted" });
       }
-      reply = await appRequest({ ...request, leaseToken: lease.token }, options);
+      reply = await withBlocks();
     }
     return reply;
   } finally { if (request.tool === "close_session") { lease.deliberate = true; lease.socket.destroy(); } }

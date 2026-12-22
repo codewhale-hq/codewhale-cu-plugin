@@ -11,7 +11,7 @@ import { execFile } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import * as registry from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
-import { backendFor, installRemoteAgent, executorFor, appExec, closeAppSession, routeFingerprint, closeSshChannel, SESSION_ID, onLocalSessionReconnect } from "../src/transport.mjs";
+import { backendFor, installRemoteAgent, executorFor, appExec, closeAppSession, routeFingerprint, closeSshChannel, SESSION_ID, onLocalSessionReconnect, setSessionBlocks, syncSessionBlocks } from "../src/transport.mjs";
 import { spawnDockerComputer, destroyDockerComputer, destroySessionSpawns } from "../src/spawn.mjs";
 import { TOOLS, TOOL_NAMES, REQUIRED_ARGS, ELEMENT_ONLY_TARGET, READ_ONLY_TOOLS, REMOTE_TOOLS, BACKEND_METHOD, resolveTool, elementRefTarget, ELEMENT_REF_PATTERN, parseGrant, MERGED_EXPANSION, LEASE_GATED_TOOLS, UI_VIEWPORT_URI } from "../src/tools.mjs";
 import { tryJson, withSignal, throwIfAborted, wait, currentSignal } from "../src/exec.mjs";
@@ -74,6 +74,16 @@ const TURN_TRACK_SKIP = new Set([
   "ui_live_frame", "ui_control", "run_actions", "run_script",
   "computer_list", "consent_status", "list_sessions", "trajectory_status",
 ]);
+const helperComputers = new Set();
+async function blockInHelper(computer) {
+  helperComputers.add(computer.id);
+  setSessionBlocks(SESSION_ID, () => {
+    const keys = [...new Set([...helperComputers].flatMap((id) => consent.sessionDenials(id)))];
+    return { keys: keys.filter((key) => key !== "scope:foreground"), foreground: keys.includes("scope:foreground") };
+  });
+  const reply = await syncSessionBlocks(SESSION_ID).catch(() => null);
+  return reply?.ok === true || backendCache.get(computer.id)?.usedApp !== true ? "" : " The desktop helper has not recorded this yet; it gets the block before it does anything else.";
+}
 onLocalSessionReconnect(({ sessionId }) => {
   if (sessionId !== SESSION_ID) return;
   const targets = new Set(["local"]);
@@ -1244,7 +1254,7 @@ async function deniedTitleProgram(computer, ref) {
   const executor = await executorFor(computer, binding);
   if (executor?.kind !== "app") return { program: await consent.programBehindTitle(ref, backend) };
   const reply = await executor.remote({ tool: "consent_deny", scope: "app", app: ref }, { timeoutMs: 25_000 });
-  if (!reply?.ok || reply.program_unread) return { unread: true };
+  if (!reply?.ok || reply.title_checked !== true) return { unread: true };
   return { program: reply.program ?? null };
 }
 
@@ -1366,14 +1376,14 @@ async function consentCheck(computer, name, args, backend = null) {
     if (args.window_id != null || unnamed) {
       const platform = backend?.platform ?? computer.platform ?? process.platform;
       let owner = await consent.windowOwner(computer.id, args.window_id, backend, platform);
-      if (owner === null && unnamed) {
+      if (owner === null && unnamed && !(name === "set_window_frame" && args.window_id != null)) {
         if (args.window_id != null) owner = await consent.windowOwner(computer.id, null, backend, platform);
         if (owner === null) {
           throw new ServerError(unnamedAppCode(),
             "No application is named, bound or identifiably frontmost, and Computer Use does not act on an unnamed app. Pass app_ref (name or pid), or open_application first.");
         }
       }
-      if (owner === null && !unnamed) {
+      if (owner === null) {
         throw new ServerError("window_not_found", `window_id ${args.window_id} is not an open window, so the app that owns it cannot be checked. Call list_windows and use a window_id from it.`);
       }
       if (owner) {
@@ -1989,10 +1999,12 @@ async function callTool(params, bindWhen = null) {
         throwIfAborted();
         const r = verb ? consent.recordForeground(computer.id, verb, { remember })
           : consent.revokeForeground(computer.id);
+        let pending = "";
         if ((name === "consent_deny" || name === "consent_revoke") && computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
-          await appExec().remote({ tool: name, scope: "foreground" }, { timeoutMs: 1_500 }).catch(() => {});
+          if (verb === "deny") pending = await blockInHelper(computer);
+          else await appExec().remote({ tool: name, scope: "foreground" }, { timeoutMs: 1_500 }).catch(() => {});
         }
-        return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, ...r, note: verb ? `Shared-desktop (foreground) control ${verb === "allow" ? "allowed" : "denied"} for ${r.persisted ? "this computer until revoked" : "this session"}.` : "Foreground override removed — approved app access covers activate:true." })) }] };
+        return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, ...r, note: verb ? `Shared-desktop (foreground) control ${verb === "allow" ? "allowed" : "denied"} for ${r.persisted ? "this computer until revoked" : "this session"}.${pending}` : "Foreground override removed — approved app access covers activate:true." })) }] };
       }
       const ref = refFromConsentArgs(args);
       const keys = consent.appKeys(ref);
@@ -2006,10 +2018,11 @@ async function callTool(params, bindWhen = null) {
       throwIfAborted();
       if (verb) {
         const r = consent.record(computer.id, allKeys, verb, { remember, name: resolved?.name ?? ref.name ?? null });
+        let pending = "";
         if (name === "consent_deny" && computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
-          await appExec().remote({ tool: "consent_deny", scope: "app", keys: allKeys, app: resolved ?? ref }, { timeoutMs: 1_500 }).catch(() => {});
+          pending = await blockInHelper(computer);
         }
-        return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, decision: verb, app: resolved ?? ref, keys: allKeys, persisted: r.persisted, note: `${resolved?.name ?? ref.name ?? ref.bundle_id ?? `pid ${ref.pid}`} ${verb === "allow" ? "allowed" : "denied"} ${r.persisted ? "until revoked" : "for this session"}.${program ? ` That is a window title of ${program}, so all of ${program} is blocked. Revoke both names to lift it.` : unread ? " Whether this is a window title could not be checked, so only this exact name is blocked. To block the program, deny it by its program name." : ""}` })) }] };
+        return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, decision: verb, app: resolved ?? ref, keys: allKeys, persisted: r.persisted, note: `${resolved?.name ?? ref.name ?? ref.bundle_id ?? `pid ${ref.pid}`} ${verb === "allow" ? "allowed" : "denied"} ${r.persisted ? "until revoked" : "for this session"}.${program ? ` That is a window title of ${program}, so all of ${program} is blocked. Revoke both names to lift it.` : unread ? " Whether this is a window title could not be checked, so only this exact name is blocked. To block the program, deny it by its program name." : ""}${pending}` })) }] };
       }
       const r = consent.revoke(computer.id, allKeys);
       if (computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {

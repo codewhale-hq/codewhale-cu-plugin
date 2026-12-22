@@ -450,7 +450,7 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
         lease.resetGen = (lease.resetGen ?? 0) + 1;
         lease.controller.abort();
         consentController.cancel(request.sessionId);
-        closeSession(request.sessionId).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
+        closeSession(request.sessionId, "local", { keepDenials: true }).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
       }
       else if (command === "unpark_session") {
         if (!leases.has(request.sessionId)) { send(id); continue; }
