@@ -99,8 +99,8 @@ export function create() {
       record("zoom", args);
       return { file: tmpPng("cu-fake-zoom-"), region };
     },
-    async get_app_state({ app_ref, detail, include_ocr } = {}) {
-      record("get_app_state", { app_ref, detail, include_ocr });
+    async get_app_state({ app_ref, detail, include_ocr, timeout_ms } = {}) {
+      record("get_app_state", { app_ref, detail, include_ocr, timeout_ms });
       let control;
       try { control = JSON.parse(fs.readFileSync(controlFile, "utf8")); } catch {}
       const signature = JSON.stringify(control);
@@ -152,6 +152,7 @@ export function create() {
       if (liveState().focus_unsupported) throw Object.assign(new Error("focused_control is not supported on this platform"), { code: "unsupported_on_platform" });
       try { return JSON.parse(fs.readFileSync(controlFile, "utf8")).focused ?? null; } catch { return null; }
     },
+    async scroll(args) { record("scroll", args); return { action_sent: true }; },
     async app_script(args) { record("app_script", args); return { result: "fake", language: args.language ?? "applescript" }; },
   };
 }

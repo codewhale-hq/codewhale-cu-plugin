@@ -92,6 +92,12 @@ test('real handler/backend/native resolver never redirects an explicit app refer
         assert.match(reply.error.message,/Twin \(pid 200\), Twin \(pid 201\)/);
       }
     }
+    const reopened=await call('list_windows',{app_ref:{name:'Restarted'}});
+    assert.equal(reopened.ok,true,JSON.stringify(reopened));assert.equal(reopened.data.pid,300);
+    for(const app_ref of [{pid:404},{name:'Gone'}]) {
+      const reply=await call('list_windows',{app_ref});
+      assert.equal(reply.ok,false,'an app that has exited is not a running app');assert.match(reply.error.message,/application not found/);
+    }
     for(const pid of [200,201]) {
       const reply=await call('list_windows',{app_ref:{pid,name:'Twin'}});
       assert.equal(reply.ok,true,JSON.stringify(reply));assert.equal(reply.data.pid,pid);

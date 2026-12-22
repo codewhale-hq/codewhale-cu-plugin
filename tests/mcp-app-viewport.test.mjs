@@ -61,7 +61,8 @@ async function startServer(t, extraEnv = {}) {
   });
 
   await rpc("initialize", { protocolVersion: "2025-06-18" });
-  return { rpc, stateDir, recDir };
+  const calls = (method) => fs.readFileSync(path.join(stateDir, "calls.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((c) => c.method === method);
+  return { calls, rpc, stateDir, recDir };
 }
 
 test("MCP server advertises SEP-1865 ui:// viewport resource, tool _meta, aux_pane entrypoint, and app-only tools", async (t) => {
@@ -120,6 +121,10 @@ test("preview empty-args launch, structuredContent, non-blocking ui_live_frame, 
   assert.equal(shot.result.structuredContent?.tool, "screenshot");
   assert.equal(shot.result.structuredContent?.pixels?.w, 1600);
   assert.equal(Object.hasOwn(shot.result.structuredContent, "data_url"), false);
+  const shotText = JSON.parse(shot.result.content[0].text);
+  assert.ok(shotText.raster_id);
+  assert.equal(shot.result.structuredContent.raster_id, shotText.raster_id);
+  assert.equal(Object.hasOwn(shot.result.structuredContent, "recent_actions"), false);
 
   let waitResolved = false;
   const t0 = Date.now();
@@ -225,4 +230,51 @@ test("capability grants enforce viewport permission for ui_live_frame and moveme
   const allowedStop = await readOnly.rpc("tools/call", { name: "ui_control", arguments: { action: "stop" } });
   assert.equal(allowedStop.result.isError, undefined);
   assert.equal(allowedStop.result.structuredContent?.stopped, true);
+});
+
+test("open_application returns its observation in the structured result", async (t) => {
+  const s = await startServer(t);
+  const opened = await s.rpc("tools/call", { name: "open_application", arguments: { name: "TextEdit", observe: true } });
+  const openedText = JSON.parse(opened.result.content[0].text);
+  assert.ok(openedText.observation, JSON.stringify(openedText));
+  assert.deepEqual(opened.result.structuredContent.observation, openedText.observation);
+});
+
+test("a button named only by the text inside it is confirmed like any other purchase, and nth follows the listed order", async (t) => {
+  const s = await startServer(t, { FAKE_BACKEND_EXTRA_ELEMENTS: JSON.stringify([
+    { index: 9, path: [0, 3], windowIndex: 0, role: "AXButton", position: { x: 10, y: 100 }, size: { w: 60, h: 30 }, actions: ["AXPress", "Name:Buy now\nTarget:0x0\nSelector:(null)"] },
+    { index: 10, path: [0, 5], windowIndex: 0, role: "AXCheckBox", label: "Second", actions: ["AXPress"] },
+    { index: 11, path: [0, 3, 0], windowIndex: 0, role: "AXStaticText", value: "Buy now" },
+    { index: 12, path: [0, 4, 0], windowIndex: 0, role: "AXCheckBox", label: "First", actions: ["AXPress"] },
+  ]) });
+  const call = async (name, args) => JSON.parse((await s.rpc("tools/call", { name, arguments: args })).result.content[0].text);
+  await call("open_application", { name: "TextEdit" });
+  const state = await call("get_app_state", { role: "button" });
+  const buy = state.elements.find((e) => e.index === 9);
+  assert.equal(buy.text, "Buy now");
+  for (const [name, args] of [["left_click", { target: buy.ref }], ["perform_action", { target: buy.ref, action: "AXPress" }], ["perform_action", { target: buy.ref, action: "Buy now" }]]) {
+    assert.equal((await call(name, args)).error?.code, "confirmation_required", `${name} ${args.action ?? ""}`);
+  }
+  const listed = (await call("get_app_state", { role: "checkbox" })).elements.map((e) => e.label);
+  assert.deepEqual(listed, ["First", "Second"]);
+  const firstPage = await call("get_app_state", { role: "checkbox", limit: 1 });
+  assert.deepEqual(firstPage.elements.map((e) => e.label), ["First"], "a short page starts where nth starts");
+  const cached = await call("find_elements", { state_id: firstPage.state_id, role: "checkbox" });
+  assert.deepEqual(cached.elements.map((e) => e.label), ["First", "Second"]);
+  const picked = await call("run_actions", { steps: [{ tool: "perform_action", arguments: { action: "AXPress" }, find: { target: { role: "checkbox", nth: 0 } } }] });
+  assert.match(picked.error.message, /^element 12 /, "the fixture re-reads every element as a button, so the refusal names the one picked");
+});
+
+test("scroll takes its direction from script options and refuses an unknown one", async (t) => {
+  const s = await startServer(t);
+  const call = async (name, args) => JSON.parse((await s.rpc("tools/call", { name, arguments: args })).result.content[0].text);
+  await call("open_application", { name: "TextEdit" });
+  const point = { type: "coordinate", x: 20, y: 30, space: "screen" };
+  const ran = await call("run_script", { code: `const a = await cu.app({ name: "TextEdit" }); const p = ${JSON.stringify(point)}; await a.scroll(p, { direction: "left", amount: 3 }); await cu.scroll(p, "right", 2); return "done";` });
+  assert.equal(ran.ok, true, JSON.stringify(ran));
+  assert.deepEqual(s.calls("scroll").map(({ args }) => [args.direction, args.amount]), [["left", 3], ["right", 2]]);
+  const blank = await call("scroll", { target: { type: "coordinate", x: null, y: null }, direction: "down" });
+  assert.equal(blank.error?.code ?? blank.code, "bad_target", JSON.stringify(blank));
+  const refused = await call("scroll", { target: point, direction: { direction: "down" } });
+  assert.equal(refused.error?.code ?? refused.code, "bad_args", JSON.stringify(refused));
 });

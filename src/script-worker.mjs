@@ -205,8 +205,8 @@ const bootstrapSource = `(function(sendHost, onHost) {
           if (targetOrOpts && typeof targetOrOpts === "object" && !Array.isArray(targetOrOpts) && hasOwn.call(targetOrOpts, "target")) {
             args = { ...targetOrOpts };
           } else {
-            args = { target: targetOrOpts };
-            if (direction !== undefined) args.direction = direction;
+            args = { ...(direction && typeof direction === "object" ? direction : {}), target: targetOrOpts };
+            if (direction !== undefined && typeof direction !== "object") args.direction = direction;
             if (amount !== undefined) args.amount = amount;
           }
           if (args.target !== undefined) args.target = await resolveTargetArg(args.target, scopeRef, "scroll");
@@ -276,8 +276,8 @@ const bootstrapSource = `(function(sendHost, onHost) {
       if (targetOrOpts && typeof targetOrOpts === "object" && !Array.isArray(targetOrOpts) && hasOwn.call(targetOrOpts, "target")) {
         args = { ...targetOrOpts };
       } else {
-        args = { target: targetOrOpts };
-        if (direction !== undefined) args.direction = direction;
+        args = { ...(direction && typeof direction === "object" ? direction : {}), target: targetOrOpts };
+        if (direction !== undefined && typeof direction !== "object") args.direction = direction;
         if (amount !== undefined) args.amount = amount;
       }
       if (args.target !== undefined) args.target = await resolveTargetArg(args.target, null, "scroll");

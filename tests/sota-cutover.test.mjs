@@ -984,6 +984,12 @@ test("Slice 3: roleMatches cross-platform roles, name alias, truncated-tree find
   });
   assert.equal(nameAlias.ok, true, JSON.stringify(nameAlias));
 
+  const shortClick = await tool("run_actions", { steps: [{ click: { name: "Ship release", role: "button" } }] });
+  assert.equal(shortClick.ok, true, JSON.stringify(shortClick));
+
+  await tool("run_actions", { steps: [{ click: { name: "Ship release", role: "button", window_id: 7 } }] });
+  assert.equal(readLog(logFile).filter((e) => e.method === "get_app_state").at(-1).args.window_id, 7, "a window named in a short click limits the search");
+
   const bothNameAndQuery = await tool("run_actions", {
     steps: [{ click: { find: { name: "Deploy", query: "Deploy" } } }],
   });

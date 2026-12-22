@@ -122,7 +122,7 @@ test("summary preserves readable UI and original target indices while full retai
   for (const detail of [undefined, "summary"]) {
     const state = await tool("get_app_state", { detail });
     assert.equal(state.detail, "summary");
-    assert.deepEqual(state.elements.map(e => e.index), [0, 1, 2, 3, 6, 7, 8]);
+    assert.deepEqual(state.elements.map(e => e.index), [0, 1, 8, 6, 7, 2, 3]);
     assert.ok(state.elements.every(e => !("path" in e) && !("windowIndex" in e)));
     const field = state.elements.find(e => e.index === 8);
     assert.deepEqual(field, { index: 8, ref: `${state.state_id}:8`, role: "AXTextField", value: "Fixture text", focused: true, enabled: true, actions: ["AXConfirm"], position: { x: 10, y: 60 }, size: { w: 150, h: 25 } });
@@ -146,6 +146,19 @@ test("summary preserves readable UI and original target indices while full retai
   assert.equal((await tool("get_app_state", { window_id: -1 })).error.code, "bad_args");
   assert.equal((await tool("get_app_state", { window_id: 0.5 })).error.code, "bad_args");
   assert.equal((await tool("get_app_state", { include_ocr: "yes" })).error.code, "bad_args");
+});
+
+test("pages cover every control once, whether or not the first page had a limit", async () => {
+  const all = (await tool("get_app_state", {})).elements.map(e => e.index).sort();
+  const seen = [];
+  for (let offset = 0; offset < all.length; offset += 3) seen.push(...(await tool("get_app_state", { limit: 3, offset })).elements.map(e => e.index));
+  assert.deepEqual(seen.sort(), all);
+});
+
+test("waits give each observation a bounded share of their own time", async () => {
+  await tool("wait_for", { query: "OK", timeout: 0.5 });
+  const budget = calls("get_app_state").at(-1).args.timeout_ms;
+  assert.ok(budget >= 1500 && budget <= 6000, `budget ${budget}`);
 });
 
 test("compact and query return a filterable page instead of the whole tree", async () => {

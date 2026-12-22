@@ -1563,7 +1563,10 @@ body[data-mode="fullscreen"] .shell .rail-head .steps-btn {
   function extractPayload(result) {
     if (!result || typeof result !== "object") return null;
     if (result.structuredContent && typeof result.structuredContent === "object") {
-      return Object.assign({}, result.structuredContent);
+      const viewportState = result._meta && result._meta["codewhale/viewport"];
+      const payload = Object.assign({}, result.structuredContent, viewportState);
+      if (/^(open_application|screenshot|zoom)$/.test(payload.tool || "")) delete payload.note;
+      return payload;
     }
     if (Array.isArray(result.content)) {
       const textBlock = result.content.find((b) => b && b.type === "text" && typeof b.text === "string");

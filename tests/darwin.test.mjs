@@ -414,6 +414,29 @@ test('macOS open_application reports launched only when it actually launched the
   assert.ok(opens[0].includes('-g'),'background launch stays in the background');
 });
 
+test('macOS open_application waits out an old copy that is still quitting', async t => {
+  const bundle=fs.mkdtempSync(path.join(os.tmpdir(),'cu-launch-quit-'));
+  const old=process.env.CODEWHALE_CU_APP_BUNDLE;
+  t.after(()=>{ if(old===undefined) delete process.env.CODEWHALE_CU_APP_BUNDLE; else process.env.CODEWHALE_CU_APP_BUNDLE=old; fs.rmSync(bundle,{recursive:true,force:true}); });
+  fs.mkdirSync(path.join(bundle,'Contents','MacOS'),{recursive:true});
+  fs.writeFileSync(path.join(bundle,'Contents','MacOS','accessibility'),'');
+  process.env.CODEWHALE_CU_APP_BUNDLE=bundle;
+  let running=false, opens=0;
+  const backend=create({exec:{run:async(cmd,args)=>{
+    if(cmd==='open'){
+      opens+=1;
+      if(opens<3) return {code:1,stderr:'_LSOpenURLsWithCompletionHandler() failed for the application /Fixture.app with error -600.',stdout:''};
+      running=true; return {code:0,stderr:'',stdout:''};
+    }
+    const request=JSON.parse(args[0]);
+    if(request.tool==='app_info') return running ? {code:0,stderr:'',stdout:JSON.stringify({found:true,pid:322,name:'Fixture',bundle_id:'test.app',frontmost:false})} : {code:1,stderr:'application not found',stdout:''};
+    return {code:0,stderr:'',stdout:JSON.stringify({action_sent:true})};
+  }}});
+  const opened=await backend.open_application({name:'Fixture'});
+  assert.equal(opened.launched,true,JSON.stringify(opened));
+  assert.equal(opens,3);
+});
+
 test('macOS open_application normalizes absolute .app paths for app_info while passing the bundle path to open', async t => {
   const bundle=fs.mkdtempSync(path.join(os.tmpdir(),'cu-launch-path-'));
   const old=process.env.CODEWHALE_CU_APP_BUNDLE;
@@ -1395,4 +1418,13 @@ test('macOS default JPEG screenshot caps max_dimension at 1568 while explicit .p
   t.after(() => { if (oldDefault === undefined) delete process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION; else process.env.CODEWHALE_CU_DEFAULT_MAX_DIMENSION = oldDefault; });
   const unscaled = await backend.screenshot({ display: 1 });
   assert.deepEqual(unscaled.pixels, { w: 2000, h: 1000 });
+});
+
+test('a coordinate scroll on a list already at its end sends no second scroll', async t => {
+  const end={found:true,action_sent:false,moved:false,verified:false,before:1,after:1};
+  const {backend,calls}=stubBackend(t,r=>r.tool==='input_capabilities'?{input_lease:1,element_identity:1,background_actions:1,background_focus_guard:1,window_record:1}:r.tool==='hit_test'?end:null);
+  await backend.open_application({name:'Fixture'});
+  const receipt=await backend.scroll({target:{x:70,y:80},direction:'down',amount:5});
+  assert.equal(receipt.moved,false);
+  assert.ok(!calls.some(r=>r.tool==='bg_pointer'));
 });

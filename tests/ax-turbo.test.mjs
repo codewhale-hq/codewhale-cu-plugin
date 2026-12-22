@@ -113,6 +113,40 @@ test("native macOS AX engine compiles cleanly and enforces 12-attr batch, AXIden
   });
   assert.deepEqual(controls.elements.filter((e) => e.role === "AXButton").map((e) => e.label), ["Close", "Minimize", "Zoom", "Full Screen"]);
 
+  const rebuiltRow = (label, extra = {}) => ({
+    AXRole: "AXRow", AXPosition: { x: 0, y: 900 }, AXSize: { w: 200, h: 40 }, AXActions: ["AXShowDefaultUI"],
+    AXChildren: [{}], AXChildrenLater: [{ AXRole: "AXButton", AXTitle: label, AXPosition: { x: 0, y: 1440 }, AXSize: { w: 0, h: 0 }, AXActions: ["AXPress"], ...extra }],
+  });
+  const rebuilt = (args) => runTool("inspect_observation", { app: { pid: 200 }, windows: [{ ...passiveWin, AXChildren: [rebuiltRow("Sound")] }], ...args }).elements;
+  assert.equal(rebuilt({ detail: "full" }).find((e) => e.role === "AXButton")?.label, "Sound", "a child the app replaced during the read is read again");
+  assert.equal(rebuilt({ interactive: true }).find((e) => e.role === "AXRow")?.hidden_text, "Sound", "a row out of view keeps the name of its hidden button");
+
+  const remove = (extra = {}) => ({ AXRole: "AXButton", AXTitle: "Delete", AXIdentifier: "row.delete", ...extra });
+  const listRow = (text, button = remove()) => ({ AXRole: "AXRow", AXChildren: [{ AXRole: "AXCell", AXChildren: [{ AXRole: "AXStaticText", AXValue: text }, button] }] });
+  const key = "AXButton\x1frow.delete";
+  const identity = (args) => runTool("inspect_rebuilt_identity", {
+    retained: { gone: true }, observed_row: listRow("Item A"), row: listRow("Item A"), element: remove(), rebuilt: { role: "AXButton", identifier: "row.delete" },
+    identifiers: [key], label: "Delete", ...args }).refused;
+  assert.equal(identity({}), null, "the same control rebuilt in an unchanged row is accepted");
+  assert.match(identity({ row: listRow("Item B") }), /element_stale/, "another item moved into this row");
+  assert.match(identity({ observed_row: { ...listRow(""), AXTitle: "Item A" }, row: { ...listRow(""), AXTitle: "Item B" } }), /element_stale/, "the row's own name counts");
+  const described = (AXDescription) => listRow("", remove({ AXDescription }));
+  assert.match(identity({ observed_row: described("Delete Item A"), row: described("Delete Item B") }), /element_stale/, "a description beside a title counts");
+  const [one, two] = ["one", "two"].map((id) => ({ AXRole: "AXWindow", AXTitle: "Settings", id }));
+  const sameWindow = (args) => runTool("inspect_same_window", { seen: [one, two], live: [one, two], index: 0, ...args }).same;
+  assert.equal(sameWindow({}), true);
+  assert.equal(sameWindow({ live: [two] }), false, "another window took this place in the list");
+  assert.equal(sameWindow({ titles: ["Other", "Settings"] }), false);
+  assert.equal(sameWindow({ index: -1 }), false);
+  assert.match(identity({ identifiers: [key, key] }), /element_stale/, "rows that share an identifier are never matched by it");
+  assert.match(identity({ retained: remove({ elsewhere: true }) }), /element_stale/, "the observed control still exists elsewhere");
+  assert.match(identity({ complete: false }), /element_stale/, "a cut-off read cannot show that an identifier is unique");
+  const blank = remove({ AXTitle: "" });
+  assert.match(identity({ observed_row: listRow("Item A", blank), row: listRow("Item A", blank), element: blank, label: null }), /element_stale/, "a control with no name is never matched");
+  assert.match(identity({ element: remove({ AXIdentifier: "row.archive" }) }), /element_stale/);
+  assert.match(identity({ row: { AXRole: "AXGroup" } }), /element_stale/, "outside a row there is nothing to compare");
+  assert.match(identity({ rebuilt: undefined }), /element_stale/, "ordinary controls still need the same native object");
+
   const passiveRes = runTool("inspect_observation", {
     app: { pid: 200 },
     windows: [passiveWin],
@@ -385,6 +419,55 @@ test("native macOS AX engine compiles cleanly and enforces 12-attr batch, AXIden
   });
   assert.equal(deadlineRes.truncated, true);
   assert.ok(deadlineRes.elements.length < 41, `expected deadline to cut walk short, got ${deadlineRes.elements.length}`);
+
+  const slowApp = runTool("inspect_observation", { app: { pid: 206 }, windows: [manyWin], test_node_delay_us: 50000 });
+  assert.equal(slowApp.truncated, false, "a slow background app with few controls is read to the end");
+  assert.equal(slowApp.elements.length, 41);
+
+  const slowMenu = runTool("inspect_observation", {
+    app: { pid: 207, AXMenuBar: { AXRole: "AXMenuBar", AXChildren: Array.from({ length: 200 }, (_, i) => ({ AXRole: "AXMenuBarItem", AXTitle: `Menu ${i}` })) } },
+    windows: [manyWin], detail: "full", test_node_delay_us: 20000,
+  });
+  assert.equal(slowMenu.elements.filter((e) => /^Btn /.test(e.label ?? "")).length, 40, "menus cannot use up the window's reading time");
+
+  assert.deepEqual(runTool("inspect_scroll", { before: 0.2, after: 0.4, forward: true }), { before: 0.2, after: 0.4, moved: true, verified: true });
+  assert.deepEqual(runTool("inspect_scroll", { before: 0.4, after: 0.2, forward: true }), { before: 0.4, after: 0.2, verified: false }, "a list that grew while scrolling is unverified, not unmoved");
+  const stuck = runTool("inspect_scroll", { before: 0, after: 0, forward: true });
+  assert.equal(stuck.moved, false);
+  assert.match(stuck.note, /^Nothing moved: this app ignored background scrolling/);
+  assert.match(runTool("inspect_scroll", { before: 1, after: 1, forward: true }).note, /already at the end/);
+  assert.match(runTool("inspect_scroll", { before: 0, after: 0, forward: false }).note, /already at the end/);
+  assert.match(runTool("inspect_scroll", { before: 0.9995, after: 0.9995, forward: true }).note, /^Nothing moved/, "the last rows of a long list stay reachable");
+  assert.match(runTool("inspect_scroll", { before: 45, after: 45, forward: true }).note, /^Nothing moved/, "a scrollbar in other units is not at its end");
+
+  const text = (value) => ({ AXRole: "AXStaticText", AXValue: value });
+  assert.equal(runTool("inspect_inner_label", { element: { AXRole: "AXButton", AXChildren: [{ AXRole: "AXGroup", AXChildren: [text("Buy now")] }] } }).label, "Buy now");
+  const bar = (AXOrientation, AXValue) => ({ AXRole: "AXScrollBar", AXOrientation, AXValue });
+  const area = { AXRole: "AXScrollArea", AXChildren: [bar("AXHorizontalOrientation", 0.1), text("Body"), bar("AXVerticalOrientation", 0.3)] };
+  assert.equal(runTool("inspect_scroll_bar", { element: area }).value, 0.3, "a scrollbar listed only as a child is found");
+  assert.equal(runTool("inspect_scroll_bar", { element: area, horizontal: true }).value, 0.1);
+  assert.equal(runTool("inspect_scroll_bar", { element: { ...area, AXVerticalScrollBar: bar("AXVerticalOrientation", 0.7) } }).value, 0.7);
+  assert.equal(runTool("inspect_scroll_bar", { element: { ...area, AXRole: "AXGroup" } }).value, null);
+  assert.equal(runTool("inspect_nearest_scroll_bar", { element: { AXRole: "AXButton", AXParent: { AXRole: "AXGroup", AXParent: area } } }).value, 0.3);
+  assert.equal(runTool("inspect_nearest_scroll_bar", { element: { AXRole: "AXButton", AXParent: { AXRole: "AXPopover", AXParent: area } } }).value, null, "scrolling inside a popover never reaches the list behind it");
+  const list = { ...area, name: "list", AXPosition: { x: 0, y: 0 }, AXSize: { w: 10, h: 10 } };
+  const button = { AXRole: "AXButton", name: "row" };
+  const panel = { AXRole: "AXGroup", name: "panel" };
+  const found = (hit, children, extra = {}) => runTool("inspect_scroll_bars_in", { hit, window: { AXRole: "AXWindow", AXChildren: children, ...extra } });
+  assert.deepEqual(found(button, [{ ...list, AXChildren: [button, bar("AXVerticalOrientation", 0.3)] }]), { values: [0.3], may_write: true }, "a control inside the list scrolls it even when the app hides the link upwards");
+  assert.deepEqual(found(panel, [list, panel]), { values: [0.3], may_write: false }, "a list behind a panel is watched, never written");
+  assert.deepEqual(found({ AXRole: "AXPopover", AXParent: list }, [list]).values, [], "a popover does not lead to the list under it");
+  assert.deepEqual(found(null, [list], { AXSheets: [{ AXRole: "AXSheet" }] }).values, [], "an open sheet blocks the list behind it");
+  assert.equal(runTool("inspect_inner_label", { element: { AXRole: "AXTextField", AXChildren: [text("Buy now")] } }).label, null);
+
+  const odd = runTool("inspect_nonfinite", {});
+  assert.deepEqual(odd.rows[0], { label: "Moving", value: "ab\uFFFD", position: { x: null, y: null } });
+  const custom = "Name:Move previous\nTarget:0x0\nSelector:(null)";
+  assert.equal(runTool("inspect_action", { action: "Move previous", names: ["AXPress", custom] }).action, custom);
+  assert.equal(runTool("inspect_action", { action: "AXPress", names: ["AXPress", custom] }).action, "AXPress");
+  const twice = spawnSync(testBin, [JSON.stringify({ tool: "inspect_action", args: { action: "Move previous", names: [custom, `${custom}2`] } })], { encoding: "utf8" });
+  assert.equal(twice.status, 1);
+  assert.match(twice.stderr, /more than one action on this element has that name/);
 
   const agent = spawn(testBin, [JSON.stringify({ tool: "agent", args: {} })], { stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => { try { agent.kill("SIGKILL"); } catch {} });

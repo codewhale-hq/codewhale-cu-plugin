@@ -49,6 +49,38 @@ export function roleMatches(actualRole, wantedRole) {
   return stripAx(a) === stripAx(w);
 }
 
+const nameOf = (el) => [el.label, el.title, el.description].map((v) => String(v ?? "").trim()).find(Boolean) ?? "";
+const SECRET_ROLE = /secure|password/i;
+function ownText(el) {
+  if (SECRET_ROLE.test(`${el.role} ${el.subrole ?? ""}`)) return "";
+  const value = typeof el.value === "string" ? el.value.trim() : "";
+  return el.role === "AXStaticText" ? value || nameOf(el) : nameOf(el) || value;
+}
+const NAMED_BY_CONTENT = /^(AX(Row|Cell|Button|Link|MenuButton|PopUpButton|CheckBox|RadioButton))$/;
+
+export function innerText(elements) {
+  const unnamed = new Map();
+  const list = Array.isArray(elements) ? elements : [];
+  list.forEach((el, i) => {
+    if (Array.isArray(el?.path) && NAMED_BY_CONTENT.test(String(el.role ?? "")) && !nameOf(el) && !(typeof el.value === "string" && el.value.trim())) unnamed.set(pathKey(el.windowIndex, el.path), { i, parts: [] });
+  });
+  if (!unnamed.size) return new Map();
+  for (const el of list) {
+    if (!Array.isArray(el?.path) || el.role === "AXImage") continue;
+    const text = ownText(el);
+    if (!text) continue;
+    for (let len = 0; len < el.path.length; len += 1) {
+      const parent = unnamed.get(pathKey(el.windowIndex, el.path.slice(0, len)));
+      if (parent && parent.parts.length < 4 && !parent.parts.includes(text)) parent.parts.push(text);
+    }
+  }
+  return new Map([...unnamed.values()].filter(({ parts }) => parts.length).map(({ i, parts }) => [i, cleanInline(parts.join(" · "), 120)]));
+}
+
+export function plainAction(action) {
+  return /^Name:([^\n]+)\n/.exec(String(action))?.[1] ?? action;
+}
+
 export function shortRole(role) {
   const s = String(role || "Element");
   return s.startsWith("AX") && s.length > 2 ? s.slice(2) : s;
@@ -59,6 +91,8 @@ function cleanInline(value, limit = 80) {
   const clipped = s.length > limit ? `${s.slice(0, Math.max(1, limit - 1))}…` : s;
   return clipped.replace(/"/g, "'");
 }
+
+const says = (el, raw, key) => String(el[key] ?? raw[key] ?? "").trim();
 
 function isPassiveWrapper(el) {
   if (!el || typeof el !== "object") return false;
@@ -89,11 +123,13 @@ function diffSemanticSignature(el, raw) {
     subrole: el.subrole ?? raw?.subrole ?? null,
     label: el.label ?? raw?.label ?? null,
     title: el.title ?? raw?.title ?? null,
+    text: el.text ?? null,
+    hidden_text: el.hidden_text ?? raw?.hidden_text ?? null,
     description: el.description ?? raw?.description ?? null,
     identifier: el.identifier ?? raw?.identifier ?? null,
     help: el.help ?? raw?.help ?? null,
     value: el.value !== undefined ? el.value : (raw?.value ?? null),
-    focused: Boolean(el.focused === true || raw?.focused === true),
+    focused: (el.focused ?? raw?.focused) === true,
     enabled: el.enabled === false || raw?.enabled === false ? false : true,
     actions,
   };
@@ -119,10 +155,13 @@ export function formatElementLine(el, { rawEl = null, stateId = null, prefix = "
   const pad = "  ".repeat(Math.max(0, Math.min(indent, 12)));
   let line = `${pad}${prefix} [${el.index}] ${role}`;
   if (label) line += ` "${label}"`;
+  if (!label && el.text) line += ` text="${cleanInline(el.text, 120)}"`;
+  const hidden = cleanInline(el.hidden_text ?? src.hidden_text ?? "", 60);
+  if (!label && !el.text && hidden) line += ` out of view: "${hidden}"`;
   if (valStr && valStr !== label) line += ` val="${valStr}"`;
-  if (idStr) line += ` id=${idStr}`;
-  if (helpStr && helpStr !== label) line += ` help="${helpStr}"`;
-  if (el.focused === true || src.focused === true) line += " (focused)";
+  if (idStr && !(label && idStr.endsWith("…"))) line += ` id=${idStr}`;
+  if (helpStr && helpStr !== label && helpStr !== valStr) line += ` help="${helpStr}"`;
+  if ((el.focused ?? src.focused) === true) line += " (focused)";
   if (el.enabled === false || src.enabled === false) line += " (disabled)";
   if (altActions.length) line += ` actions=[${altActions.join(",")}]`;
   if (hasGeo) line += ` (${Math.round(pos.x)},${Math.round(pos.y)} ${Math.round(sz.w)}×${Math.round(sz.h)})`;
@@ -134,6 +173,22 @@ function pathKey(winIdx, pathArr) {
   return `${winIdx ?? 0}:${JSON.stringify(pathArr)}`;
 }
 
+function comparePlace(a, b, windowRank) {
+  const window = (el) => (el.windowIndex === -1 ? Number.MAX_SAFE_INTEGER : windowRank.get(el.windowIndex ?? 0) ?? 0);
+  if (window(a) !== window(b)) return window(a) - window(b);
+  for (let i = 0; i < Math.min(a.path.length, b.path.length); i += 1) if (a.path[i] !== b.path[i]) return a.path[i] - b.path[i];
+  return a.path.length - b.path.length;
+}
+
+export function readingOrder(elements, rawElements) {
+  const raw = new Map((rawElements ?? []).map((el, i) => [el?.index ?? i, el]));
+  const place = (el) => raw.get(el.index) ?? el;
+  if (!elements.every((el) => Array.isArray(place(el).path))) return elements;
+  const windowRank = new Map();
+  for (const el of rawElements ?? elements) if (!windowRank.has(el?.windowIndex ?? 0)) windowRank.set(el?.windowIndex ?? 0, windowRank.size);
+  return [...elements].sort((a, b) => comparePlace(place(a), place(b), windowRank));
+}
+
 export function formatMarkdownTree(elements, { rawElements = null, stateId = null, collapseWrappers = true } = {}) {
   const list = Array.isArray(elements) ? elements : [];
   const rawByIndex = new Map();
@@ -142,24 +197,88 @@ export function formatMarkdownTree(elements, { rawElements = null, stateId = nul
     const r = rawList[i];
     if (r && typeof r === "object") rawByIndex.set(r.index ?? i, r);
   }
-  const kept = collapseWrappers ? list.filter((el) => !isPassiveWrapper(rawByIndex.get(el.index) ?? el)) : list;
+  const kept = readingOrder(collapseWrappers ? list.filter((el) => !isPassiveWrapper(rawByIndex.get(el.index) ?? el)) : list, rawList);
   const emittedKeys = new Set();
   for (const el of kept) {
     const raw = rawByIndex.get(el.index) ?? el;
     if (Array.isArray(raw.path)) emittedKeys.add(pathKey(raw.windowIndex, raw.path));
   }
-  const lines = [];
+  const place = (el) => rawByIndex.get(el.index) ?? el;
+  const shownText = new Map(kept.filter((el) => el.text && Array.isArray(place(el).path)).map((el) => [pathKey(place(el).windowIndex, place(el).path), el.text]));
+  const covered = new Set();
   for (const el of kept) {
+    const raw = place(el);
+    const name = cleanInline(el.label ?? raw.label ?? el.text ?? "", 120);
+    if (!name || el.role !== "AXButton" || !Array.isArray(raw.path)) continue;
+    for (let len = raw.path.length - 1; len >= 0; len -= 1) covered.add(`${pathKey(raw.windowIndex, raw.path.slice(0, len))}|${name}`);
+  }
+  const blankRow = (el) => {
+    const raw = place(el);
+    return el.role === "AXRow" && Array.isArray(raw.path) && !el.text && (el.focused ?? raw.focused) !== true
+      && !["label", "title", "value", "description", "help", "identifier"].some((k) => String(el[k] ?? raw[k] ?? "").trim() !== "")
+      && !parents.has(pathKey(raw.windowIndex, raw.path));
+  };
+  const parents = new Set();
+  for (const raw of rawList) {
+    if (!raw || ["AXCell", "AXColumn"].includes(raw.role) || isPassiveWrapper(raw)) continue;
+    if (Array.isArray(raw.path)) for (let len = 0; len < raw.path.length; len += 1) parents.add(pathKey(raw.windowIndex, raw.path.slice(0, len)));
+  }
+  const parentKey = (el) => pathKey(place(el).windowIndex, (place(el).path ?? []).slice(0, -1));
+  const lines = [];
+  let folded = 0;
+  let blanks = [];
+  const flushBlanks = () => {
+    if (blanks.length > 2) {
+      const names = [...new Set(blanks.map((b) => b.name).filter(Boolean))];
+      const hidden = names.length
+        ? `${blanks.length} rows out of view, find them by name: ${names.slice(0, 40).join(", ")}${names.length > 40 ? ` and ${names.length - 40} more` : ""}`
+        : `${blanks.length} rows with no name yet; scroll to them to read their contents`;
+      const pad = /^ */.exec(blanks[0].line)[0];
+      lines.push(`${pad}- [${blanks[0].index}]…[${blanks.at(-1).index}] ${hidden}`);
+      folded += blanks.length - 1;
+    } else lines.push(...blanks.map((b) => b.line));
+    blanks = [];
+  };
+  for (const el of kept) {
+    if (blanks.length && !(blankRow(el) && blanks[0].parent === parentKey(el))) flushBlanks();
+    if (["AXIncrementPage", "AXDecrementPage", "AXIncrementArrow", "AXDecrementArrow"].includes(el.subrole ?? place(el).subrole)) {
+      folded += 1;
+      continue;
+    }
     const raw = rawByIndex.get(el.index) ?? el;
+    if (["AXRow", "AXCell"].includes(el.role) && el.text && (el.focused ?? raw.focused) !== true
+      && !["label", "value", "help", "identifier"].some((k) => says(el, raw, k)) && (el.enabled ?? raw.enabled) !== false
+      && covered.has(`${pathKey(raw.windowIndex, raw.path)}|${cleanInline(el.text, 120)}`)) {
+      emittedKeys.delete(pathKey(raw.windowIndex, raw.path));
+      folded += 1;
+      continue;
+    }
+    if (el.role === "AXStaticText" && Array.isArray(raw.path) && raw.path.length && (el.focused ?? raw.focused) !== true) {
+      const label = says(el, raw, "label");
+      const value = says(el, raw, "value");
+      const help = says(el, raw, "help");
+      const extra = (label && value && label !== value) || (help && help !== (value || label)) || says(el, raw, "identifier");
+      const said = extra ? "" : cleanInline(value || label, 120);
+      let holder = null;
+      for (let len = raw.path.length - 1; len >= 0 && holder === null; len -= 1) holder = shownText.get(pathKey(raw.windowIndex, raw.path.slice(0, len))) ?? null;
+      if (said && holder !== null && cleanInline(holder, 120) === said) {
+        folded += 1;
+        continue;
+      }
+    }
+    const repeated = el.role === "AXCell" && el.text && Array.isArray(raw.path) && shownText.get(pathKey(raw.windowIndex, raw.path.slice(0, -1))) === el.text;
     let indent = 0;
     if (Array.isArray(raw.path) && raw.path.length > 0) {
       for (let len = 0; len < raw.path.length; len += 1) {
         if (emittedKeys.has(pathKey(raw.windowIndex, raw.path.slice(0, len)))) indent += 1;
       }
     }
-    lines.push(formatElementLine(el, { rawEl: raw, stateId, prefix: "-", indent }));
+    const line = formatElementLine(repeated ? { ...el, text: undefined } : el, { rawEl: raw, stateId, prefix: "-", indent });
+    if (blankRow(el)) blanks.push({ index: el.index, line, parent: parentKey(el), name: cleanInline(raw.hidden_text ?? "", 60) });
+    else lines.push(line);
   }
-  return { markdown: lines.join("\n"), count: kept.length, collapsed: list.length - kept.length };
+  flushBlanks();
+  return { markdown: lines.join("\n"), count: lines.length, collapsed: list.length - kept.length + folded };
 }
 
 export function formatMarkdownDiff(prevElements, nextElements, { prevRawElements = null, rawElements = null, stateId = null, collapseWrappers = true } = {}) {
@@ -283,7 +402,7 @@ export function formatMarkdownDiff(prevElements, nextElements, { prevRawElements
     const { el, raw } = prevMeta[i];
     const role = shortRole(el.role ?? raw?.role);
     const label = cleanInline(el.label ?? raw?.label ?? el.title ?? raw?.title ?? "", 80);
-    lines.push(`- [${el.index}] ${role}${label ? ` "${label}"` : ""}`);
+    lines.push(`- [${el.index}] ${role}${label ? ` "${label}"` : el.text ? ` text="${cleanInline(el.text, 120)}"` : ""}`);
     removed += 1;
     removedIndices.push(el.index);
   }

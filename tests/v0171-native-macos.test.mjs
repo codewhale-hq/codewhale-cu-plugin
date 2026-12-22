@@ -247,6 +247,9 @@ test("resolve() narrows duplicate helper processes to NSApplicationActivationPol
 @end
 #define NSWorkspace CUFakeWorkspace
 #import <ApplicationServices/ApplicationServices.h>
+#include <signal.h>
+static int fakeKill(pid_t pid, int sig) { return 0; }
+#define kill fakeKill
 #define AXIsProcessTrusted() true
 #define CU_TEST 1
 #define main unusedNativeMain

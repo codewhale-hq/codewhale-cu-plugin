@@ -177,6 +177,7 @@ export function selectApps(apps, all) {
   return apps.filter((a) => a.activation_policy === "regular" || a.frontmost === true);
 }
 
+const OBSERVE_RETRY_TOOLS = new Set(["get_app_state", "list_windows", "window_info", "list_apps", "displays"]);
 const GUARDED_TOOLS = new Set(["type", "key_event", "bg_pointer", "bg_key", "set_value", "select_text", "perform_action", "click_element", "scroll_element", "focus_element", "invoke_menu"]);
 const callChanges = new AsyncLocalStorage();
 let sharedAgent = null;
@@ -1165,6 +1166,7 @@ export function create({ exec }) {
     if (intentional) await link?.request("intent");
     const armed = guarded ? await link?.request("arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds }) : null;
     let r;
+    let helperStopped = false;
     try {
       const wantsYield = effectiveForeground || opts.activate_if_needed === true || tool === "hid_pointer" || (tool === "app_info" && safeArgs.activate === true);
       const input = {
@@ -1186,7 +1188,12 @@ export function create({ exec }) {
           ? 45_000
           : tool === "recognize_text" ? 12_000 : 20_000;
       if (link?.nativeRpc && tool !== "recognize_text") {
-        const reply = await link.request("execute", { tool, args: input }, rpcTimeoutMs, { signal: currentSignal() });
+        let reply = await link.request("execute", { tool, args: input }, rpcTimeoutMs, { signal: currentSignal() });
+        if (!reply && !link.alive) {
+          const fresh = OBSERVE_RETRY_TOOLS.has(tool) ? await agent() : null;
+          if (fresh?.nativeRpc) reply = await fresh.request("execute", { tool, args: input }, rpcTimeoutMs, { signal: currentSignal() });
+          helperStopped = !reply;
+        }
         r = { code: reply?.ok ? 0 : 1, stdout: reply?.ok ? JSON.stringify(reply.data) : "", stderr: reply?.error ?? "native command owner disconnected",
           aborted: reply?.aborted === true, timedOut: !reply || reply.timed_out === true, spawned: reply?.request_dispatched !== false };
       } else {
@@ -1203,7 +1210,7 @@ export function create({ exec }) {
       } else if (guarded && link) changes?.push({ observed: false });
     }
     if (r.aborted || r.timedOut || r.code !== 0) {
-      const error = new ExecError(r.aborted ? "computer request cancelled" : r.timedOut ? (tool === "recognize_text" ? "Text recognition took too long. macOS prepares it once after Computer Use is installed or updated; try again in a minute" : "native accessibility helper timed out") : r.stderr.trim() || "native accessibility helper failed", r);
+      const error = new ExecError(r.aborted ? "computer request cancelled" : r.timedOut ? (tool === "recognize_text" ? "Text recognition took too long. macOS prepares it once after Computer Use is installed or updated; try again in a minute" : helperStopped ? "The Computer Use helper stopped unexpectedly. It restarts on the next request" : "native accessibility helper timed out") : r.stderr.trim() || "native accessibility helper failed", r);
       if (r.aborted) error.code = "cancelled";
       else error.code = nativeErrorCode(error.message) ?? undefined;
       if (error.code === "sharing_stopped") {
@@ -1534,6 +1541,7 @@ export function create({ exec }) {
       const r = await native("bg_pointer", { steps, ...extra, ...binding }, paceDemo ? { demo_mode: true } : {});
       if (useDemo) noteDemoActionDone();
       return { action_sent: true, strategy: r.strategy ?? "pid-routed", input_scope: "application-window", pointer_moved: false,
+               ...(r.before != null && r.after != null ? { before: r.before, after: r.after, ...(typeof r.moved === "boolean" ? { moved: r.moved } : {}), ...(r.note ? { note: r.note } : {}) } : {}),
                ...(useDemo || demoActive() ? { demo_mode: true } : {}),
                ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}),
                ...(r.drag_session_detected !== undefined ? { drag_session_detected: r.drag_session_detected } : {}),
@@ -1683,7 +1691,7 @@ export function create({ exec }) {
     // An explicit app reference resolves first and alone: nothing may run
     // before it and redirect the capture to another target.
     const prefWid = window_id == null ? preferredWindowIdFor(app_ref) : undefined;
-    const window = app_ref !== undefined ? await native("window_info", { app_ref, window_id, ...(prefWid ? { preferred_window_id: prefWid } : {}), allow_off_space: true }) : null;
+    const window = app_ref !== undefined ? await native("window_info", { app_ref, window_id, ...(prefWid ? { preferred_window_id: prefWid } : {}), allow_off_space: true, settle: true }) : null;
     if (window && region) throw new ExecError("choose app_ref or region, not both");
     // On the display path, resolve displays before capturing so an unknown
     // index is a clean error instead of a raster silently labelled with another
@@ -2067,7 +2075,11 @@ export function create({ exec }) {
         link = await agent();
         if (shouldActivate) await link?.request("intent");
         else armed = await link?.request("arm", { target_pid: 0, awake_s: awakeSeconds });
-        const r = await runL("open", args, { timeoutMs: 25_000 });
+        let r = await runL("open", args, { timeoutMs: 25_000 });
+        for (let retry = 0; retry < 10 && r.code !== 0 && /error -600\b/.test(r.stderr ?? ""); retry += 1) {
+          await wait(200);
+          r = await runL("open", args, { timeoutMs: 25_000 });
+        }
         if (r.code !== 0 && armed?.ok) link.request("settle", { action: armed.action, report_ms: 0 }).catch(() => {});
         if (r.code !== 0) {
           const stderr = (r.stderr ?? "").trim();
@@ -2507,7 +2519,7 @@ export function create({ exec }) {
             for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: pt.x, y: pt.y, delayMs: 15 });
             try {
               const res = await windowPointer(steps, {}, pointerBinding(target), target);
-              return { ...res, ...(autoBound && !res.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, verified: false, verification_required: "observation" };
+              return { ...res, ...(autoBound && !res.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, ...(res?.verified === true ? {} : { verified: false, verification_required: "observation" }) };
             } catch (scrollErr) {
               if (target?.type === "element" && !scrollErr?.inputMayHaveBeenSent && !NON_FALLBACK_ELEMENT_CODES.has(scrollErr?.code) && isRecoverableBackgroundError(scrollErr)) {
                 await requireBackgroundActions();
@@ -2534,7 +2546,7 @@ export function create({ exec }) {
           } catch (error) {
             if (!(canForegroundFallback() && isRecoverableBackgroundError(error))) throw error;
           }
-          if (receipt?.action_sent) return { ...receipt, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
+          if (receipt?.action_sent || typeof receipt?.moved === "boolean") return { ...receipt, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
           const caps = await native("input_capabilities");
           if (caps?.window_record !== 1 && !(canForegroundFallback() && caps?.hid_pointer === 1)) {
             throw Object.assign(new ExecError(`No background scrollbar at this point (${receipt?.reason ?? "not_found"}); choose an observed scroll area or a separate computer.`), { code: "background_scroll_unavailable" });
@@ -2548,7 +2560,7 @@ export function create({ exec }) {
         const steps = [];
         for (let i = 0; i < notches; i++) steps.push({ scroll: [Math.sign(dx), Math.sign(dy)], x: pt.x, y: pt.y, delayMs: 15 });
         const res = await windowPointer(steps, {}, pointerBinding(target));
-        return { ...res, ...(autoBound && !res.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, verified: false, verification_required: "observation" };
+        return { ...res, ...(autoBound && !res.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, ...(res?.verified === true ? {} : { verified: false, verification_required: "observation" }) };
       } catch (error) {
         if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
         throw error;

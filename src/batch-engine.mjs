@@ -243,6 +243,11 @@ export function validateBatchPlan(args, ctx) {
       } else {
         rawFind = rawStep.find;
         input = { ...body };
+        const named = [...FIND_KEYS].filter((k) => Object.hasOwn(body, k));
+        if (rawFind === undefined && body.target === undefined && ["name", "query", "role"].some((k) => named.includes(k))) {
+          rawFind = Object.fromEntries(named.map((k) => [k, body[k]]));
+          for (const k of named) delete input[k];
+        }
       }
       rawPreWait = rawStep.wait_for;
       rawExpect = rawStep.expect;
@@ -325,22 +330,27 @@ export function validateBatchPlan(args, ctx) {
   return { steps, delayMs, defaultScope: hasDefaultScope ? defaultScope : null };
 }
 
+export function observationBudget(deadline) {
+  const left = deadline - Date.now();
+  return left < 6000 ? { timeout_ms: Math.max(1500, Math.round(left)) } : {};
+}
+
 function matchesLocator(el, check) {
   if (check.role && !roleMatches(el.role, check.role)) return false;
   if (check.query) {
     const q = String(check.query).trim().toLowerCase();
     if (check.exact) {
-      if (![el.label, el.title, el.value, el.identifier, el.help].some((v) => v != null && String(v).trim().toLowerCase() === q)) return false;
+      if (![el.label, el.title, el.value, el.identifier, el.help, check.role ? el.text : null].some((v) => v != null && String(v).trim().toLowerCase() === q)) return false;
     } else {
-      if (![el.label, el.title, el.value, el.identifier, el.help, el.role, el.subrole].some((v) => String(v ?? "").toLowerCase().includes(q))) return false;
+      if (![el.label, el.title, el.value, el.identifier, el.help, el.role, el.subrole, check.role ? el.text : null].some((v) => String(v ?? "").toLowerCase().includes(q))) return false;
     }
   }
   if (check.text) {
     const t = String(check.text).trim().toLowerCase();
     if (check.exact) {
-      if (![el.label, el.title, el.value, el.description].some((v) => v != null && String(v).trim().toLowerCase() === t)) return false;
+      if (![el.label, el.title, el.value, el.description, check.role ? el.text : null].some((v) => v != null && String(v).trim().toLowerCase() === t)) return false;
     } else {
-      if (![el.label, el.title, el.value, el.description].some((v) => String(v ?? "").toLowerCase().includes(t))) return false;
+      if (![el.label, el.title, el.value, el.description, check.role ? el.text : null].some((v) => String(v ?? "").toLowerCase().includes(t))) return false;
     }
   }
   return true;
@@ -374,6 +384,7 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
       detail: "summary",
       limit: 200,
       ephemeral: true,
+      ...(check.timeout_ms === DEFAULT_FIND_TIMEOUT_MS ? {} : observationBudget(effectiveDeadline)),
       computer: computer.id,
     };
     const res = await callTool({ name: "get_app_state", arguments: obsArgs });
@@ -396,6 +407,7 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
         index: el.index,
         role: el.role,
         ...(el.label ? { label: el.label } : {}),
+        ...(el.text ? { text: el.text } : {}),
         ...(el.value !== undefined && el.value !== "" ? { value: el.value } : {}),
         ...(el.focused === true ? { focused: true } : {}),
         ...(el.enabled === false ? { enabled: false } : {}),
@@ -432,6 +444,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
   let lastFailure = null;
   for (;;) {
     throwIfAborted();
+    const budget = maxTimeout === DEFAULT_FIND_TIMEOUT_MS ? {} : observationBudget(effectiveDeadline);
     const lookup = multiple
       ? {
           app_ref: firstSel.app_ref,
@@ -439,6 +452,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
           ...(firstSel.root_ref !== undefined ? { root_ref: firstSel.root_ref } : {}),
           detail: "full",
           limit: 200,
+          ...budget,
         }
       : {
           app_ref: firstSel.app_ref,
@@ -450,6 +464,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
           ...(firstSel.interactive ? { interactive: true } : {}),
           detail: "compact",
           limit: 50,
+          ...budget,
         };
     const found = await callTool({ name: "get_app_state", arguments: { ...lookup, computer: computer.id } });
     const state = JSON.parse(found.content[0].text);
@@ -475,6 +490,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
       }
       const allFiltered = filterElements(cached.elements, {
         detail: multiple ? "full" : "summary",
+        innerNames: true,
         query: query.query,
         role: query.role,
         exact: query.exact === true,
@@ -488,6 +504,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
         index: el.index,
         role: el.role,
         ...(el.label ? { label: el.label } : {}),
+        ...(el.text ? { text: el.text } : {}),
         ...(el.value !== undefined && el.value !== "" ? { value: el.value } : {}),
         ref: `${state.state_id}:${el.index}`,
       }));
@@ -544,7 +561,7 @@ export async function pollFindFields(finds, { computer, callTool, filterElements
         break;
       }
 
-      retryableMiss = fail(computer, "element_not_found", "Named batch target must match exactly one element. Narrow query/role or observe the app before acting.", { phase: "find", target_field: field, candidates, matched: 0 });
+      retryableMiss = fail(computer, "element_not_found", "No element matched this query/role. Observe the app to see its controls, or drop the role. Items further down a long list may have no name until you scroll to them.", { phase: "find", target_field: field, candidates, matched: 0 });
       break;
     }
 

@@ -25,7 +25,11 @@
   CUFixtureApplication *twinA=[CUFixtureApplication new], *twinB=[CUFixtureApplication new];
   twinA.processIdentifier=200; twinA.localizedName=@"Twin"; twinA.bundleIdentifier=@"test.twin";
   twinB.processIdentifier=201; twinB.localizedName=@"Twin"; twinB.bundleIdentifier=@"test.twin";
-  return @[front,target,twinA,twinB];
+  CUFixtureApplication *quit=[CUFixtureApplication new], *reopened=[CUFixtureApplication new], *gone=[CUFixtureApplication new];
+  quit.processIdentifier=404; quit.localizedName=@"Restarted"; quit.bundleIdentifier=@"test.restarted";
+  reopened.processIdentifier=300; reopened.localizedName=@"Restarted"; reopened.bundleIdentifier=@"test.restarted";
+  gone.processIdentifier=405; gone.localizedName=@"Gone"; gone.bundleIdentifier=@"test.gone"; gone.terminated=YES;
+  return @[front,target,twinA,twinB,quit,reopened,gone];
 }
 - (NSRunningApplication *)frontmostApplication { return (NSRunningApplication *)self.runningApplications[0]; }
 @end
@@ -34,6 +38,10 @@
 static int fixturePosts=0, fixtureActivations=0;
 static void fixturePost(CGEventTapLocation location, CGEventRef event) { fixturePosts++; }
 static AXError fixtureSet(AXUIElementRef element, CFStringRef name, CFTypeRef value) { fixtureActivations++; return kAXErrorSuccess; }
+#include <signal.h>
+#include <errno.h>
+static int fixtureKill(pid_t pid, int sig) { if(pid==404) { errno=ESRCH; return -1; } return 0; }
+#define kill fixtureKill
 #define CGEventPost fixturePost
 #define AXUIElementSetAttributeValue fixtureSet
 #define AXIsProcessTrusted() true

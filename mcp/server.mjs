@@ -23,8 +23,8 @@ import { createNativePrompt, DECLINED_MESSAGE } from "../src/native-prompt.mjs";
 import { isStrict, strictFor, approvalMode, unnamedAppCode } from "../src/approval-mode.mjs";
 import { effectiveContainerMode, effectiveDemoMode, effectiveReduceMotion, effectiveUnbranded } from "../src/settings.mjs";
 import { createRecorder, readTrajectory, listTrajectories, resolveTrajectory, isTrajectoryTool, containsObservationPin } from "../src/trajectory.mjs";
-import { formatMarkdownTree, formatMarkdownDiff, roleMatches } from "../src/observation-format.mjs";
-import { executeBatch } from "../src/batch-engine.mjs";
+import { formatMarkdownTree, formatMarkdownDiff, innerText, plainAction, readingOrder, roleMatches } from "../src/observation-format.mjs";
+import { executeBatch, observationBudget } from "../src/batch-engine.mjs";
 import { executeRunScript, validateRunScriptArgs, isRunScriptDisabled } from "../src/script-runner.mjs";
 import { TurnTracker, planFastForward, buildFfmpegFastForwardFilter } from "../src/recordings.mjs";
 import { withStepPacing, pacingFromArgs } from "../src/step-pacing.mjs";
@@ -566,11 +566,9 @@ function rasterToPoints(computerId, x, y, rasterId) {
  */
 async function normalizeTarget(computer, target, kind, resolve, sink) {
   if (target?.type === "coordinate") {
+    if (!Number.isFinite(target.x) || !Number.isFinite(target.y)) throw new ServerError("bad_target", "coordinates need a finite x and y");
     if (target.space === "screen") {
       if (target.raster_id !== undefined) throw new ServerError("bad_target", "raster_id pins raster pixels, not absolute screen points");
-      if (!Number.isFinite(target.x) || !Number.isFinite(target.y)) {
-        throw new ServerError("bad_target", "screen coordinates must be finite numbers");
-      }
       return { x: Math.round(target.x), y: Math.round(target.y), strategy: "event", coordinate_space: "screen" };
     }
     if (target.x < 0 || target.y < 0) throw new ServerError("bad_target", "raster coordinates must be non-negative");
@@ -711,11 +709,19 @@ function isInteractiveElement(el) {
   return true;
 }
 
-function filterElements(elements, { detail, query, role, limit, offset, compact, interactive, exact }) {
+function filterElements(elements, { detail, query, role, limit, offset, compact, interactive, exact, innerNames = false }) {
   const full = detail === "full";
-  let rows = (elements ?? []).map(({ native_ref, ...el }, i) => ({ ...el, index: el.index ?? i }));
+  const inner = full && !innerNames ? new Map() : innerText(elements);
+  let rows = (elements ?? []).map(({ native_ref, ...el }, i) => ({
+    ...el, index: el.index ?? i,
+    ...(inner.has(i) ? { text: inner.get(i) } : {}),
+    ...(!full && Array.isArray(el.actions) ? { actions: el.actions.map(plainAction) } : {}),
+  }));
+  rows = rows.every((el) => Array.isArray(el.path)) ? readingOrder(rows)
+    : [...rows.filter((el) => el.windowIndex !== -1), ...rows.filter((el) => el.windowIndex === -1)];
   let omittedContainers = 0;
   if (!full) {
+    if (!query && !role) rows = rows.filter((el) => !(["AXRow", "AXCell"].includes(el.role) && el.size?.h === 0 && el.focused !== true));
     rows = rows.filter((el) => el.windowIndex !== -1 || !Array.isArray(el.path) || el.path.length <= 1);
     if (!query && !role && !interactive) {
       const before = rows.length;
@@ -725,7 +731,9 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
       omittedContainers = before - rows.length;
     }
   }
+  let omittedText = 0;
   if (interactive) {
+    if (!query && !role) omittedText = rows.filter((el) => el.role === "AXStaticText" && !isInteractiveElement(el) && String(el.value ?? el.label ?? "").trim()).length;
     rows = rows.filter(isInteractiveElement);
     if (!full) {
       rows = rows.filter((el) => el.focused === true || !el.size || (el.size.w > 1 && el.size.h > 1));
@@ -735,10 +743,10 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
   if (query) {
     if (exact) {
       const q = String(query).trim().toLowerCase();
-      rows = rows.filter((el) => [el.label, el.title, el.value, el.description, el.identifier, el.help].some((v) => v != null && String(v).trim().toLowerCase() === q));
+      rows = rows.filter((el) => [el.label, el.title, el.value, el.description, el.identifier, el.help, role ? el.text : null].some((v) => v != null && String(v).trim().toLowerCase() === q));
     } else {
       const q = String(query).toLowerCase();
-      rows = rows.filter((el) => [el.label, el.title, el.value, el.description, el.role, el.subrole, el.identifier, el.help].some((v) => String(v ?? "").toLowerCase().includes(q)));
+      rows = rows.filter((el) => [el.label, el.title, el.value, el.description, el.role, el.subrole, el.identifier, el.help, role ? el.text : null].some((v) => String(v ?? "").toLowerCase().includes(q)));
     }
   }
   const roleCounts = {};
@@ -760,6 +768,7 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
       row.label = s.slice(0, 80);
       if (s.length > 80) row.label_truncated = true;
     }
+    if (rest.text) row.text = rest.text;
     if (rest.value != null && String(rest.value) !== "") {
       const s = String(rest.value);
       row.value = s.slice(0, 200);
@@ -773,7 +782,8 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
     return row;
   });
   return { elements: view, matched, offset: start, returned: view.length, truncated: start + view.length < matched, roleCounts,
-    ...(omittedContainers ? { omitted_containers: omittedContainers } : {}) };
+    ...(omittedContainers ? { omitted_containers: omittedContainers } : {}),
+    ...(omittedText ? { omitted_text: omittedText, text_hint: "Plain text such as results and messages is not listed with interactive:true; observe without it to read them." } : {}) };
 }
 
 function fitStatePayload(data, budget) {
@@ -832,6 +842,9 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   // paths; a compact response must never weaken live target revalidation.
   // Ephemeral polls (wait_for) share the filter math without churning the
   // state cache: only the observation a caller can act on earns a state_id.
+  if ((result.elements ?? []).filter((el) => el.role === "AXCell" && el.focused === true).length > 1) {
+    result = { ...result, elements: result.elements.map((el) => (el.role === "AXCell" && el.focused === true ? { ...el, focused: false } : el)) };
+  }
   const effectiveQuery = args.query !== undefined ? args.query : args.name;
   const filtered = filterElements(result.elements, {
     detail: args.detail === "full" ? "full" : "summary", query: effectiveQuery,
@@ -891,6 +904,7 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
         detail,
         tree_truncated: result.truncated === true,
         ...(rendered.collapsed ? { collapsed_wrappers: rendered.collapsed } : {}),
+        ...(truncatedFlag ? { next_offset: (filteredPublic.offset ?? 0) + list.length } : {}),
         note: ephemeral
           ? "Ephemeral poll: elements are not bound to a state_id."
           : "Pass an element ref [s-...:<index>] as target. Refs pin this observation and computer; re-observe after UI changes.",
@@ -1078,15 +1092,16 @@ async function waitFor(computer, args, switched) {
   const FATAL = new Set(["cancelled", "control_stopped", "session_paused", "computer_route_changed", "app_upgrade_required"]);
   const missingApp = (body) => body?.found === false || /application not found/.test(body?.error?.message ?? "");
   const satisfies = (body) => state === "absent" ? body.matched === 0 && !body.tree_truncated : body.matched > 0;
-  const observe = (ephemeral, bindWhen = null) => callTool({ name: "get_app_state", arguments: {
+  const observe = (ephemeral, bindWhen = null, budget = observationBudget(deadline)) => callTool({ name: "get_app_state", arguments: {
     app_ref: args.app_ref, window_id: args.window_id, query, role, ...(exact ? { exact: true } : {}),
-    limit, detail: "compact", ephemeral, computer: computer.id,
+    limit, detail: "compact", ephemeral, ...budget, computer: computer.id,
   }}, bindWhen);
   const started = Date.now();
   const deadline = started + timeoutSec * 1000;
   let polls = 0, lastError = null, everObserved = false;
   while (true) {
-    const res = await observe(true);
+    const budget = observationBudget(deadline);
+    const res = await observe(true, null, budget);
     polls++;
     const body = JSON.parse(res.content[0].text);
     let usable = false, matchedCount = 0;
@@ -1104,7 +1119,7 @@ async function waitFor(computer, args, switched) {
     }
     if (usable) { everObserved = true; lastError = null; }
     if (usable && (state === "absent" ? matchedCount === 0 : matchedCount > 0)) {
-      const bound = await observe(false, satisfies);
+      const bound = await observe(false, satisfies, budget);
       polls++;
       const b = JSON.parse(bound.content[0].text);
       if (state === "absent" && !FATAL.has(b.error?.code) && missingApp(b)) {
@@ -1442,6 +1457,7 @@ const CONFIRM_TOOLS = new Set(["left_click", "double_click", "triple_click", "le
 // Entering text into a field labelled "Send to" activates nothing.
 const TEXT_ROLE = /text|edit|entry|search|combo|field/i;
 const CONTAINER_ROLE = /window|application|group|scroll|split|toolbar|area|document|pane|frame|list|table|outline|sheet|dialog|browser|menubar|^menu$|AXMenu$/i;
+const PRESSABLE_ROLE = /^AX(Button|Link|MenuButton|PopUpButton)$/;
 const CONFIRM_TTL_MS = 5 * 60_000;
 const confirmations = new Map(); // token -> {hash, tool, label, app, expires, confirmed}
 
@@ -1461,7 +1477,10 @@ function activatedControl(computer, name, args) {
   if (target?.type === "element") {
     try {
       const { element, state } = resolveElement(target, computer);
-      const label = [element.label, element.title, element.description].find((v) => typeof v === "string" && v.trim());
+      const custom = name === "perform_action" && !/^AX/.test(String(args.action ?? "AX")) ? String(plainAction(args.action)) : null;
+      if (custom && IRREVERSIBLE_LABEL.test(custom)) return { label: custom, last: custom, app: state.app_ref ?? null };
+      const label = [element.label, element.title, element.description].find((v) => typeof v === "string" && v.trim())
+        ?? (PRESSABLE_ROLE.test(String(element.role ?? "")) ? innerText(state.elements).get(state.elements.indexOf(element)) : null);
       if (!label || TEXT_ROLE.test(String(element.role ?? ""))) return null;
       return { label, last: label, app: state.app_ref ?? null };
     } catch { return null; }
@@ -1473,8 +1492,10 @@ function activatedControl(computer, name, args) {
   const st = appStates.get(latestStateByComputer.get(computer.id));
   if (!st || (st.computerId && st.computerId !== computer.id)) return null;
   let best = null;
-  for (const el of st.elements ?? []) {
-    const label = [el.label, el.title, el.description].find((v) => typeof v === "string" && v.trim());
+  const inner = innerText(st.elements);
+  for (const [i, el] of (st.elements ?? []).entries()) {
+    const label = [el.label, el.title, el.description].find((v) => typeof v === "string" && v.trim())
+      ?? (PRESSABLE_ROLE.test(String(el.role ?? "")) ? inner.get(i) : null);
     const role = String(el.role ?? "");
     if (!label || !el.position || !el.size || CONTAINER_ROLE.test(role) || TEXT_ROLE.test(role)) continue;
     const inside = point.x >= el.position.x && point.y >= el.position.y && point.x < el.position.x + el.size.w && point.y < el.position.y + el.size.h;
@@ -2607,12 +2628,9 @@ async function callTool(params, bindWhen = null) {
         session_paused: sessionPaused,
         pixels: data.pixels ?? null,
         mode: data.activate ? "foreground" : "background",
-        active_action: activeActions.get(computer.id) ?? null,
-        recent_actions: recentActionsByComputer.get(computer.id) ?? [],
-        action_seq: actionSeq,
       };
     }
-    return { content, ...(viewportStructured ? { structuredContent: viewportStructured } : {}), ...(valueUnverified ? { isError: true } : {}) };
+    return { content, ...(viewportStructured ? { structuredContent: { ...JSON.parse(content[0].text), ...viewportStructured }, _meta: { "codewhale/viewport": { active_action: activeActions.get(computer.id) ?? null, recent_actions: recentActionsByComputer.get(computer.id) ?? [], action_seq: actionSeq } } } : {}), ...(valueUnverified ? { isError: true } : {}) };
   } catch (err) {
     // A failed open_application cleared the backend's input binding before it
     // attempted anything — the tracked bound app must not claim otherwise.
@@ -2701,6 +2719,10 @@ function validateToolArgs(computer, name, out) {
     if (out.display != null || out.region != null) {
       throw new ServerError("bad_args", "choose window_id or display/region, not both");
     }
+  }
+  if (name === "scroll") {
+    if (out.direction !== undefined && !["up", "down", "left", "right"].includes(out.direction)) throw new ServerError("bad_args", "direction must be up, down, left or right");
+    if (out.amount !== undefined && (!Number.isSafeInteger(out.amount) || out.amount < 1 || out.amount > 100)) throw new ServerError("bad_args", "amount must be an integer 1..100");
   }
   if (name === "list_apps") {
     if (out.query != null && typeof out.query !== "string") throw new ServerError("bad_args", "query must be a string");
