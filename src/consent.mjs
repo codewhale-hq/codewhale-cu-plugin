@@ -22,7 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { stateDir, whileBusy } from "./registry.mjs";
+import { isBusyFile, stateDir, whileBusy } from "./registry.mjs";
 import { approvalMode } from "./approval-mode.mjs";
 
 // Persisted allows are signed. consent.json is a file any process of this
@@ -82,8 +82,8 @@ function load() {
     if (!raw || typeof raw !== "object" || !raw.computers) throw new Error("bad shape");
     return raw;
   } catch (error) {
-    if (process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(error?.code)) {
-      throw Object.assign(new Error("The list of blocked apps could not be read, so nothing was done. Try again; if it keeps failing, check the permissions of the Computer Use state folder."), { code: "consent_unreadable" });
+    if (isBusyFile(error)) {
+      throw Object.assign(new Error("The list of blocked apps could not be read, so Computer Use stopped here. Try again; if it keeps failing, check the permissions of the Computer Use state folder."), { code: "consent_unreadable" });
     }
     return { version: 1, computers: {} };
   }
@@ -218,6 +218,10 @@ export function record(computerId, keys, decision, { remember = false, name = nu
   // can be signed.
   const persistable = keys.filter((k) => !k.startsWith("pid:"));
   const persist = remember && persistable.length > 0 && (decision === "deny" || ledgerKey != null);
+  if (persist && decision === "deny") {
+    const now = sessionMap(computerId);
+    for (const key of keys) now.set(key, { ...entry });
+  }
   if (persist) {
     const data = load();
     const apps = (data.computers[computerId] ??= { apps: {} }).apps ??= {};
@@ -260,8 +264,8 @@ export function alias(computerId, keys, { persisted = false, name = null } = {})
 export function revoke(computerId, keys) {
   const sm = session.get(sessionKey(computerId));
   let removed = 0;
-  for (const key of keys) if (sm?.delete(key)) removed++;
   const data = load();
+  for (const key of keys) if (sm?.delete(key)) removed++;
   const apps = data.computers[computerId]?.apps;
   if (apps) {
     for (const key of keys) if (delete apps[key]) removed++;
@@ -328,8 +332,8 @@ export function recordForeground(computerId, decision, { remember = false } = {}
 
 export function revokeForeground(computerId) {
   const sm = session.get(sessionKey(computerId));
-  let removed = sm?.delete("scope:foreground") ? 1 : 0;
   const data = load();
+  let removed = sm?.delete("scope:foreground") ? 1 : 0;
   if (data.computers[computerId]?.foreground) { delete data.computers[computerId].foreground; removed++; save(data); }
   return { removed };
 }

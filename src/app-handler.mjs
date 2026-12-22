@@ -1102,7 +1102,12 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
     return { ok: false, error: { code: "unsupported_on_transport", message: `"${tool}" runs on the local computer only — a remote agent stays a computer-use channel, never a shell` } };
   }
   if (tool === "platform") return { ok: true, platform: process.platform };
-  const refusal = policyRefusal(tool, req.args ?? {}, computerId);
+  let refusal;
+  try { refusal = policyRefusal(tool, req.args ?? {}, computerId); }
+  catch (error) {
+    if (error?.code !== "consent_unreadable") throw error;
+    refusal = { code: error.code, message: error.message };
+  }
   if (refusal) return { ok: false, platform: process.platform, tool, error: refusal };
   if (controlMode !== "ready") return { ok: false, error: { code: `control_${controlMode}`, message: `Computer Use is ${controlMode} by the user. Wait for them to resume it in the ${process.platform === "win32" ? "notification area" : "menu bar"}.` } };
   const generation = controlGeneration;

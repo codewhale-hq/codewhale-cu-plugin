@@ -91,6 +91,11 @@ test("Windows desktop actions: text, menus, lists, pointer, minimized, covered a
     const names = async (name) => (await backend.identify_app({ name })).aliases.map((alias) => alias.toLowerCase());
     assert.ok((await names("Character Map")).includes("charmap"));
     assert.ok((await names("charmap")).includes("character map"));
+    const running = spawn("cmd.exe", ["/d", "/k"], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+    t.after(() => running.kill());
+    const known = (await backend.identify_app({ pid: running.pid })).aliases.map((alias) => alias.toLowerCase());
+    assert.ok(known.includes("command prompt"), `a running program answers to its Start menu name: ${known}`);
+    running.kill();
   });
 
   await t.test("text reaches the field with accents, emoji and new lines, and replacing keeps nothing behind", async () => {

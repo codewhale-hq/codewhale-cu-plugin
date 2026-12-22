@@ -40,6 +40,11 @@ a hostile local program. A switch only the person can flip (a helper Settings
 control stored in Keychain behind Touch ID) is not built. Windows and Linux
 use the same setting.
 
+On Windows, an app can be blocked by its Start menu name. That blocks the
+program the entry starts, so other entries and windows of the same program are
+blocked too: blocking "Developer Command Prompt" blocks every `cmd` window. A
+web app that a browser installed is not told apart from the browser.
+
 ## Native macOS installation trust, strict approval (since 0.13.0)
 
 In strict mode the updated helper asks once when a host first requests local

@@ -20,10 +20,12 @@ export function stateDir() {
 
 const BUSY_FILE = new Set(["EPERM", "EACCES", "EBUSY"]);
 
+export const isBusyFile = (error, platform = process.platform) => platform === "win32" && BUSY_FILE.has(error?.code);
+
 export function whileBusy(work, { platform = process.platform, tries = 25, pauseMs = 20 } = {}) {
   for (let attempt = 1; ; attempt += 1) {
     try { return work(); } catch (error) {
-      if (platform !== "win32" || !BUSY_FILE.has(error?.code) || attempt >= tries) throw error;
+      if (!isBusyFile(error, platform) || attempt >= tries) throw error;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pauseMs);
     }
   }

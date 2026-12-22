@@ -22,7 +22,7 @@ import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSess
 import { runBackgroundCheck } from "./background-check.mjs";
 import { checkForUpdate, prepareUpdate, restartWithUpdate, readUpdateResult } from "./updates.mjs";
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, socketPath, runInfoPath, readRegistration, writeRegistration, defaultLaunch, hello, runtimeFingerprint, hostPublicKey, managedBundleIdentity } from "../src/app-socket.mjs";
-import { stateDir, whileBusy } from "../src/registry.mjs";
+import { isBusyFile, stateDir } from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
 import { isStrict, approvalMode, setApprovalMode } from "../src/approval-mode.mjs";
 import { readSettings, writeSettings, effectiveUnbranded, effectiveDemoMode } from "../src/settings.mjs";
@@ -299,16 +299,25 @@ async function manageUpdate(req) {
   } finally { managedWork = false; }
 }
 const controlFile = path.join(stateDir(), "control.json");
+let controlSaves = 0;
+async function saveControlMode(mode) {
+  const turn = ++controlSaves;
+  const temporary = `${controlFile}.${process.pid}.${turn}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify({ mode }), { mode: 0o600 });
+  for (let attempt = 1; turn === controlSaves; attempt += 1) {
+    try { fs.renameSync(temporary, controlFile); return; } catch (error) {
+      if (!isBusyFile(error) || attempt >= 25) { fs.rmSync(temporary, { force: true }); throw error; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  fs.rmSync(temporary, { force: true });
+}
 async function userControl(mode) {
   if (mode !== "ready") consentController.cancel();
   const work = setControlMode(mode);
   if (mode === "ready") await work;
-  const temporary = `${controlFile}.${process.pid}.tmp`;
   let storageError;
-  try {
-    fs.writeFileSync(temporary, JSON.stringify({ mode }), { mode: 0o600 });
-    whileBusy(() => fs.renameSync(temporary, controlFile));
-  } catch (error) { storageError = error; }
+  try { await saveControlMode(mode); } catch (error) { storageError = error; }
   const result = await work;
   if (storageError) throw new Error("Control changed, but its restart preference could not be saved. Check disk space before reopening the app.");
   return result;

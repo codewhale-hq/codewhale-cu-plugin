@@ -476,7 +476,7 @@ namespace CodewhaleComputerUse {
       }
     }
 
-    public static void ReleaseEverythingHeld() {
+    public static bool ReleaseEverythingHeld() {
       uint buttons;
       ushort[] keys;
       lock (HeldGate) {
@@ -490,6 +490,7 @@ namespace CodewhaleComputerUse {
         if ((buttons & MOUSEEVENTF_MIDDLEDOWN) != 0) SendMouse(MOUSEEVENTF_MIDDLEUP, 0);
         for (int i = 0; i < keys.Length; i++) SendKey(keys[i], KEYEVENTF_KEYUP | (IsExtended(keys[i]) ? KEYEVENTF_EXTENDEDKEY : 0));
       } catch (InputDeliveryException) { }
+      return buttons != 0 || keys.Length > 0;
     }
 
     public static void InitDpiAwareness() {
@@ -1150,7 +1151,7 @@ namespace CodewhaleComputerUse {
       ForegroundLease lease = ctx.Lease;
       try {
         if (lease != null && lease != HeldLease) {
-          if (HeldLease == null) Win32Native.ReleaseEverythingHeld();
+          if (HeldLease == null && Win32Native.ReleaseEverythingHeld()) Thread.Sleep(40);
           lease.Abandon();
         }
       } catch { }
@@ -1880,8 +1881,44 @@ namespace CodewhaleComputerUse {
       return d;
     }
 
+    private sealed class StartEntry {
+      public string Name;
+      public string Id;
+      public List<string> Programs = new List<string>();
+    }
+
+    private static readonly object StartGate = new object();
+    private static List<StartEntry> startEntries;
+    private static DateTime startEntriesAt;
+
     private static List<KeyValuePair<string, string>> InstalledApps() {
-      return InstalledApps(null, null);
+      List<KeyValuePair<string, string>> apps = new List<KeyValuePair<string, string>>();
+      try { ReadStartEntries(false, apps); }
+      catch (AgentException ex) { if (ex.Code != StartUnreadable) throw; }
+      return apps;
+    }
+
+    private static List<StartEntry> StartEntries(string expected) {
+      lock (StartGate) {
+        double age = startEntries == null ? Double.MaxValue : (DateTime.UtcNow - startEntriesAt).TotalSeconds;
+        bool missing = startEntries != null && expected != null && age > 2 && !startEntries.Exists(delegate(StartEntry e) { return IsInstalledAs(e.Name, e.Id, expected); });
+        if (age < 0 || age > 60 || missing) {
+          startEntries = ReadStartEntries(true, null);
+          startEntriesAt = DateTime.UtcNow;
+        }
+        return startEntries;
+      }
+    }
+
+    private static List<string> StartNamesOf(string processName) {
+      List<string> names = new List<string>();
+      if (String.IsNullOrEmpty(processName) || IsUwpHostProcess(processName)) return names;
+      string file = processName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? processName : processName + ".exe";
+      foreach (StartEntry entry in StartEntries(null)) {
+        bool starts = entry.Programs.Exists(delegate(string p) { return p.EndsWith("\\" + file, StringComparison.OrdinalIgnoreCase); });
+        if (starts || Array.Exists(new string[] { "\\", "." }, delegate(string before) { return entry.Id.IndexOf(before + file, StringComparison.OrdinalIgnoreCase) >= 0; })) names.Add(entry.Name);
+      }
+      return names;
     }
 
     private static bool IsInstalledAs(string name, string id, string asked) {
@@ -1907,8 +1944,10 @@ namespace CodewhaleComputerUse {
       return programs;
     }
 
-    private static List<KeyValuePair<string, string>> InstalledApps(string programsFor, List<string> programs) {
-      List<KeyValuePair<string, string>> apps = new List<KeyValuePair<string, string>>();
+    private const string StartUnreadable = "start_menu_unreadable";
+
+    private static List<StartEntry> ReadStartEntries(bool withPrograms, List<KeyValuePair<string, string>> names) {
+      List<StartEntry> apps = new List<StartEntry>();
       object shell = null;
       try {
         Type type = Type.GetTypeFromProgID("Shell.Application");
@@ -1927,13 +1966,16 @@ namespace CodewhaleComputerUse {
           string name = item.GetType().InvokeMember("Name", get, null, item, null, CultureInfo.InvariantCulture) as string;
           string id = item.GetType().InvokeMember("Path", get, null, item, null, CultureInfo.InvariantCulture) as string;
           if (String.IsNullOrEmpty(name) || String.IsNullOrEmpty(id)) continue;
-          apps.Add(new KeyValuePair<string, string>(name, id));
-          if (programs != null && IsInstalledAs(name, id, programsFor)) programs.AddRange(ProgramsOf(item));
+          if (names != null) names.Add(new KeyValuePair<string, string>(name, id));
+          StartEntry entry = new StartEntry { Name = name, Id = id };
+          if (withPrograms) entry.Programs = ProgramsOf(item);
+          apps.Add(entry);
         }
       } catch (AgentException) {
         throw;
-      } catch { }
-      finally {
+      } catch (Exception ex) {
+        throw new AgentException(StartUnreadable, "The Start menu could not be read, so this app cannot be checked against blocked apps and nothing was sent. Try again. " + ex.Message);
+      } finally {
         if (shell != null) { try { Marshal.ReleaseComObject(shell); } catch { } }
       }
       return apps;
@@ -1970,6 +2012,7 @@ namespace CodewhaleComputerUse {
       if (!IsUwpHostProcess(processName)) {
         add(processName);
         add(ProductNameOf(pid));
+        if (pid > 0) foreach (string started in StartNamesOf(processName)) add(started);
       }
       add(asked);
       foreach (KeyValuePair<string, string[]> alias in AppAliases) {
@@ -2006,11 +2049,13 @@ namespace CodewhaleComputerUse {
         }
       }
       List<string> programs = new List<string>();
-      foreach (KeyValuePair<string, string> app in InstalledApps(asked, programs)) {
-        if (!IsInstalledAs(app.Key, app.Value, asked)) continue;
-        names.Add(app.Key);
-        if (app.Value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) names.Add(app.Value.Substring(app.Value.LastIndexOf('\\') + 1));
+      foreach (StartEntry app in StartEntries(asked)) {
+        if (!IsInstalledAs(app.Name, app.Id, asked)) continue;
+        names.Add(app.Name);
+        programs.AddRange(app.Programs);
+        if (app.Id.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) names.Add(app.Id.Substring(app.Id.LastIndexOf('\\') + 1));
       }
+      foreach (string known in names.ToArray()) names.AddRange(StartNamesOf(NormalizeAppName(known)));
       foreach (string program in programs) {
         try { names.Add(Path.GetFileNameWithoutExtension(program)); } catch { }
         try { names.Add(FileVersionInfo.GetVersionInfo(program).FileDescription); } catch { }
@@ -4195,8 +4240,8 @@ namespace CodewhaleComputerUse {
           Pause(20);
         } finally {
           Win32Native.LiftLeft();
+          Thread.Sleep(40);
         }
-        Thread.Sleep(40);
       } finally {
         lease.Release();
       }
@@ -4284,6 +4329,12 @@ namespace CodewhaleComputerUse {
       return finished && foundId != null;
     }
 
+    private static bool LettersPress() {
+      Win32Native.GUITHREADINFO info = new Win32Native.GUITHREADINFO();
+      info.cbSize = Marshal.SizeOf(typeof(Win32Native.GUITHREADINFO));
+      return !Win32Native.GetGUIThreadInfo(0, ref info) || info.hwndFocus == IntPtr.Zero || Win32Native.ClassOf(info.hwndFocus).IndexOf("button", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
     private static void AssertKeysLandInText(bool readable, char next, int sent, int total) {
       int[] id;
       string role, label;
@@ -4292,7 +4343,7 @@ namespace CodewhaleComputerUse {
         throw new AgentException("input_interrupted", "The app did not say where the keyboard focus went after " + sent + " of " + total + " characters, so typing stopped there. Read the field before going on; do not retype it all.");
       }
       bool presses = next == ' ' || next == '\r' || next == '\n';
-      if (IsPressable(role) || (presses && (role == "ListItem" || role == "TreeItem"))) {
+      if ((IsPressable(role) && (presses || LettersPress())) || (presses && (role == "ListItem" || role == "TreeItem"))) {
         throw new AgentException("input_interrupted", "Focus moved to " + (label.Length > 0 ? "\"" + label + "\"" : "a button") + " after " + sent + " of " + total + " characters, so typing stopped before pressing it. Press it with its own call if that is what you want.");
       }
     }
@@ -4316,6 +4367,7 @@ namespace CodewhaleComputerUse {
         }
         if (now != allowed) {
           if (IsProtectedHwnd(now)) throw new AgentException("protected_application", "The Computer Use controls belong to the user and cannot be operated by this plugin.");
+          if (allowed != IntPtr.Zero) mayHaveMoved = true;
           allowed = now;
         }
         char c = text[i];
@@ -4425,8 +4477,8 @@ namespace CodewhaleComputerUse {
         }
         edit = EditHandle(el);
         string focusRole = el == null ? "" : CleanRole(el);
-        if (text.Trim('\t', '\r', '\n').Length > 0 && (IsPressable(focusRole) || (text[0] == ' ' && (focusRole == "ListItem" || focusRole == "TreeItem" || focusRole == "DataItem")))) {
-          throw new AgentException("not_a_text_field", "not_a_text_field: the control with keyboard focus is a " + focusRole + ", and typing could press it, so nothing was typed. Click a text field first, or press this control with its own call.");
+        if (text.Trim('\t', '\r', '\n').Length > 0 && ((IsPressable(focusRole) && (text.IndexOf(' ') >= 0 || LettersPress())) || (text[0] == ' ' && (focusRole == "ListItem" || focusRole == "TreeItem" || focusRole == "DataItem")))) {
+          throw new AgentException("not_a_text_field", "not_a_text_field: the control with keyboard focus is a " + focusRole + ", and typing could press it, so nothing was typed. Click a text field first. If the app has none, send single keys with key; to press this control, use its own call.");
         }
         lease.ClosesEdit = pressesEnter;
         if (edit != IntPtr.Zero && !pressesEnter && TakesWholeText(edit, text)) {
@@ -4449,6 +4501,12 @@ namespace CodewhaleComputerUse {
           } else {
             TypeKeys(text, hwnd, true);
             receipt = new Dictionary<string, object> { { "ok", true }, { "action_sent", true }, { "chars", text.Length }, { "strategy", "keys" } };
+          }
+          if (before == null) {
+            IntPtr answered;
+            Pause(60);
+            Ask(Win32Native.GetForegroundWindow(), 0, IntPtr.Zero, IntPtr.Zero, 1500, out answered);
+            Pause(60);
           }
           string last = null;
           DateTime settleBy = DateTime.UtcNow.AddMilliseconds(6000);

@@ -185,7 +185,7 @@ test("with an app blocked, a window whose owner cannot be told is refused, not r
 
 test("with window capture off, the whole screen is not captured while a blocked app is in front", { timeout: 30_000 }, async (t) => {
   const s = await server(t, { backend: "many-names-backend.mjs", env: { CODEWHALE_CU_CONTAINER: "off" } });
-  assert.equal((await s.tool("open_application", { name: "Notes" })).ok, true);
+  assert.equal((await s.tool("open_application", { name: "Notes", pid: 5151 })).ok, true);
   assert.equal((await s.tool("consent", { action: "deny", app: "Calculator" })).ok, true);
   assert.equal((await s.tool("screenshot", {})).error?.code, "app_denied");
   assert.equal((await s.tool("get_app_state", { include_screenshot: true })).error?.code, "app_denied");
@@ -219,8 +219,10 @@ test("a list of blocked apps that cannot be opened refuses instead of counting a
   const refused = await s.tool("get_app_state", { app_ref: { name: "Notes" } });
   assert.equal(refused.ok, false, JSON.stringify(refused));
   assert.equal(s.sent("get_app_state").length, 0);
+  assert.equal((await s.tool("consent", { action: "deny", app: "Paint", remember: true })).error?.code, "consent_unreadable");
   lock.kill();
   await unlocked;
+  assert.equal((await s.tool("open_application", { name: "Paint" })).error?.code, "app_denied", "a block that could not be saved still holds for this session");
   assert.equal((await s.tool("get_app_state", { app_ref: { name: "Notes" } })).ok, true);
   assert.equal((await s.tool("get_app_state", { app_ref: { name: "Calculator" } })).error?.code, "app_denied");
 });
