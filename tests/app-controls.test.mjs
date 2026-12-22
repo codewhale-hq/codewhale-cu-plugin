@@ -42,13 +42,13 @@ function controlClient(stream, { timeoutMs = 5_000, signal, diagnostics = () => 
       clearTimeout(waiting.timer); pending.delete(state.id); waiting.resolve(state);
     }
   });
-  return command => {
+  return (command, extra = {}) => {
     if (failure) return Promise.reject(failure);
     const id = ++seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => fail(`${command} timed out after ${timeoutMs}ms`), timeoutMs);
       pending.set(id, { command, resolve, reject, timer });
-      try { stream.write(JSON.stringify({ id, command }) + "\n", error => { if (error) fail(error.message); }); }
+      try { stream.write(JSON.stringify({ id, command, ...extra }) + "\n", error => { if (error) fail(error.message); }); }
       catch (error) { fail(error.message); }
     });
   };
@@ -123,6 +123,27 @@ test("human Pause and Stop cannot be bypassed; a lost owner exits and can reopen
   await control("resume");
   assert.equal((await call("get_app_state",{app_ref:{name:"Practice"}})).ok,true);
   assert.equal((await call("type",{text:"after resume"})).ok,true);
+  const savedMode = () => JSON.parse(fs.readFileSync(path.join(dir,"control.json"),"utf8")).mode;
+  await control("pause");
+  await Promise.all([control("resume"), control("stop")]);
+  assert.equal((await control("status")).mode,"stopped");
+  assert.equal(savedMode(),"stopped","the last command is the one that is saved");
+  await control("resume");
+  if (process.platform === "win32") {
+    await control("pause");
+    const busy = spawn("powershell.exe",["-NoProfile","-NonInteractive","-Command","$f=[IO.File]::Open($env:CU_LOCK,'Open','Read','Read'); [Console]::Out.WriteLine('x'); Start-Sleep 60"],{stdio:["ignore","pipe","ignore"],env:{...process.env,CU_LOCK:path.join(dir,"control.json")}});
+    const free = new Promise(resolve => busy.once("exit",resolve));
+    t.after(() => busy.kill());
+    await new Promise(resolve => busy.stdout.once("data",resolve));
+    const resuming = control("resume"); resuming.catch(() => {});
+    await delay(100);
+    await control("stop_session",{sessionId});
+    busy.kill(); await free;
+    assert.equal((await resuming).mode,"ready");
+    assert.equal((await call("type",{text:"stopped while resume was being saved"})).error.code,"control_stopped");
+    await control("resume");
+    assert.equal((await call("get_app_state",{app_ref:{name:"Practice"}})).ok,true);
+  }
   const records=fs.readFileSync(log,"utf8").trim().split("\n").map(JSON.parse);
   assert.ok(records.some(record=>record.method==="child_released"));
   assert.deepEqual(records.filter(record=>record.method==="type").map(record=>record.text),["allowed again","after resume"]);

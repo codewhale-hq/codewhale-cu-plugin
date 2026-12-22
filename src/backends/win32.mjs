@@ -1404,7 +1404,7 @@ $name = $null; if ($proc) { $name = $proc.ProcessName }
           : "no window has keyboard focus, so the application that would receive these keys cannot be named"), { code: "input_owner_unknown" });
       }
       if (!w.name || !Number.isInteger(w.pid) || w.pid <= 0) throw Object.assign(new ExecError("the process that owns this window could not be identified"), { code: "input_owner_unknown" });
-      return { name: w.name, comm: w.name, pid: w.pid, title: w.title, window: `0x${Number(w.hwnd).toString(16)}`, ...(Array.isArray(w.aliases) && w.aliases.length ? { aliases: w.aliases } : w.title && /^ApplicationFrameHost$/i.test(w.name) ? { aliases: [w.title] } : {}) };
+      return { name: w.name, comm: w.name, pid: w.pid, title: w.title, window: `0x${Number(w.hwnd).toString(16)}`, ...(w.aliases_unreadable === true ? { aliases_unreadable: true } : {}), ...(Array.isArray(w.aliases) && w.aliases.length ? { aliases: w.aliases } : w.title && /^ApplicationFrameHost$/i.test(w.name) ? { aliases: [w.title] } : {}) };
     },
     focused_control: async () => {
       const j = useNativeAgent

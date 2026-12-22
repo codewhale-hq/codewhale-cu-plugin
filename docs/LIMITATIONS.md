@@ -43,7 +43,9 @@ use the same setting.
 On Windows, an app can be blocked by its Start menu name. That blocks the
 program the entry starts, so other entries and windows of the same program are
 blocked too: blocking "Developer Command Prompt" blocks every `cmd` window. A
-web app that a browser installed is not told apart from the browser.
+web app that a browser installed is not told apart from the browser. The newest
+answer counts: approving another entry of a blocked program in strict mode
+allows that program again.
 
 ## Native macOS installation trust, strict approval (since 0.13.0)
 

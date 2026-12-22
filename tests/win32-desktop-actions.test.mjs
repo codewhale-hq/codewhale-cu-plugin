@@ -87,6 +87,26 @@ test("Windows desktop actions: text, menus, lists, pointer, minimized, covered a
     assert.notEqual(shot.pid, other.pid);
   });
 
+  await t.test("a letter does not press a WPF button that has it as its shortcut", async (t) => {
+    const title = `CU shop ${crypto.randomUUID()}`;
+    const log = path.join(dir, "shop.log");
+    fs.writeFileSync(log, "");
+    const script = `Add-Type -AssemblyName PresentationFramework
+$w = New-Object Windows.Window; $w.Title = $env:CU_SHOP_TITLE; $w.Width = 320; $w.Height = 160
+$b = New-Object Windows.Controls.Button; $b.Content = '_Buy now'; $w.Content = $b
+$b.Add_Click({ [IO.File]::AppendAllText($env:CU_SHOP_LOG, 'bought;') })
+$w.Add_ContentRendered({ [IO.File]::AppendAllText($env:CU_SHOP_LOG, 'ready;') })
+[void]$w.ShowDialog()`;
+    const shop = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], { stdio: "ignore", env: { ...process.env, CU_SHOP_TITLE: title, CU_SHOP_LOG: log } });
+    const gone = new Promise((resolve) => shop.once("exit", resolve));
+    t.after(async () => { shop.kill(); await gone; });
+    for (let i = 0; i < 200 && !fs.readFileSync(log, "utf8").includes("ready;"); i += 1) await wait(50);
+    const target = await look("Buy now", null, { app_ref: { name: title } });
+    await assert.rejects(backend.type({ text: "b", target }), { code: "not_a_text_field" });
+    await wait(300);
+    assert.equal(fs.readFileSync(log, "utf8"), "ready;");
+  });
+
   await t.test("an app that is not running is known by its program name and its Start menu name", async () => {
     const names = async (name) => (await backend.identify_app({ name })).aliases.map((alias) => alias.toLowerCase());
     assert.ok((await names("Character Map")).includes("charmap"));

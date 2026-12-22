@@ -1951,12 +1951,12 @@ namespace CodewhaleComputerUse {
       object shell = null;
       try {
         Type type = Type.GetTypeFromProgID("Shell.Application");
-        if (type == null) return apps;
+        if (type == null) throw new InvalidOperationException("The Windows shell is not available.");
         shell = Activator.CreateInstance(type);
         System.Reflection.BindingFlags call = System.Reflection.BindingFlags.InvokeMethod;
         System.Reflection.BindingFlags get = System.Reflection.BindingFlags.GetProperty;
         object folder = type.InvokeMember("NameSpace", call, null, shell, new object[] { "shell:AppsFolder" }, CultureInfo.InvariantCulture);
-        if (folder == null) return apps;
+        if (folder == null) throw new InvalidOperationException("The list of installed apps is not available.");
         object items = folder.GetType().InvokeMember("Items", call, null, folder, null, CultureInfo.InvariantCulture);
         int count = Convert.ToInt32(items.GetType().InvokeMember("Count", get, null, items, null, CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
         for (int i = 0; i < count && i < 2000; i++) {
@@ -4332,7 +4332,7 @@ namespace CodewhaleComputerUse {
     private static bool LettersPress() {
       Win32Native.GUITHREADINFO info = new Win32Native.GUITHREADINFO();
       info.cbSize = Marshal.SizeOf(typeof(Win32Native.GUITHREADINFO));
-      return !Win32Native.GetGUIThreadInfo(0, ref info) || info.hwndFocus == IntPtr.Zero || Win32Native.ClassOf(info.hwndFocus).IndexOf("button", StringComparison.OrdinalIgnoreCase) >= 0;
+      return !Win32Native.GetGUIThreadInfo(0, ref info) || info.hwndFocus == IntPtr.Zero || Win32Native.ClassOf(info.hwndFocus) != "Windows.UI.Core.CoreWindow";
     }
 
     private static void AssertKeysLandInText(bool readable, char next, int sent, int total) {
@@ -4354,6 +4354,7 @@ namespace CodewhaleComputerUse {
       bool readable = text.Length > 1 && text.IndexOfAny(new char[] { '\t', '\r', '\n' }) >= 0 && ReadFocus(out focus, out focusRole, out focusLabel);
       bool keepsTabs = false;
       bool mayHaveMoved = false;
+      bool submitted = false;
       IntPtr front = Win32Native.GetForegroundWindow();
       uint ignored;
       IntPtr layout = Win32Native.GetKeyboardLayout(Win32Native.GetWindowThreadProcessId(front, out ignored));
@@ -4371,7 +4372,7 @@ namespace CodewhaleComputerUse {
           allowed = now;
         }
         char c = text[i];
-        if (mayHaveMoved && c != '\t') {
+        if ((mayHaveMoved && c != '\t') || (submitted && c == ' ')) {
           IntPtr answered;
           if (!Ask(now, 0, IntPtr.Zero, IntPtr.Zero, 1500, out answered)) throw new AgentException("input_interrupted", "The app stopped answering after " + i + " of " + text.Length + " characters, so typing stopped there. Read the field before going on; do not retype it all.");
           AssertKeysLandInText(readable, c, i, text.Length);
@@ -4382,6 +4383,7 @@ namespace CodewhaleComputerUse {
         if (c == '\r' || c == '\n') {
           Win32Native.SendVk(Win32Native.VK_RETURN, new ushort[0], layout);
           mayHaveMoved = true;
+          submitted = true;
           Thread.Sleep(15);
         } else if (c == '\t') {
           Win32Native.SendVk(Win32Native.VK_TAB, new ushort[0], layout);
@@ -5170,13 +5172,21 @@ namespace CodewhaleComputerUse {
       Win32Native.GetWindowText(hwnd, title, title.Capacity);
       StringBuilder cls = new StringBuilder(256);
       Win32Native.GetClassName(hwnd, cls, cls.Capacity);
+      object aliases = null;
+      bool unread = false;
+      try { aliases = SpellingsOf((int)pidU, SafeProcessName((int)pidU), WindowIdentity.IsFrameHost(hwnd) ? title.ToString() : null, null); }
+      catch (AgentException ex) {
+        if (ex.Code != StartUnreadable) throw;
+        unread = true;
+      }
       return new Dictionary<string, object> {
         { "pid", (int)pidU },
         { "hwnd", hwnd.ToInt64() },
         { "class", cls.ToString() },
         { "title", title.ToString() },
         { "name", SafeProcessName((int)pidU) },
-        { "aliases", SpellingsOf((int)pidU, SafeProcessName((int)pidU), WindowIdentity.IsFrameHost(hwnd) ? title.ToString() : null, null) }
+        { "aliases", aliases },
+        { "aliases_unreadable", unread }
       };
     }
 

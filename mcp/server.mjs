@@ -1492,6 +1492,11 @@ async function inputOwnerCheck(computer, name, prepared, ownerOf) {
         `the user denied access to ${desc} on this computer — do not work around it; only they can change it (consent {action:"revoke"}).`,
         { app: owner });
     }
+    if (owner.aliases_unreadable === true && consent.anyDenied(computer.id)) {
+      throw new ServerError("start_menu_unreadable",
+        `The Start menu could not be read, so ${desc} cannot be checked against blocked apps and nothing was sent. Try again.`,
+        { app: owner });
+    }
     if (verdict.state === "undecided" && strictFor(computer)) {
       throw new ServerError("consent_required",
         `${effectiveUnbranded() ? "Computer Use" : "Codewhale"} needs the user's permission to use ${desc} on this computer — ask them, then record their answer with consent {action:"allow"|"deny", app:"${arg}"}. This ${check.kind} input would reach ${desc}, the app that owns the window receiving it.`,

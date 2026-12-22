@@ -300,8 +300,8 @@ async function manageUpdate(req) {
 }
 const controlFile = path.join(stateDir(), "control.json");
 let controlSaves = 0;
-async function saveControlMode(mode) {
-  const turn = ++controlSaves;
+async function saveControlMode(mode, turn) {
+  if (turn !== controlSaves) return;
   const temporary = `${controlFile}.${process.pid}.${turn}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify({ mode }), { mode: 0o600 });
   for (let attempt = 1; turn === controlSaves; attempt += 1) {
@@ -313,11 +313,12 @@ async function saveControlMode(mode) {
   fs.rmSync(temporary, { force: true });
 }
 async function userControl(mode) {
+  const turn = ++controlSaves;
   if (mode !== "ready") consentController.cancel();
   const work = setControlMode(mode);
   if (mode === "ready") await work;
   let storageError;
-  try { await saveControlMode(mode); } catch (error) { storageError = error; }
+  try { await saveControlMode(mode, turn); } catch (error) { storageError = error; }
   const result = await work;
   if (storageError) throw new Error("Control changed, but its restart preference could not be saved. Check disk space before reopening the app.");
   return result;
@@ -482,11 +483,12 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
             consentController.cancel(sid);
           }
         }
+        const stoppedBefore = new Map([...leases.values()].filter((lease) => lease.stopped).map((lease) => [lease, lease.resetGen ?? 0]));
         userControl(mode).then(() => {
           controlError = null;
           if (mode === "ready") {
             for (const [sid, lease] of leases) {
-              if (lease.stopped) {
+              if (lease.stopped && stoppedBefore.get(lease) === (lease.resetGen ?? 0)) {
                 lease.stopped = false;
                 lease.stopReason = null;
                 lease.resetGen = (lease.resetGen ?? 0) + 1;
