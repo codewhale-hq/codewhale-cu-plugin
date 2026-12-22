@@ -258,7 +258,7 @@ export function onAppSessionReconnect(fn) {
 }
 
 const sessionBlocks = new Map();
-const WITHOUT_BLOCKS = new Set(["close_session", "release_session_input", "unpark_container", "consent_deny", "consent_revoke", "consent_status"]);
+const WITHOUT_BLOCKS = new Set(["close_session", "release_session_input", "unpark_container", "consent_deny", "consent_revoke", "consent_status", "list_sessions"]);
 
 export function setSessionBlocks(sessionId, read) {
   sessionBlocks.set(sessionId, { version: (sessionBlocks.get(sessionId)?.version ?? 0) + 1, read });

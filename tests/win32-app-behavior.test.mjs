@@ -226,6 +226,7 @@ test("a block made while Computer Use is stopped holds after it is resumed", { t
   await s.app.send("stop");
   for (const app of ["Notes", "Quarterly plan"]) assert.match((await s.tool("consent", { action: "deny", app })).note, /has not recorded this yet/);
   assert.equal((await s.tool("get_app_state", { window_id: 888888 })).error?.code, "control_stopped");
+  assert.equal((await s.tool("list_sessions")).ok, true);
   await s.app.send("resume");
   for (const [tool, args] of NOTES) assert.equal((await s.tool(tool, args)).error?.code, "app_denied", `${tool} ${JSON.stringify(args)}`);
   assert.equal((await s.tool("get_app_state", { app_ref: { pid: 4242 } })).ok, true);

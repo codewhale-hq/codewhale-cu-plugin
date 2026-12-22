@@ -48,9 +48,12 @@ answer counts: approving another entry of a blocked program in strict mode
 allows that program again.
 
 An app can also be blocked by a window title. That blocks the whole program that
-shows the window, and lifting it takes revoking both names. While a title is
+shows the window, and lifting it takes revoking both names. While the desktop
+helper runs, a lifted block stays in force until the helper restarts or a new
+session starts. While a title is
 blocked, any other program showing a window with exactly that title is refused too.
-If the program behind a title cannot be checked, only the title is blocked, and the
+If the program behind a title cannot be checked, for example while Computer Use is
+stopped, only the title is blocked, and the
 reply says so.
 
 If Windows cannot list the Start menu, input is refused while an app is blocked,
