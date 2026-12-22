@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { stateDir } from "./registry.mjs";
+import { stateDir, whileBusy } from "./registry.mjs";
 
 export const DEFAULT_SETTINGS = Object.freeze({
   containerMode: "window",
@@ -54,7 +54,7 @@ export function writeSettings(patch) {
   const file = path.join(dir, "settings.json");
   const temporary = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(temporary, file);
+  whileBusy(() => fs.renameSync(temporary, file));
   cached = { at: Date.now(), dir, value: next };
   return { ...next };
 }

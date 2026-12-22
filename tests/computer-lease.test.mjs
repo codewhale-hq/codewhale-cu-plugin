@@ -1,6 +1,7 @@
 // The human/agent control lease on a shared Codewhale Computer: input tools
 // refuse with computer_busy_human_driving while a person drives, observation
 // keeps working, and hand-back restores input without a restart.
+import { whileBusy } from "../src/registry.mjs";
 import { hostKeysLine, attest, attestParams } from "./fixtures/host-decision.mjs";
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
@@ -27,7 +28,7 @@ export function create(options) {
 const writeLease = (value) => {
   const tmp = `${LEASE}.tmp`;
   fs.writeFileSync(tmp, typeof value === "string" ? value : JSON.stringify(value));
-  fs.renameSync(tmp, LEASE);
+  whileBusy(() => fs.renameSync(tmp, LEASE));
 };
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 

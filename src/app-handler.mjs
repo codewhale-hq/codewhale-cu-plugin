@@ -1017,6 +1017,16 @@ async function localConsentRefusal(tool, args, computerId, session, instance, im
     return null;
   }
 
+  if ((tool === "screenshot" || (tool === "get_app_state" && args.include_screenshot === true)) && args.app_ref == null && args.window_id == null
+      && (instance?.platform ?? process.platform) === "win32" && effectiveContainerMode() === "off") {
+    const apps = cachedApps.value === undefined ? (cachedApps.value = await listBackendApps(instance)) : cachedApps.value;
+    const front = Array.isArray(apps) ? apps.find((a) => a.frontmost === true && Number.isInteger(a.pid) && a.pid > 0) : null;
+    if (front) {
+      const verdict = await decisionForLocalRef(instance, computerId, front, cachedApps);
+      if (verdict.state === "denied") return refRefusal("denied", verdict.ref);
+    }
+  }
+
   if (!explicitRefs.length && BOUND_TARGET_TOOLS.has(tool)) {
     const bound = session.targetRef ?? session.target;
     if (bound) {

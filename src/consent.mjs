@@ -22,7 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { stateDir } from "./registry.mjs";
+import { stateDir, whileBusy } from "./registry.mjs";
 import { approvalMode } from "./approval-mode.mjs";
 
 // Persisted allows are signed. consent.json is a file any process of this
@@ -78,10 +78,13 @@ function sessionMap(computerId) {
 
 function load() {
   try {
-    const raw = JSON.parse(fs.readFileSync(consentPath(), "utf8"));
+    const raw = JSON.parse(whileBusy(() => fs.readFileSync(consentPath(), "utf8")));
     if (!raw || typeof raw !== "object" || !raw.computers) throw new Error("bad shape");
     return raw;
-  } catch {
+  } catch (error) {
+    if (process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(error?.code)) {
+      throw Object.assign(new Error("The list of blocked apps could not be read, so nothing was done. Try again; if it keeps failing, check the permissions of the Computer Use state folder."), { code: "consent_unreadable" });
+    }
     return { version: 1, computers: {} };
   }
 }
@@ -90,7 +93,7 @@ function save(data) {
   fs.mkdirSync(stateDir(), { recursive: true });
   const tmp = consentPath() + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n");
-  fs.renameSync(tmp, consentPath());
+  whileBusy(() => fs.renameSync(tmp, consentPath()));
 }
 
 export function normalizeAppName(name) {

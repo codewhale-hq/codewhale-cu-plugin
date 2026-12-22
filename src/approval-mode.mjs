@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { stateDir } from "./registry.mjs";
+import { stateDir, whileBusy } from "./registry.mjs";
 
 let cached = { at: 0, dir: null, mode: "standard" };
 
@@ -30,7 +30,7 @@ export function setApprovalMode(mode) {
   const file = path.join(dir, "approval.json");
   const temporary = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify({ mode }) + "\n", { mode: 0o600 });
-  fs.renameSync(temporary, file);
+  whileBusy(() => fs.renameSync(temporary, file));
   cached = { at: Date.now(), dir, mode };
   return approvalMode();
 }

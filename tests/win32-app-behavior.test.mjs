@@ -11,6 +11,7 @@ import win32 from "../src/backends/win32.mjs";
 import * as exec from "../src/exec.mjs";
 import { formatMarkdownTree, innerText } from "../src/observation-format.mjs";
 import { recoveryHint } from "../src/recovery-hints.mjs";
+import { whileBusy } from "../src/registry.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const box = (x, y, w = 80, h = 30) => ({ position: { x, y }, size: { w, h } });
@@ -41,7 +42,7 @@ async function server(t, { backend = "fake-backend.mjs", elements, env = {} } = 
     return JSON.parse(reply.result.content[0].text);
   };
   const sent = (method) => (fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []).filter((call) => call.method === method);
-  return { tool, sent };
+  return { tool, sent, dir };
 }
 
 test("a blocked app stays blocked under every name it answers to", { timeout: 30_000 }, async (t) => {
@@ -170,7 +171,7 @@ test("a blocked app is not read or captured through its window, by being in fron
   assert.equal((await s.tool("get_app_state", { app_ref: { name: "Notes" }, window_id: 888888 })).ok, true);
 });
 
-test("with an app blocked, a window whose owner cannot be told is refused, not read", { timeout: 30_000 }, async (t) => {
+test("with an app blocked, a window whose owner cannot be told is refused, not read", { timeout: 30_000, skip: process.platform === "darwin" }, async (t) => {
   for (const [options, code] of [
     [{ backend: "many-names-backend.mjs", env: { FAKE_NOTHING_IN_FRONT: "1" } }, "app_not_identified"],
     [{}, "consent_identity_ambiguous"],
@@ -180,6 +181,48 @@ test("with an app blocked, a window whose owner cannot be told is refused, not r
     for (const args of [{}, { window_id: 3 }]) assert.equal((await s.tool("get_app_state", args)).error?.code, code, JSON.stringify(args));
     assert.equal(s.sent("get_app_state").length, 0);
   }
+});
+
+test("with window capture off, the whole screen is not captured while a blocked app is in front", { timeout: 30_000 }, async (t) => {
+  const s = await server(t, { backend: "many-names-backend.mjs", env: { CODEWHALE_CU_CONTAINER: "off" } });
+  assert.equal((await s.tool("open_application", { name: "Notes" })).ok, true);
+  assert.equal((await s.tool("consent", { action: "deny", app: "Calculator" })).ok, true);
+  assert.equal((await s.tool("screenshot", {})).error?.code, "app_denied");
+  assert.equal((await s.tool("get_app_state", { include_screenshot: true })).error?.code, "app_denied");
+  assert.equal(s.sent("screenshot").length, 0);
+});
+
+test("a file another program is using is tried again on Windows, for a limited time, and other errors are not", () => {
+  const failing = (code, times) => { let calls = 0; return { calls: () => calls, work: () => { calls += 1; if (calls <= times) throw Object.assign(new Error(code), { code }); return "done"; } }; };
+  const busy = failing("EPERM", 3);
+  assert.equal(whileBusy(busy.work, { platform: "win32", pauseMs: 1 }), "done");
+  assert.equal(busy.calls(), 4);
+  const stuck = failing("EBUSY", 100);
+  assert.throws(() => whileBusy(stuck.work, { platform: "win32", tries: 5, pauseMs: 1 }), { code: "EBUSY" });
+  assert.equal(stuck.calls(), 5);
+  for (const [code, platform] of [["ENOENT", "win32"], ["EPERM", "linux"], ["EPERM", "darwin"]]) {
+    const once = failing(code, 1);
+    assert.throws(() => whileBusy(once.work, { platform }), { code });
+    assert.equal(once.calls(), 1);
+  }
+});
+
+test("a list of blocked apps that cannot be opened refuses instead of counting as empty", { timeout: 60_000, skip: process.platform !== "win32" }, async (t) => {
+  const s = await server(t, { backend: "many-names-backend.mjs" });
+  assert.equal((await s.tool("consent", { action: "deny", app: "Calculator", remember: true })).ok, true);
+  const file = path.join(s.dir, "state", "consent.json");
+  assert.ok(fs.existsSync(file));
+  const lock = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "$f=[IO.File]::Open($env:CU_LOCK,'Open','Read','None'); [Console]::Out.WriteLine('locked'); Start-Sleep 60"], { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, CU_LOCK: file } });
+  const unlocked = new Promise((resolve) => lock.once("exit", resolve));
+  t.after(() => lock.kill());
+  await new Promise((resolve) => lock.stdout.once("data", resolve));
+  const refused = await s.tool("get_app_state", { app_ref: { name: "Notes" } });
+  assert.equal(refused.ok, false, JSON.stringify(refused));
+  assert.equal(s.sent("get_app_state").length, 0);
+  lock.kill();
+  await unlocked;
+  assert.equal((await s.tool("get_app_state", { app_ref: { name: "Notes" } })).ok, true);
+  assert.equal((await s.tool("get_app_state", { app_ref: { name: "Calculator" } })).error?.code, "app_denied");
 });
 
 test("a purchase control is not pressed as a menu's first level or by typing a space at it", { timeout: 30_000, skip: process.platform !== "win32" }, async (t) => {

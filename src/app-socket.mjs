@@ -13,7 +13,7 @@ import path from "node:path";
 import url from "node:url";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
-import { stateDir } from "./registry.mjs";
+import { stateDir, whileBusy } from "./registry.mjs";
 import { isStrict } from "./approval-mode.mjs";
 import { parseGrant, BACKEND_METHOD, TOOLS } from "./tools.mjs";
 import { ExecError, currentSignal, throwIfAborted, wait } from "./exec.mjs";
@@ -193,7 +193,7 @@ export function writeRegistration(reg) {
     fd = fs.openSync(temporary, "wx", 0o600);
     fs.writeFileSync(fd, JSON.stringify({ ...reg, registeredAt: new Date().toISOString() }, null, 2) + "\n");
     fs.fsyncSync(fd); fs.closeSync(fd); fd = undefined;
-    fs.renameSync(temporary, registrationPath());
+    whileBusy(() => fs.renameSync(temporary, registrationPath()));
     if (process.platform !== "win32") {
       fd = fs.openSync(stateDir(), "r"); fs.fsyncSync(fd); fs.closeSync(fd); fd = undefined;
     }

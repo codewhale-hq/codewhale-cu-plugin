@@ -22,7 +22,7 @@ import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSess
 import { runBackgroundCheck } from "./background-check.mjs";
 import { checkForUpdate, prepareUpdate, restartWithUpdate, readUpdateResult } from "./updates.mjs";
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, socketPath, runInfoPath, readRegistration, writeRegistration, defaultLaunch, hello, runtimeFingerprint, hostPublicKey, managedBundleIdentity } from "../src/app-socket.mjs";
-import { stateDir } from "../src/registry.mjs";
+import { stateDir, whileBusy } from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
 import { isStrict, approvalMode, setApprovalMode } from "../src/approval-mode.mjs";
 import { readSettings, writeSettings, effectiveUnbranded, effectiveDemoMode } from "../src/settings.mjs";
@@ -307,7 +307,7 @@ async function userControl(mode) {
   let storageError;
   try {
     fs.writeFileSync(temporary, JSON.stringify({ mode }), { mode: 0o600 });
-    fs.renameSync(temporary, controlFile);
+    whileBusy(() => fs.renameSync(temporary, controlFile));
   } catch (error) { storageError = error; }
   const result = await work;
   if (storageError) throw new Error("Control changed, but its restart preference could not be saved. Check disk space before reopening the app.");

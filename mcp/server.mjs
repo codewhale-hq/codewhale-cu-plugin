@@ -1373,11 +1373,14 @@ async function consentCheck(computer, name, args, backend = null) {
     || (name === "get_app_state" && args.include_screenshot === true && !refs.length)
     || (name === "zoom" && !refs.length)
     || (name === "recording_start" && (args.window_id == null || (computer.platform ?? process.platform) !== "darwin")));
+  const sharesScreen = !wholeScreen && args.app_ref == null && args.window_id == null
+    && (name === "screenshot" || (name === "get_app_state" && args.include_screenshot === true))
+    && (backend?.platform ?? computer.platform ?? process.platform) === "win32" && effectiveContainerMode() === "off";
   if (wholeScreen && isStrict() && !consent.anyAllowed(computer.id)) {
     throw new ServerError("consent_required",
       `No application on this computer has the user's approval yet, and a whole-screen capture shows every app on it. Ask the user which application to work in, then record their answer with consent {action:"allow", app:"<name>"}; or capture one app with app_ref.`);
   }
-  if (wholeScreen && ["darwin", "win32"].includes(computer.platform ?? process.platform)) {
+  if (sharesScreen || wholeScreen && ["darwin", "win32"].includes(computer.platform ?? process.platform)) {
     const front = await frontmostApp(computer);
     if (front) {
       const { verdict, ref: known } = await consentForRef(computer, front, backend);
