@@ -85,6 +85,7 @@ test("the helper keeps an app blocked by its window title, for input and when re
     const controller = createConsentController({ resolveApp: async (ref) => ({ resolved: ref, keys: consent.appKeys(ref), running: false, program: "Notes" }) });
     const reply = await consent.withSession("titled", () => controller.deny({ app: { name: "Quarterly plan" } }));
     assert.deepEqual(reply.keys, ["name:quarterly plan", "name:notes"]);
+    assert.equal(reply.program, "Notes");
   } finally {
     if (before === undefined) delete process.env.FAKE_BACKEND_OWNER; else process.env.FAKE_BACKEND_OWNER = before;
     fs.rmSync(path.join(stateDir, "consent.json"), { force: true });

@@ -2039,15 +2039,32 @@ namespace CodewhaleComputerUse {
     private static List<string> TitlesOf(int pid) {
       List<string> titles = new List<string>();
       if (pid <= 0 || IsUwpHostProcess(SafeProcessName(pid))) return titles;
-      List<WindowEntry> all = EnumerateWindows(true);
-      for (int i = 0; i < all.Count; i++) if (all[i].Pid == pid && !String.IsNullOrEmpty(all[i].Title) && !titles.Contains(all[i].Title)) titles.Add(all[i].Title);
+      Win32Native.EnumWindows(delegate(IntPtr h, IntPtr l) {
+        if (Win32Native.PidOf(h) != pid || !Win32Native.IsWindowVisible(h)) return true;
+        string title = Win32Native.TitleOf(h);
+        if (!String.IsNullOrWhiteSpace(title) && !titles.Contains(title)) titles.Add(title);
+        return true;
+      }, IntPtr.Zero);
       return titles;
     }
 
-    private static bool IsOnlyATitle(WindowEntry win, string asked) {
-      if (win == null || String.IsNullOrEmpty(asked) || WindowIdentity.IsFrameHost(win.Hwnd) || !String.Equals(win.Title, asked, StringComparison.OrdinalIgnoreCase)) return false;
+    private static int PidShowing(string asked) {
+      int shown = 0;
+      if (String.IsNullOrEmpty(asked)) return shown;
+      Win32Native.EnumWindows(delegate(IntPtr h, IntPtr l) {
+        if (!Win32Native.IsWindowVisible(h) || WindowIdentity.IsFrameHost(h) || !String.Equals(Win32Native.TitleOf(h), asked, StringComparison.OrdinalIgnoreCase)) return true;
+        int pid = Win32Native.PidOf(h);
+        if (IsUwpHostProcess(SafeProcessName(pid))) return true;
+        shown = pid;
+        return false;
+      }, IntPtr.Zero);
+      return shown;
+    }
+
+    private static bool IsOnlyATitle(int pid, string asked) {
+      if (pid <= 0) return false;
       string own = NormalizeAppName(asked);
-      if (SpellingsOf(win.Pid, win.ProcessName, null, null).Exists(delegate(string n) { return String.Equals(n, own, StringComparison.OrdinalIgnoreCase); })) return false;
+      if (SpellingsOf(pid, SafeProcessName(pid), null, null).Exists(delegate(string n) { return String.Equals(n, own, StringComparison.OrdinalIgnoreCase); })) return false;
       return LaunchNames(asked).Count == 0;
     }
 
@@ -2130,7 +2147,13 @@ namespace CodewhaleComputerUse {
           foreach (string name in SpellingsOf(owner, process, hosted[i].Title, null)) if (!names.Contains(name)) names.Add(name);
         }
       }
-      return new Dictionary<string, object> { { "name", names.Count > 0 ? names[0] : asked }, { "pid", owner > 0 ? (object)owner : null }, { "aliases", names }, { "titles", TitlesOf(owner) }, { "program", process }, { "only_a_title", !pid.HasValue && IsOnlyATitle(win, asked) } };
+      Dictionary<string, object> identity = new Dictionary<string, object> { { "name", names.Count > 0 ? names[0] : asked }, { "pid", owner > 0 ? (object)owner : null }, { "aliases", names }, { "titles", TitlesOf(owner) } };
+      if (GetBool(args, "titled", false) && !pid.HasValue) {
+        int showing = PidShowing(asked);
+        identity["only_a_title"] = IsOnlyATitle(showing, asked);
+        identity["program"] = SafeProcessName(showing);
+      }
+      return identity;
     }
 
     private static Dictionary<string, object> HandleListApps(Dictionary<string, object> args) {
@@ -3339,6 +3362,10 @@ namespace CodewhaleComputerUse {
       limits.Until = DateTime.UtcNow.AddMilliseconds(Math.Max(1000, Math.Min(GetInt(args, "time_limit_ms", 9000), Current == null ? 9000 : Current.RemainingMs - 1500)));
 
       IntPtr hwnd = StateWindow(appRef, windowId);
+      if (hwnd != IntPtr.Zero && rootWindow != null && rootWindow.Length == 2 && !WindowIdentity.IsFrameHost(hwnd)) {
+        IntPtr held = new IntPtr(rootWindow[1]);
+        if (held != hwnd && EnumerateWindows(true).Exists(delegate(WindowEntry w) { return w.Hwnd == held; }) && Win32Native.PidOf(held) == Win32Native.PidOf(hwnd) && !WindowIdentity.OpenPopups(hwnd).Contains(held.ToInt64())) hwnd = held;
+      }
       if (hwnd == IntPtr.Zero) {
         return new Dictionary<string, object> { { "found", false }, { "name", null }, { "truncated", false }, { "elements", new List<object>() } };
       }
@@ -3373,7 +3400,7 @@ namespace CodewhaleComputerUse {
         if (rootWindow != null && !IntArraysEqual(rootWindow, winRuntimeId)) {
           long wanted = 0;
           foreach (long popup in WindowIdentity.OpenPopups(hwnd)) if (rootWindow.Length == 2 && rootWindow[1] == unchecked((int)popup)) wanted = popup;
-          if (wanted == 0) throw new AgentException("element_stale", "element_stale: the pop-up that held this element has closed; look at the app again");
+          if (wanted == 0) throw new AgentException("element_stale", "element_stale: the window that held this element has closed; look at the app again");
           AssertNotProtectedHwnd(new IntPtr(wanted));
           start = WindowElement(new IntPtr(wanted));
           winRuntimeId = rootWindow;

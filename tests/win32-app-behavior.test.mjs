@@ -171,19 +171,62 @@ test("a blocked app is not read or captured through its window, by being in fron
   assert.equal((await s.tool("get_app_state", { app_ref: { name: "Notes" }, window_id: 888888 })).ok, true);
 });
 
-test("an app blocked by a window title stays blocked by process, by window and after the title changes", { timeout: 30_000 }, async (t) => {
-  const s = await server(t, { backend: "many-names-backend.mjs" });
-  const denied = await s.tool("consent", { action: "deny", app: "Quarterly plan" });
-  assert.deepEqual(denied.keys, ["name:quarterly plan", "name:notes"]);
-  assert.match(denied.note, /window title of Notes/);
-  const later = await server(t, { backend: "many-names-backend.mjs", env: { FAKE_TITLE_GONE: "1" } });
-  assert.deepEqual((await later.tool("consent", { action: "deny", app: "Quarterly plan" })).keys, ["name:quarterly plan"]);
-  for (const one of [s, later]) {
-    for (const [tool, args] of [["get_app_state", { app_ref: { pid: 5151 } }], ["get_app_state", { window_id: 888888 }], ["screenshot", { window_id: 888888 }], ["open_application", { pid: 5151 }]]) {
-      assert.equal((await one.tool(tool, args)).error?.code, "app_denied", `${tool} ${JSON.stringify(args)}`);
+async function helper(t, env) {
+  const child = spawn(process.execPath, [path.join(ROOT, "app", "daemon.mjs")], { stdio: ["ignore", "ignore", "ignore"], env });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  t.after(async () => { child.kill(); await exited; });
+  const before = process.env.CODEWHALE_CU_STATE_DIR;
+  process.env.CODEWHALE_CU_STATE_DIR = env.CODEWHALE_CU_STATE_DIR;
+  try {
+    const { hello } = await import("../src/app-socket.mjs");
+    let ready = null;
+    for (let i = 0; i < 100 && !ready; i += 1) {
+      ready = await hello({ timeoutMs: 200 }).catch(() => null);
+      if (!ready) await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    assert.equal(one.sent("get_app_state").length + one.sent("screenshot").length + one.sent("open_application").length, 0);
+    assert.ok(ready, "the helper never started");
+  } finally {
+    if (before === undefined) delete process.env.CODEWHALE_CU_STATE_DIR; else process.env.CODEWHALE_CU_STATE_DIR = before;
   }
+}
+
+for (const route of ["direct", "helper"]) {
+  for (const title of ["Quarterly plan", "report.txt"]) {
+    test(`${route}: blocking the window title ${title} blocks its program, also after the title changes`, { timeout: 40_000 }, async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-win-title-"));
+      const titles = path.join(dir, "titles.json");
+      fs.writeFileSync(titles, JSON.stringify([title]));
+      const env = { FAKE_TITLES: titles, CODEWHALE_CU_STATE_DIR: path.join(dir, "state"), ...(route === "helper" ? { CODEWHALE_CU_APP: "", CODEWHALE_CU_APP_WARM: "off" } : {}) };
+      if (route === "helper") {
+        await helper(t, { ...process.env, ...env, CODEWHALE_CU_APPROVAL: "standard", CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "many-names-backend.mjs"), FAKE_BACKEND_PLATFORM: "win32", FAKE_BACKEND_CALLS: path.join(dir, "helper.jsonl") });
+      }
+      const s = await server(t, { backend: "many-names-backend.mjs", env });
+      const denied = await s.tool("consent", { action: "deny", app: title });
+      assert.ok(denied.keys?.includes("name:notes"), JSON.stringify(denied));
+      assert.match(denied.note, /window title of Notes/);
+      for (const now of [title, "Something else"]) {
+        fs.writeFileSync(titles, JSON.stringify([now]));
+        for (const [tool, args] of [["get_app_state", { app_ref: { pid: 5151 } }], ["get_app_state", { app_ref: { name: "Notes" } }], ["get_app_state", { window_id: 888888 }], ["screenshot", { window_id: 888888 }], ["open_application", { pid: 5151 }]]) {
+          assert.equal((await s.tool(tool, args)).error?.code, "app_denied", `${now}: ${tool} ${JSON.stringify(args)}`);
+        }
+      }
+      const other = await s.tool("get_app_state", { app_ref: { pid: 4242 } });
+      assert.equal(other.ok, true, JSON.stringify(other));
+      const handled = fs.existsSync(path.join(dir, "helper.jsonl")) ? fs.readFileSync(path.join(dir, "helper.jsonl"), "utf8") : "";
+      assert.equal(/"get_app_state"/.test(handled), route === "helper");
+      assert.equal(s.sent("get_app_state").length, route === "helper" ? 0 : 1);
+      const guess = await s.tool("get_app_state", { app_ref: { pid: 4242 }, window_id: 3 });
+      assert.equal(guess.error?.code, "window_not_found", JSON.stringify(guess));
+    });
+  }
+}
+
+test("a title whose program cannot be checked is still blocked, and says that only the name is", { timeout: 30_000 }, async (t) => {
+  const s = await server(t, { backend: "many-names-backend.mjs", env: { FAKE_TITLE_UNREADABLE: "1" } });
+  const denied = await s.tool("consent", { action: "deny", app: "Quarterly plan" });
+  assert.deepEqual(denied.keys, ["name:quarterly plan"]);
+  assert.match(denied.note, /could not be checked/);
+  assert.equal((await s.tool("get_app_state", { app_ref: { pid: 5151 } })).error?.code, "app_denied");
 });
 
 test("a control in an app that cannot answer says why, instead of that the control is out of date", { timeout: 30_000 }, async (t) => {
@@ -198,6 +241,18 @@ test("a control in an app that cannot answer says why, instead of that the contr
     assert.equal(refused.error?.code, reason, JSON.stringify(refused));
     assert.equal(s.sent("left_click").length, 0);
   }
+});
+
+test("looking into one part of an app names the window that holds it", { timeout: 30_000 }, async (t) => {
+  const elements = [
+    { index: 0, path: [0], windowIndex: 0, role: "Window", label: "Plain", window_runtime_id: [42, 100], ...box(0, 0, 800, 600) },
+    { index: 1, path: [0, 0], windowIndex: 0, role: "Menu", label: "Popup", window_runtime_id: [42, 200], ...box(20, 20) },
+  ];
+  const s = await server(t, { elements });
+  const seen = await s.tool("get_app_state", { app_ref: { name: "Plain" } });
+  const part = await s.tool("get_app_state", { root_ref: seen.elements.find((e) => e.label === "Popup")?.ref ?? `${seen.state_id}:1` });
+  assert.equal(part.ok, true, JSON.stringify(part));
+  assert.deepEqual(s.sent("get_app_state").at(-1).args.root_window_runtime_id, [42, 200], JSON.stringify(s.sent("get_app_state").at(-1)));
 });
 
 test("a control that only moved out of view counts as changed", () => {

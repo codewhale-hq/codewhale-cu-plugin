@@ -1239,8 +1239,13 @@ async function resolveAppIdentity(computer, ref) {
 
 async function deniedTitleProgram(computer, ref) {
   const binding = await bindComputer(computer);
-  if ((await executorFor(computer, binding))?.kind === "app") return null;
-  return consent.programBehindTitle(ref, await getBackend(computer, binding));
+  const backend = await getBackend(computer, binding);
+  if ((backend.platform ?? computer.platform ?? process.platform) !== "win32") return {};
+  const executor = await executorFor(computer, binding);
+  if (executor?.kind !== "app") return { program: await consent.programBehindTitle(ref, backend) };
+  const reply = await executor.remote({ tool: "consent_deny", scope: "app", app: ref }, { timeoutMs: 25_000 });
+  if (!reply?.ok || reply.program_unread) return { unread: true };
+  return { program: reply.program ?? null };
 }
 
 const IMPLICIT_FRONTMOST_TOOLS = new Set(["get_app_state", "find_elements", "wait_for", "list_windows", "set_window_frame", "recording_start"]);
@@ -1367,6 +1372,9 @@ async function consentCheck(computer, name, args, backend = null) {
           throw new ServerError(unnamedAppCode(),
             "No application is named, bound or identifiably frontmost, and Computer Use does not act on an unnamed app. Pass app_ref (name or pid), or open_application first.");
         }
+      }
+      if (owner === null && !unnamed) {
+        throw new ServerError("window_not_found", `window_id ${args.window_id} is not an open window, so the app that owns it cannot be checked. Call list_windows and use a window_id from it.`);
       }
       if (owner) {
         const { window_id: ownerWindow, ...ref } = owner;
@@ -1993,7 +2001,7 @@ async function callTool(params, bindWhen = null) {
       // every spelling — and a deny cannot be sidestepped by asking for the
       // same app a different way. A dialog decision already resolved it.
       const resolved = decided?.keys ? decided.resolved : await resolveAppIdentity(computer, ref);
-      const program = verb === "deny" && !resolved && computer.transport === "local" && computer.owned !== true ? await deniedTitleProgram(computer, ref).catch(() => null) : null;
+      const { program = null, unread = false } = verb === "deny" && !resolved && computer.transport === "local" && computer.owned !== true ? await deniedTitleProgram(computer, ref).catch(() => ({ unread: true })) : {};
       const allKeys = [...new Set([...(decided?.keys ?? [...keys, ...consent.appKeys(resolved)]), ...consent.appKeys({ name: program })])];
       throwIfAborted();
       if (verb) {
@@ -2001,7 +2009,7 @@ async function callTool(params, bindWhen = null) {
         if (name === "consent_deny" && computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
           await appExec().remote({ tool: "consent_deny", scope: "app", keys: allKeys, app: resolved ?? ref }, { timeoutMs: 1_500 }).catch(() => {});
         }
-        return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, decision: verb, app: resolved ?? ref, keys: allKeys, persisted: r.persisted, note: `${resolved?.name ?? ref.name ?? ref.bundle_id ?? `pid ${ref.pid}`} ${verb === "allow" ? "allowed" : "denied"} ${r.persisted ? "until revoked" : "for this session"}.${program ? ` That is a window title of ${program}, so all of ${program} is blocked. Revoke both names to lift it.` : ""}` })) }] };
+        return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, decision: verb, app: resolved ?? ref, keys: allKeys, persisted: r.persisted, note: `${resolved?.name ?? ref.name ?? ref.bundle_id ?? `pid ${ref.pid}`} ${verb === "allow" ? "allowed" : "denied"} ${r.persisted ? "until revoked" : "for this session"}.${program ? ` That is a window title of ${program}, so all of ${program} is blocked. Revoke both names to lift it.` : unread ? " Whether this is a window title could not be checked, so only this exact name is blocked. To block the program, deny it by its program name." : ""}` })) }] };
       }
       const r = consent.revoke(computer.id, allKeys);
       if (computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {

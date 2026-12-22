@@ -517,8 +517,12 @@ export async function resolveConsentApp(ref, { computerId = "local", listApps } 
   if (ref.pid == null && wanted.length === 1 && running.every((entry) => !entry.keys.has(wanted[0]))) {
     const refusal = launchRefusal(ref, process.platform, { remote: computerId !== "local" });
     if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
-    const program = listApps ? null : await consent.programBehindTitle(ref, await backend(computerId, "direct", false));
-    return { resolved: ref, keys: consent.appKeys(ref), running: false, ...(program ? { program } : {}) };
+    let program = null;
+    let unread = false;
+    if (!listApps) {
+      try { program = await consent.programBehindTitle(ref, await backend(computerId, "direct", false)); } catch { unread = true; }
+    }
+    return { resolved: ref, keys: consent.appKeys(ref), running: false, ...(program ? { program } : {}), ...(unread ? { program_unread: true } : {}) };
   }
   const hits = running.filter((entry) => wanted.every((key) => entry.keys.has(key)));
   if (hits.length !== 1) {
@@ -626,14 +630,15 @@ export function createConsentController({
         return { ok: true, scope: "foreground", decision: "deny" };
       }
       let app = req?.app ?? req;
+      let behind = {};
       let keys = Array.isArray(req?.keys) ? req.keys.filter((k) => typeof k === "string") : consent.appKeys(app);
       if (!keys.length) return { ok: false, error: { code: "bad_args", message: "consent_deny needs an app identity or scope:\"foreground\"" } };
       if (!Array.isArray(req?.keys)) {
-        try { const resolved = await resolveApp(app); app = resolved.resolved; keys = [...resolved.keys, ...consent.appKeys({ name: resolved.program })]; }
+        try { const resolved = await resolveApp(app); app = resolved.resolved; keys = [...resolved.keys, ...consent.appKeys({ name: resolved.program })]; behind = { ...(resolved.program ? { program: resolved.program } : {}), ...(resolved.program_unread ? { program_unread: true } : {}) }; }
         catch (error) { return { ok: false, error: { code: error.code ?? "consent_identity_ambiguous", message: error.message } }; }
       }
       consent.record("local", keys, "deny", { remember: false, name: app?.name ?? null });
-      return { ok: true, scope: "app", decision: "deny", app, keys };
+      return { ok: true, scope: "app", decision: "deny", app, keys, ...behind };
     },
     revoke(req) {
       if (req?.scope === "foreground") {
@@ -721,7 +726,7 @@ export function createConsentController({
         if (resolved.pid != null) lines.push(cleanLine(`Process id: ${Number(resolved.pid)} (this session only)`, 240));
         if (resolvedApp.running === false) lines.push("App is not running. Access applies only to the name or bundle id shown above.");
         lines.push("Scope: this session only");
-        onDeny = () => consent.record("local", keys, "deny", { remember: false, name: resolved.name ?? null });
+        onDeny = () => consent.record("local", [...keys, ...consent.appKeys({ name: resolvedApp.program })], "deny", { remember: false, name: resolved.name ?? null });
         onAllow = () => {
           consent.record("local", keys, "allow", { remember: false, name: resolved.name ?? null });
           return { ok: true, decision: "allow", app: resolved, keys, persisted: false };
@@ -993,6 +998,7 @@ async function localConsentRefusal(tool, args, computerId, session, instance, im
 
   if (args.window_id != null) {
     const owner = await consent.windowOwner(computerId, args.window_id, instance, instance?.platform ?? process.platform);
+    if (owner === null && args.app_ref != null) return { code: "window_not_found", message: `window_id ${args.window_id} is not an open window, so the app that owns it cannot be checked. Call list_windows and use a window_id from it.` };
     if (owner) {
       const verdict = await decisionForLocalRef(instance, computerId, { name: owner.name, pid: owner.pid }, cachedApps);
       if (refBlocked(verdict)) return blockedRefusal(verdict);

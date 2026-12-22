@@ -774,7 +774,7 @@ $arr = @([System.Windows.Forms.Screen]::AllScreens | ForEach-Object { [pscustomo
       const owner = await agentCall("identify_app", query, { timeoutMs: 10_000 });
       return owner?.found === true ? owner : null;
     },
-    identify_app: async (app_ref) => useNativeAgent ? agentCall("identify_app", { app_ref }, { timeoutMs: 10_000 }) : null,
+    identify_app: async (app_ref, { titled = false } = {}) => useNativeAgent ? agentCall("identify_app", { app_ref, ...(titled ? { titled } : {}) }, { timeoutMs: 10_000 }) : null,
     list_apps: async (args = {}) => {
       if (useNativeAgent) {
         const installed = args.installed === true;

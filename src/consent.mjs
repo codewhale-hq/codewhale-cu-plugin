@@ -141,7 +141,7 @@ export function titleDenied(computerId, app) {
 
 export async function programBehindTitle(ref, backend) {
   if (ref?.pid != null || typeof backend?.identify_app !== "function") return null;
-  const app = await backend.identify_app(ref).catch(() => null);
+  const app = await backend.identify_app(ref, { titled: true });
   return app?.only_a_title === true && typeof app.program === "string" && app.program ? app.program : null;
 }
 

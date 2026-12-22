@@ -228,6 +228,30 @@ $w.Add_ContentRendered({ [IO.File]::AppendAllText($env:CU_SHOP_LOG, 'ready;') })
     await assert.rejects(backend.get_app_state(root), { code: "element_stale" });
   });
 
+  await t.test("a second window is looked into by its own parts, a tool window counts by its title, and a button that goes away keeps its receipt", async () => {
+    await backend.invoke_menu({ path: ["File", "Open extras"], app_ref: app.app_ref });
+    await app.saw("extras open");
+    const { windows } = await backend.list_windows({});
+    const second = windows.find((w) => w.title === `${app.title} second`);
+    const state = await backend.get_app_state({ app_ref: { pid: app.pid }, window_id: second.window_id, detail: "full" });
+    const vanish = state.elements.find((e) => e.label === "Vanish");
+    const root = { app_ref: { pid: app.pid }, root_path: vanish.path, root_window_runtime_id: vanish.window_runtime_id };
+    const part = await backend.get_app_state(root);
+    assert.deepEqual(part.elements.map((e) => e.label), ["Vanish"]);
+    assert.equal(part.window_id, second.window_id);
+    const palette = await backend.identify_app({ name: `${app.title} palette` }, { titled: true });
+    assert.equal(palette.only_a_title, true);
+    assert.equal(palette.program, "powershell");
+    assert.ok((await backend.identify_app({ pid: app.pid })).titles.includes(`${app.title} palette`));
+    const pressed = await backend.left_click({ target: { type: "coordinate", x: vanish.position.x + 20, y: vanish.position.y + 10 } });
+    assert.equal(pressed.action_sent, true);
+    await app.saw("vanished");
+    assert.equal(pressed.pressed?.label, "Vanish", JSON.stringify(pressed));
+    await backend.invoke_menu({ path: ["File", "Close extras"], app_ref: app.app_ref });
+    await app.saw("extras closed");
+    await assert.rejects(backend.get_app_state(root), { code: "element_stale" });
+  });
+
   await t.test("cancelling an action stuck in one app frees the others within a second or so", async () => {
     const target = await look("Slow", "Edit");
     const stop = new AbortController();
@@ -248,10 +272,11 @@ $w.Add_ContentRendered({ [IO.File]::AppendAllText($env:CU_SHOP_LOG, 'ready;') })
   await t.test("one name for an app leads to all of its names", async () => {
     const identity = await backend.identify_app({ name: app.title });
     assert.equal(identity.pid, app.pid);
-    assert.equal(identity.only_a_title, true);
-    assert.equal(identity.program, "powershell");
+    const titled = await backend.identify_app({ name: app.title }, { titled: true });
+    assert.equal(titled.only_a_title, true);
+    assert.equal(titled.program, "powershell");
     assert.ok((await backend.identify_app({ pid: app.pid })).titles.includes(app.title));
-    assert.equal((await backend.identify_app({ name: "powershell" })).only_a_title, false);
+    assert.equal((await backend.identify_app({ name: "powershell" }, { titled: true })).only_a_title, false);
     assert.ok(identity.aliases.includes("powershell") && identity.aliases.some((alias) => /^Windows PowerShell/.test(alias)), JSON.stringify(identity));
   });
 

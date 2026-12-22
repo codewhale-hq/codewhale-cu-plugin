@@ -32,6 +32,20 @@ public class WindowsControlsFixture : Form {
     MenuItem locked = new MenuItem("&Locked", delegate { Write("menu locked"); });
     locked.Enabled = false;
     file.MenuItems.Add(locked);
+    Form second = null;
+    Form palette = null;
+    file.MenuItems.Add(new MenuItem("Open &extras", delegate {
+      second = new Form { Text = title + " second", StartPosition = FormStartPosition.Manual, Location = new Point(left + 40, 560), ClientSize = new Size(300, 90), TopMost = topmost };
+      Button vanish = new Button { Text = "Vanish", Left = 10, Top = 20, Width = 90 };
+      vanish.Click += delegate { second.Controls.Remove(vanish); vanish.Dispose(); Write("vanished"); };
+      second.Controls.Add(vanish);
+      palette = new Form { Text = title + " palette", StartPosition = FormStartPosition.Manual, Location = new Point(left + 360, 560), ClientSize = new Size(160, 90), FormBorderStyle = FormBorderStyle.FixedToolWindow, ShowInTaskbar = false };
+      second.Show();
+      palette.Show();
+      Activate();
+      Write("extras open");
+    }));
+    file.MenuItems.Add(new MenuItem("&Close extras", delegate { second.Close(); palette.Close(); Write("extras closed"); }));
     bar.MenuItems.Add(file);
     Menu = bar;
 
