@@ -21,7 +21,7 @@ Windows, checked in Calculator, Notepad, File Explorer, Settings, Paint, Chrome,
 - **A paused or stopped session says so:** Clicking a control while paused reported that the control was out of date. It now reports `control_paused` or `control_stopped`. On Windows the message points to the notification area.
 - **Tests no longer touch the person's computer:** `npm test` could delete old captures from the real Computer Use folder and, on Windows, sent one real click near the top left of the screen. It now uses its own temporary folder and a stand-in desktop.
 
-macOS, checked with a simulated Mac app on Windows, not on a real Mac:
+macOS, checked with a simulated Mac app and a test build of the real Mac app on macOS 27.3 (not the signed release):
 
 - **A blocked app stays blocked on a Mac:** An app blocked before the Computer Use app was running, or before it restarted, could be read and captured again with no warning. The connection now sends its blocks again before it asks for anything else. This also covers blocks made while Computer Use is stopped or has quit, and blocks the Mac app could not save.
 - **Removing app restrictions in the Mac app is final:** Blocks from before the removal are not sent again by a connected session, or once the Mac app has saved them. Removal now also works when the connection had done nothing but block an app.

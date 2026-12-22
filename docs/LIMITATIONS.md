@@ -66,7 +66,7 @@ ends. A block that was never saved is sent again if the restrictions are removed
 while its session is not connected. A saved block can also come back after its
 removal if the session was not connected at the time and the app then starts
 while the Keychain cannot be read. In both cases the restriction can be removed
-again. This was tested with a simulated Mac app, not on a real Mac.
+again. The rest was checked with a real Mac app; those two cases were not.
 
 **Known gap on macOS:** a block made with `remember` while the Computer Use app
 is not running is not passed on if that session ends before the app starts.

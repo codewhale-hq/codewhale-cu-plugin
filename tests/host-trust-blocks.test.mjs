@@ -18,7 +18,7 @@ const publicKey = appHostPublicKey();
 function setup(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-host-blocks-"));
   const env = { ...process.env, CODEWHALE_CU_STATE_DIR: path.join(dir, "state"), CODEWHALE_CU_RECORDINGS_DIR: path.join(dir, "rec"), CODEWHALE_CU_APP: "", CODEWHALE_CU_APP_WARM: "off",
-    CODEWHALE_CU_APPROVAL: "standard", CODEWHALE_CU_TEST_BACKEND: BACKEND, FAKE_BACKEND_PLATFORM: "darwin", FAKE_BACKEND_CALLS: path.join(dir, "calls.jsonl"), FAKE_BACKEND_CONTROL: path.join(dir, "control.json") };
+    CODEWHALE_CU_APPROVAL: "standard", CODEWHALE_CU_TEST_BACKEND: BACKEND, FAKE_BACKEND_PLATFORM: "darwin", CU_SELECTOR_PLATFORM: "darwin", FAKE_BACKEND_CALLS: path.join(dir, "calls.jsonl"), FAKE_BACKEND_CONTROL: path.join(dir, "control.json") };
   delete env.CODEWHALE_CU_APP_SOCKET;
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
   return env;
