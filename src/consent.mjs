@@ -132,6 +132,15 @@ export async function blockedIdentity(computerId, ref, backend) {
   return app && decisionFor(computerId, identityKeys(app)).state === "denied" ? { name: app.name ?? null, pid: app.pid ?? null, bundle_id: app.bundle_id ?? null } : null;
 }
 
+export async function windowOwner(computerId, windowId, backend, platform = process.platform) {
+  if (platform !== "win32" || !backend || (approvalMode() !== "strict" && !anyDenied(computerId))) return undefined;
+  if (typeof backend.identify_window !== "function") {
+    throw Object.assign(new Error("the app that owns this window could not be identified, so it cannot be checked against blocked apps"), { code: "consent_identity_ambiguous" });
+  }
+  const owner = await backend.identify_window(windowId == null ? { front: true } : { window_id: windowId });
+  return owner ? { name: owner.name ?? null, pid: owner.pid ?? null, bundle_id: owner.bundle_id ?? null, ...(owner.window_id != null ? { window_id: owner.window_id } : {}) } : null;
+}
+
 /** Split a caller-supplied app string into identity keys. */
 export function parseAppArg({ app, name, bundle_id, pid } = {}) {
   const ref = {};

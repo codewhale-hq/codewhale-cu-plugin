@@ -37,8 +37,9 @@ Dock does not inherit a shell's environment. **That file is not tamper-resistant
 any program running as the same user can edit or delete it, so strict mode
 restores the questions asked of honest clients and does not protect the Mac from
 a hostile local program. A switch only the person can flip (a helper Settings
-control stored in Keychain behind Touch ID) is not built. Strict is the only
-behavior on Windows, Linux, HarmonyOS and non-local computers.
+control stored in Keychain behind Touch ID) is not built. Windows uses the
+same setting. Strict is the only behavior on Linux, HarmonyOS and non-local
+computers.
 
 ## Native macOS installation trust, strict approval (since 0.13.0)
 
@@ -336,8 +337,8 @@ family table below.
 ## Version 0.3.0 presentation and controls
 
 The menu-bar setup panel, practice check and verified updater are macOS
-features. The Linux source candidate has a GTK approval and Pause/Stop window;
-The Windows preview has a tray icon with Pause, Resume and Stop. No signed
+features. The Linux source candidate has a GTK approval and Pause/Stop window,
+and the Windows preview has a tray icon with Pause, Resume and Stop. No signed
 installer qualification is claimed for those platforms. The self-contained
 macOS bundle requires macOS 13.5+ (its pinned Node runtime minimum).
 

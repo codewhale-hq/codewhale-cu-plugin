@@ -769,6 +769,11 @@ $arr = @([System.Windows.Forms.Screen]::AllScreens | ForEach-Object { [pscustomo
       activeDisplay = index;
       return { activeDisplay };
     },
+    async identify_window(query) {
+      if (!useNativeAgent) throw Object.assign(new ExecError("the app that owns this window could not be identified, so it cannot be checked against blocked apps"), { code: "consent_identity_ambiguous" });
+      const owner = await agentCall("identify_app", query, { timeoutMs: 10_000 });
+      return owner?.found === true ? owner : null;
+    },
     identify_app: async (app_ref) => useNativeAgent ? agentCall("identify_app", { app_ref }, { timeoutMs: 10_000 }) : null,
     list_apps: async (args = {}) => {
       if (useNativeAgent) {
@@ -852,7 +857,7 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
           ...(Number.isInteger(pid) && pid > 0 ? { pid } : {}),
           ...(urlArg != null ? { url: urlArg } : {}),
           activate: activate === true,
-        }, { timeoutMs: 20_000 });
+        }, { timeoutMs: 20_000, input: true });
         if (Number.isInteger(res?.prior_hwnd) && res.prior_hwnd > 0) priorHwnd = res.prior_hwnd;
         const resolved = res?.resolved ?? null;
         const firstWindow = res?.first_window ?? null;

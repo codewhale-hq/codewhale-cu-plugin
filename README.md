@@ -93,8 +93,8 @@ until revoked…**, confirmed with Touch ID or your Mac password), and unapprove
 apps refuse `consent_required`. That file is the switch both the helper app and
 the MCP server read; `CODEWHALE_CU_APPROVAL=strict` also tightens whichever
 process it reaches, but a helper opened from the Dock or by `open` never sees
-your shell's environment. Strict is the only behavior on Windows, Linux and
-non-local computers, and a file that cannot be parsed selects strict. The file
+your shell's environment. Windows uses the same
+setting. Strict is the only behavior on Linux and non-local computers, and a file that cannot be parsed selects strict. The file
 is an ordinary preference: any program running as you can rewrite it, so strict
 restores the questions, not protection from a hostile local program.
 

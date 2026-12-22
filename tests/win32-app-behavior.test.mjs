@@ -15,7 +15,7 @@ import { recoveryHint } from "../src/recovery-hints.mjs";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const box = (x, y, w = 80, h = 30) => ({ position: { x, y }, size: { w, h } });
 
-async function server(t, { backend = "fake-backend.mjs", elements } = {}) {
+async function server(t, { backend = "fake-backend.mjs", elements, env = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-win-behavior-"));
   const calls = path.join(dir, "calls.jsonl");
   const control = path.join(dir, "control.json");
@@ -23,7 +23,7 @@ async function server(t, { backend = "fake-backend.mjs", elements } = {}) {
   const child = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
     stdio: ["pipe", "pipe", "ignore"],
     env: { ...process.env, CODEWHALE_CU_APP: "off", CODEWHALE_CU_APPROVAL: "standard", CODEWHALE_CU_STATE_DIR: path.join(dir, "state"), CODEWHALE_CU_RECORDINGS_DIR: path.join(dir, "rec"),
-      CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", backend), FAKE_BACKEND_CALLS: calls, FAKE_BACKEND_CONTROL: control, FAKE_BACKEND_PLATFORM: "win32" },
+      CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", backend), FAKE_BACKEND_CALLS: calls, FAKE_BACKEND_CONTROL: control, FAKE_BACKEND_PLATFORM: "win32", ...env },
   });
   const exited = new Promise((resolve) => child.once("exit", resolve));
   t.after(async () => { child.kill(); await exited; fs.rmSync(dir, { recursive: true, force: true }); });
@@ -134,6 +134,7 @@ test("hints never suggest repeating input that may have been sent, or working ar
   assert.equal(recoveryHint("elevated_window", {}).next_call, undefined);
   assert.equal(recoveryHint("input_interrupted", {}).next_call, undefined);
   assert.match(recoveryHint("input_interrupted", {}).hint, /do not send it all again/);
+  assert.match(recoveryHint("not_a_text_field", {}).hint, /text field/);
 });
 
 test("a window with many controls is listed whole, or as many rows as fit, without internal ids", { timeout: 30_000 }, async (t) => {
@@ -148,4 +149,48 @@ test("a window with many controls is listed whole, or as many rows as fit, witho
   assert.equal(big.truncated, true);
   assert.ok(big.elements.length > 45, `only ${big.elements.length} rows`);
   assert.equal(big.next_offset, big.elements.length);
+});
+
+test("a blocked app is not read or captured through its window, by being in front, or behind another app's name", { timeout: 30_000 }, async (t) => {
+  const s = await server(t, { backend: "many-names-backend.mjs" });
+  assert.equal((await s.tool("get_app_state", { window_id: 777777 })).ok, true, "nothing is blocked yet");
+  const before = s.sent("get_app_state").length;
+  assert.equal((await s.tool("consent", { action: "deny", app: "Calculator" })).ok, true);
+  for (const [tool, args] of [
+    ["get_app_state", {}],
+    ["get_app_state", { window_id: 777777 }],
+    ["get_app_state", { window_id: 3 }],
+    ["get_app_state", { app_ref: { name: "Notes" }, window_id: 777777 }],
+    ["screenshot", { window_id: 777777 }],
+    ["screenshot", { app_ref: { name: "Notes" }, window_id: 777777 }],
+  ]) assert.equal((await s.tool(tool, args)).error?.code, "app_denied", `${tool} ${JSON.stringify(args)}`);
+  if (["win32", "darwin"].includes(process.platform)) assert.equal((await s.tool("screenshot", {})).error?.code, "app_denied", "whole screen with the blocked app in front");
+  assert.equal(s.sent("get_app_state").length, before);
+  assert.equal(s.sent("screenshot").length, 0);
+  assert.equal((await s.tool("get_app_state", { app_ref: { name: "Notes" }, window_id: 888888 })).ok, true);
+});
+
+test("with an app blocked, a window whose owner cannot be told is refused, not read", { timeout: 30_000 }, async (t) => {
+  for (const [options, code] of [
+    [{ backend: "many-names-backend.mjs", env: { FAKE_NOTHING_IN_FRONT: "1" } }, "app_not_identified"],
+    [{}, "consent_identity_ambiguous"],
+  ]) {
+    const s = await server(t, options);
+    assert.equal((await s.tool("consent", { action: "deny", app: "Calculator" })).ok, true);
+    for (const args of [{}, { window_id: 3 }]) assert.equal((await s.tool("get_app_state", args)).error?.code, code, JSON.stringify(args));
+    assert.equal(s.sent("get_app_state").length, 0);
+  }
+});
+
+test("a purchase control is not pressed as a menu's first level or by typing a space at it", { timeout: 30_000, skip: process.platform !== "win32" }, async (t) => {
+  const elements = [
+    { index: 0, path: [0], windowIndex: 0, role: "Window", label: "Shop", ...box(0, 0, 800, 600) },
+    { index: 1, path: [0, 0], windowIndex: 0, role: "Button", label: "Buy now", ...box(20, 20) },
+  ];
+  const s = await server(t, { elements });
+  await s.tool("open_application", { name: "Shop" });
+  const seen = await s.tool("get_app_state", { app_ref: { name: "Shop" } });
+  assert.equal((await s.tool("invoke_menu", { path: ["Buy now", "anything"] })).error?.code, "confirmation_required");
+  assert.equal((await s.tool("type", { text: " ", target: { type: "element", index: 1, state_id: seen.state_id } })).error?.code, "confirmation_required");
+  assert.equal(s.sent("invoke_menu").length + s.sent("type").length, 0);
 });

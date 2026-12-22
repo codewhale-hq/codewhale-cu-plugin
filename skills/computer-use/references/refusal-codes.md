@@ -38,6 +38,7 @@ stop; never change targets or routes to bypass it.
 | `background_focus_required` | strict approval mode, or a held chord / web value replacement, would need keyboard focus | use element targets; select the app with activate:true when the task needs focus |
 | `app_upgrade_required` | the running helper predates the brief focus lease | update and restart the Codewhale Computer Use app, or use an accessibility action |
 | `window_minimized` | the last raster shows a minimized window, which has no place on screen | act by element ref or key; ask the person to restore it for pixel input |
+| `not_a_text_field` | Windows: a button or similar control has keyboard focus, and typing a space would press it; nothing was typed | click a text field or pass its element as `target`; press the button with its own call |
 | `point_covered` | Windows: another window stays on top of this point even with the app in front; nothing was sent | act by element ref, or ask the person to move that window |
 | `point_off_window` | Windows: the point is outside the app's window; nothing was sent | take a fresh screenshot and use its pixels |
 | `app_not_responding` | Windows: the app is frozen | other apps still work; observe it again later. If the receipt says input may have been sent, observe before retrying |

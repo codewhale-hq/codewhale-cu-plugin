@@ -1348,6 +1348,26 @@ async function consentCheck(computer, name, args, backend = null) {
       }
     }
   }
+  let pinnedWindow = null;
+  if (name !== "open_application" && name !== "kill_app" && name !== "app_script") {
+    const unnamed = !refs.length && IMPLICIT_FRONTMOST_TOOLS.has(name) && !(name === "find_elements" && args.state_id != null);
+    if (args.window_id != null || unnamed) {
+      const platform = backend?.platform ?? computer.platform ?? process.platform;
+      let owner = await consent.windowOwner(computer.id, args.window_id, backend, platform);
+      if (owner === null && unnamed) {
+        if (args.window_id != null) owner = await consent.windowOwner(computer.id, null, backend, platform);
+        if (owner === null) {
+          throw new ServerError(unnamedAppCode(),
+            "No application is named, bound or identifiably frontmost, and Computer Use does not act on an unnamed app. Pass app_ref (name or pid), or open_application first.");
+        }
+      }
+      if (owner) {
+        const { window_id: ownerWindow, ...ref } = owner;
+        refs.push(ref);
+        if (unnamed && name === "get_app_state" && ownerWindow != null) pinnedWindow = ownerWindow;
+      }
+    }
+  }
   const wholeScreen = args.app_ref == null && (
     (name === "screenshot" && (!refs.length || args.display != null || args.region != null))
     || (name === "get_app_state" && args.include_screenshot === true && !refs.length)
@@ -1357,7 +1377,7 @@ async function consentCheck(computer, name, args, backend = null) {
     throw new ServerError("consent_required",
       `No application on this computer has the user's approval yet, and a whole-screen capture shows every app on it. Ask the user which application to work in, then record their answer with consent {action:"allow", app:"<name>"}; or capture one app with app_ref.`);
   }
-  if (wholeScreen && (computer.platform ?? process.platform) === "darwin") {
+  if (wholeScreen && ["darwin", "win32"].includes(computer.platform ?? process.platform)) {
     const front = await frontmostApp(computer);
     if (front) {
       const { verdict, ref: known } = await consentForRef(computer, front, backend);
@@ -1402,7 +1422,7 @@ async function consentCheck(computer, name, args, backend = null) {
         { scope: "app" });
     }
   }
-  return grant || implicit ? { ...(grant ? { grant } : {}), ...(implicit ? { implicit } : {}) } : null;
+  return grant || implicit || pinnedWindow ? { ...(grant ? { grant } : {}), ...(implicit ? { implicit } : {}), ...(pinnedWindow ? { pinnedWindow } : {}) } : null;
 }
 
 // ---------- input ownership ----------
@@ -1511,7 +1531,8 @@ function controlAt(point, state) {
 function activatedControl(computer, name, args) {
   if (name === "invoke_menu") {
     const pathItems = Array.isArray(args.path) ? args.path.map(String) : [];
-    return pathItems.length ? { label: pathItems.join(" > "), last: pathItems.at(-1), app: boundApps.get(computer.id) ?? null } : null;
+    const opensFirst = (computer.platform ?? process.platform) === "win32" ? pathItems.find((item) => IRREVERSIBLE_LABEL.test(item)) : undefined;
+    return pathItems.length ? { label: pathItems.join(" > "), last: opensFirst ?? pathItems.at(-1), app: boundApps.get(computer.id) ?? null } : null;
   }
   const target = args.target;
   if (target?.type === "element") {
@@ -2032,7 +2053,8 @@ async function callTool(params, bindWhen = null) {
       }
     }
     if (gateResult?.implicit) args = { ...args, app_ref: gateResult.implicit };
-    confirmationCheck(computer, name, args, undefined, CONFIRM_TOOLS.has(name) || (name === "type" && args.target?.type === "element" && (args.press_enter === true || /[\r\n]/.test(String(args.text ?? "")))));
+    if (gateResult?.pinnedWindow) args = { ...args, window_id: gateResult.pinnedWindow };
+    confirmationCheck(computer, name, args, undefined, CONFIRM_TOOLS.has(name) || (name === "type" && args.target?.type === "element" && (args.press_enter === true || ((computer.platform ?? process.platform) === "win32" ? /[\r\n ]/ : /[\r\n]/).test(String(args.text ?? "")))));
     if (name === "run_actions") {
       return await runActions(computer, args, switched);
     }

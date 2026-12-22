@@ -990,6 +990,14 @@ async function localConsentRefusal(tool, args, computerId, session, instance, im
     if (refBlocked(verdict)) return blockedRefusal(verdict);
   }
 
+  if (args.window_id != null) {
+    const owner = await consent.windowOwner(computerId, args.window_id, instance, instance?.platform ?? process.platform);
+    if (owner) {
+      const verdict = await decisionForLocalRef(instance, computerId, { name: owner.name, pid: owner.pid }, cachedApps);
+      if (refBlocked(verdict)) return blockedRefusal(verdict);
+    }
+  }
+
   const wholeScreen = args.app_ref == null && (
     (tool === "screenshot" && (!explicitRefs.length && !(session.targetRef ?? session.target) || args.display != null || args.region != null))
     || (tool === "zoom" && !explicitRefs.length && !(session.targetRef ?? session.target))

@@ -68,6 +68,21 @@ test("Windows desktop actions: text, menus, lists, pointer, minimized, covered a
     await app.saw("pressed");
   });
 
+  await t.test("typed text and menu paths never press a button, and a window belongs to its own app", async () => {
+    const count = () => app.lines().filter((line) => line === "pressed").length;
+    const presses = count();
+    await backend.focus({ target: await look("Press me") });
+    await assert.rejects(backend.type({ text: " " }), (error) => error.code === "not_a_text_field" && error.inputMayHaveBeenSent !== true);
+    await assert.rejects(backend.type({ text: "two words", target: await look("Press me") }), { code: "not_a_text_field" });
+    await assert.rejects(backend.invoke_menu({ path: ["Press me", "anything"] }), { code: "menu_item_not_found" });
+    await wait(300);
+    assert.equal(count(), presses);
+    const theirs = (await backend.list_windows({})).windows.find((w) => w.title === other.title);
+    assert.equal((await backend.identify_window({ window_id: theirs.window_id })).pid, other.pid);
+    const shot = await backend.get_app_state({ app_ref: app.app_ref, window_id: theirs.window_id });
+    assert.notEqual(shot.pid, other.pid);
+  });
+
   await t.test("text reaches the field with accents, emoji and new lines, and replacing keeps nothing behind", async () => {
     const text = "Dear Zoë,\nnaïve “quotes” 😀\nEnd";
     assert.equal((await backend.type({ target: await look("Body"), text })).verified, true);

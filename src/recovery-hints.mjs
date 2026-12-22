@@ -184,6 +184,12 @@ export function recoveryHint(code, context = {}) {
         next_call: { tool: "computer", arguments: { action: "list" } },
       };
       break;
+    case "not_a_text_field":
+      entry = {
+        hint: "Click a text field or pass its element as target, then type again. To press the focused control, click it instead.",
+        next_call: observeCall(appRef),
+      };
+      break;
     case "point_covered":
       entry = {
         hint: "Another window stays on top of this point: act on the control by element ref instead of by coordinate.",

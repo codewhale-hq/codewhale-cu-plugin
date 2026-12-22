@@ -104,6 +104,14 @@ namespace CodewhaleComputerUse {
     [DllImport("user32.dll")]
     public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
+    private static extern bool ReadSystemSetting(uint action, uint param, out uint value, uint flags);
+
+    public static bool WheelFollowsPointer() {
+      uint routing;
+      return !ReadSystemSetting(0x201C, 0, out routing, 0) || routing == 2;
+    }
+
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
 
@@ -560,6 +568,7 @@ namespace CodewhaleComputerUse {
     public volatile int CharsSent;
     public System.Threading.Timer Watchdog;
     public Func<object> Partial;
+    public volatile ForegroundLease Lease;
     public SemaphoreSlim Lane;
     private int replied;
     private int laneHeld;
@@ -602,7 +611,8 @@ namespace CodewhaleComputerUse {
     private Win32Native.POINT cursorBefore;
     private Win32Native.POINT cursorLeft;
     private bool cursorMoved;
-    private bool released;
+    private int released;
+    private volatile bool abandoned;
     public bool Taken;
     public bool Restored;
     public bool PointerRestored;
@@ -627,6 +637,7 @@ namespace CodewhaleComputerUse {
       lease.prior = Win32Native.GetForegroundWindow();
       lease.above = target == IntPtr.Zero ? IntPtr.Zero : Win32Native.GetWindow(target, Win32Native.GW_HWNDPREV);
       lease.AdoptParked();
+      Program.NoteLease(lease);
       return lease;
     }
 
@@ -636,8 +647,14 @@ namespace CodewhaleComputerUse {
       IntPtr wanted = WindowIdentity.ActiveWindowOf(target);
       IntPtr front = Win32Native.GetForegroundWindow();
       if (front == wanted || (WindowIdentity.BelongsTo(front, target) && WindowIdentity.IsPopupOf(front, target))) return lease;
+      Program.CheckLive();
       lease.Taken = true;
-      if (!WindowIdentity.BringToFront(wanted)) {
+      bool shown = WindowIdentity.BringToFront(wanted);
+      if (lease.abandoned) {
+        lease.GiveBack();
+        Program.CheckLive();
+      }
+      if (!shown) {
         lease.Release();
         throw new AgentException("foreground_refused", "Windows did not let this app come to the front, so no input was sent.");
       }
@@ -666,14 +683,28 @@ namespace CodewhaleComputerUse {
 
     public void SettleFocus() {
       for (int i = 0; i < 6; i++) {
-        if (WindowIdentity.BelongsTo(Win32Native.GetForegroundWindow(), target) && !WindowIdentity.BelongsTo(prior, target)) { Taken = true; return; }
+        IntPtr front = Win32Native.GetForegroundWindow();
+        if (front != prior && WindowIdentity.BelongsTo(front, target) && !WindowIdentity.IsPopupOf(prior, target)) { Taken = true; return; }
         Thread.Sleep(20);
       }
     }
 
+    private void GiveBack() {
+      if (!restore || target == IntPtr.Zero || prior == IntPtr.Zero || !Win32Native.IsWindow(prior) || WindowIdentity.IsPopupOf(prior, target)) return;
+      IntPtr front = Win32Native.GetForegroundWindow();
+      if (front != prior && WindowIdentity.BelongsTo(front, target)) Restored = WindowIdentity.BringToFront(prior);
+    }
+
+    public void Abandon() {
+      abandoned = true;
+      if (Interlocked.Exchange(ref released, 1) == 1) return;
+      Win32Native.POINT now;
+      if (cursorMoved && restore && Win32Native.GetCursorPos(out now) && now.X == cursorLeft.X && now.Y == cursorLeft.Y) PointerRestored = Win32Native.SetCursorPos(cursorBefore.X, cursorBefore.Y);
+      GiveBack();
+    }
+
     public void Release() {
-      if (released) return;
-      released = true;
+      if (Interlocked.Exchange(ref released, 1) == 1) return;
       if (cursorMoved && restore) {
         Win32Native.POINT now;
         if (Win32Native.GetCursorPos(out now) && now.X == cursorLeft.X && now.Y == cursorLeft.Y) {
@@ -682,8 +713,8 @@ namespace CodewhaleComputerUse {
       }
       if (!restore || target == IntPtr.Zero || prior == IntPtr.Zero || !Win32Native.IsWindow(prior)) return;
       IntPtr front = Win32Native.GetForegroundWindow();
-      if (WindowIdentity.BelongsTo(prior, target)) return;
-      if (!WindowIdentity.BelongsTo(front, target)) {
+      if (WindowIdentity.IsPopupOf(prior, target)) return;
+      if (front == prior || !WindowIdentity.BelongsTo(front, target)) {
         Restored = front == prior;
         return;
       }
@@ -1062,6 +1093,12 @@ namespace CodewhaleComputerUse {
         foreach (RequestContext ctx in ActiveRequests.Values) ctx.Cancelled = true;
       }
       Win32Native.ReleaseEverythingHeld();
+      lock (ActiveRequests) {
+        foreach (RequestContext ctx in ActiveRequests.Values) {
+          ForegroundLease lease = ctx.Lease;
+          try { if (lease != null) lease.Abandon(); } catch { }
+        }
+      }
       ForegroundLease.ReturnParked();
       return 0;
     }
@@ -1085,7 +1122,7 @@ namespace CodewhaleComputerUse {
         }
       });
       worker.IsBackground = true;
-      worker.SetApartmentState(tool == "read_clipboard" || tool == "write_clipboard" || tool == "list_apps" || tool == "open_application" ? ApartmentState.STA : ApartmentState.MTA);
+      worker.SetApartmentState(tool == "read_clipboard" || tool == "write_clipboard" || tool == "list_apps" || tool == "identify_app" || tool == "open_application" ? ApartmentState.STA : ApartmentState.MTA);
       ctx.Watchdog = new System.Threading.Timer(delegate(object state) { ExpireRequest(ctx); }, null, Math.Max(250, timeoutMs), Timeout.Infinite);
       worker.Start();
     }
@@ -1098,14 +1135,19 @@ namespace CodewhaleComputerUse {
       }
       if (!ctx.ClaimReply()) return;
       ctx.Cancelled = true;
+      Thread.MemoryBarrier();
+      bool mayHaveActed = ctx.InputStarted;
+      try { Win32Native.SetThreadDpiAwarenessContext(Win32Native.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); } catch { }
+      ForegroundLease lease = ctx.Lease;
+      try { if (lease != null && lease != HeldLease) lease.Abandon(); } catch { }
       ctx.ReleaseLane();
       if (partial != null) {
         WriteReply(ctx.Id, true, partial, null, null, false);
         return;
       }
-      WriteReply(ctx.Id, false, null, "app_not_responding", ctx.InputStarted
+      WriteReply(ctx.Id, false, null, "app_not_responding", mayHaveActed
         ? "The app did not finish handling this in time. It may still take effect; observe before anything else and do not repeat it."
-        : "The app did not answer in time. Nothing was sent to it; other apps still work.", ctx.InputStarted);
+        : "The app did not answer in time. Nothing was sent to it; other apps still work.", mayHaveActed);
     }
 
     private static void RunRequest(RequestContext ctx) {
@@ -1149,13 +1191,24 @@ namespace CodewhaleComputerUse {
       }
     }
 
-    private static void CheckLive() {
+    internal static void NoteLease(ForegroundLease lease) {
+      if (Current != null) Current.Lease = lease;
+    }
+
+    internal static void CheckLive() {
       if (Current != null && Current.Cancelled) throw new AgentException("cancelled", "computer request cancelled");
     }
 
     private static void BeginInput() {
-      CheckLive();
       if (Current != null) Current.InputStarted = true;
+      Thread.MemoryBarrier();
+      CheckLive();
+    }
+
+    private static void Aim(ForegroundLease lease, int x, int y, IntPtr hwnd) {
+      AssertPointReaches(x, y, hwnd);
+      Win32Native.POINT now;
+      if (!Win32Native.GetCursorPos(out now) || now.X != x || now.Y != y) MovePointer(lease, x, y);
     }
 
     private static void Pause(int ms) {
@@ -1376,7 +1429,7 @@ namespace CodewhaleComputerUse {
     }
 
     private static void WaitForPersonKeys() {
-      int[] keys = new int[] { 0x10, 0x11, 0x12, 0x5B, 0x5C };
+      int[] keys = HeldLease != null ? new int[] { 0x10, 0x11, 0x12, 0x5B, 0x5C } : new int[] { 0x10, 0x11, 0x12, 0x5B, 0x5C, 0x01, 0x02, 0x04 };
       for (int i = 0; i < 60; i++) {
         bool down = false;
         for (int k = 0; k < keys.Length; k++) {
@@ -1385,7 +1438,7 @@ namespace CodewhaleComputerUse {
         if (!down) return;
         Pause(25);
       }
-      throw new AgentException("input_busy", "A Shift, Ctrl, Alt or Windows key is being held down on the keyboard, so nothing was typed. Try again when it is released.");
+      throw new AgentException("input_busy", "A Shift, Ctrl, Alt or Windows key or a mouse button is being held down, so nothing was sent. Try again when it is released.");
     }
 
     private static AutomationElement DescendTo(AutomationElement root, int x, int y) {
@@ -1459,6 +1512,7 @@ namespace CodewhaleComputerUse {
           if (before.Contains(h)) continue;
           Win32Native.RECT r;
           IntPtr hwnd = new IntPtr(h);
+          if ((Win32Native.GetWindowLong(hwnd, Win32Native.GWL_EXSTYLE) & 0x20) != 0 || Win32Native.ClassOf(hwnd) == "tooltips_class32") continue;
           if (!Win32Native.GetWindowRect(hwnd, out r) || r.Right - r.Left < 24 || r.Bottom - r.Top < 12) continue;
           return "window_opened";
         }
@@ -1885,8 +1939,50 @@ namespace CodewhaleComputerUse {
       return names;
     }
 
+    private static List<string> LaunchNames(string asked) {
+      List<string> names = new List<string>();
+      if (asked.IndexOfAny(Path.GetInvalidFileNameChars()) < 0) {
+        string file = asked.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? asked : asked + ".exe";
+        string path = null;
+        foreach (Microsoft.Win32.RegistryKey hive in new Microsoft.Win32.RegistryKey[] { Microsoft.Win32.Registry.CurrentUser, Microsoft.Win32.Registry.LocalMachine }) {
+          if (path != null) break;
+          try {
+            using (Microsoft.Win32.RegistryKey key = hive.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + file)) {
+              if (key != null) path = (key.GetValue("") as string ?? "").Trim('"');
+            }
+          } catch { }
+        }
+        foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';')) {
+          if (!String.IsNullOrEmpty(path)) break;
+          try { if (dir.Length > 0 && File.Exists(Path.Combine(dir, file))) path = Path.Combine(dir, file); } catch { }
+        }
+        if (!String.IsNullOrEmpty(path)) {
+          try { names.Add(Path.GetFileNameWithoutExtension(path)); } catch { }
+          try { names.Add(FileVersionInfo.GetVersionInfo(path).FileDescription); } catch { }
+        }
+      }
+      string wanted = FoldTitle(asked);
+      foreach (KeyValuePair<string, string> app in InstalledApps()) {
+        if (!String.Equals(FoldTitle(app.Key), wanted, StringComparison.Ordinal) && !String.Equals(app.Value, asked, StringComparison.OrdinalIgnoreCase)) continue;
+        names.Add(app.Key);
+        if (app.Value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) names.Add(app.Value.Substring(app.Value.LastIndexOf('\\') + 1));
+      }
+      return names;
+    }
+
     private static Dictionary<string, object> HandleIdentifyApp(Dictionary<string, object> args) {
       Dictionary<string, object> appRef = GetDict(args, "app_ref");
+      long? windowId = GetNullableLong(args, "window_id");
+      if (windowId.HasValue || GetBool(args, "front", false)) {
+        IntPtr asWindow = windowId.HasValue ? new IntPtr(windowId.Value) : Win32Native.GetForegroundWindow();
+        if (asWindow == IntPtr.Zero || !Win32Native.IsWindow(asWindow)) return new Dictionary<string, object> { { "found", false } };
+        IntPtr root = Win32Native.GetAncestor(asWindow, Win32Native.GA_ROOT);
+        if (root != IntPtr.Zero) asWindow = root;
+        int shownPid = Win32Native.PidOf(asWindow);
+        string shownProcess = SafeProcessName(shownPid);
+        List<string> spelled = SpellingsOf(shownPid, shownProcess, WindowIdentity.IsFrameHost(asWindow) ? Win32Native.TitleOf(asWindow) : null, null);
+        return new Dictionary<string, object> { { "found", true }, { "name", spelled.Count > 0 ? spelled[0] : shownProcess }, { "pid", shownPid }, { "window_id", asWindow.ToInt64() }, { "aliases", spelled } };
+      }
       if (appRef == null) throw new AgentException("bad_args", "identify_app needs app_ref");
       int? pid = GetNullableInt(appRef, "pid");
       string asked = GetString(appRef, "name") ?? GetString(appRef, "bundle_id");
@@ -1904,6 +2000,11 @@ namespace CodewhaleComputerUse {
       }
       string process = owner > 0 ? SafeProcessName(owner) : null;
       List<string> names = SpellingsOf(owner, process, hostedTitle, asked);
+      if (owner <= 0 && !String.IsNullOrEmpty(asked)) {
+        foreach (string launch in LaunchNames(asked)) {
+          foreach (string name in SpellingsOf(0, null, launch, null)) if (!names.Exists(delegate(string n) { return String.Equals(n, name, StringComparison.OrdinalIgnoreCase); })) names.Add(name);
+        }
+      }
       if (pid.HasValue && String.IsNullOrEmpty(asked) && IsUwpHostProcess(process)) {
         List<WindowEntry> hosted = EnumerateWindows(true);
         for (int i = 0; i < hosted.Count; i++) {
@@ -2036,7 +2137,7 @@ namespace CodewhaleComputerUse {
       if (preferredHwnd.HasValue && preferredHwnd.Value > 0) {
         for (int i = 0; i < wins.Count; i++) {
           if (wins[i].HwndId == preferredHwnd.Value) {
-            if (!pid.HasValue || wins[i].Pid == pid.Value) return wins[i];
+            if (HwndMatchesRef(wins[i].Hwnd, pid, name)) return wins[i];
           }
         }
       }
@@ -2142,18 +2243,22 @@ namespace CodewhaleComputerUse {
         psi.UseShellExecute = true;
         psi.WindowStyle = activate ? ProcessWindowStyle.Normal : ProcessWindowStyle.Minimized;
         Process started = null;
+        BeginInput();
         try {
           try {
             started = Process.Start(psi);
           } catch (Exception ex) {
             System.ComponentModel.Win32Exception failure = ex as System.ComponentModel.Win32Exception;
             string id = failure != null && (failure.NativeErrorCode == 2 || failure.NativeErrorCode == 3) ? InstalledAppId(target) : null;
+            if (Current != null) Current.InputStarted = false;
             if (id == null) throw new AgentException("app_not_found", "could not launch " + target + ": " + ex.Message);
             if (!String.IsNullOrEmpty(urlArg)) throw new AgentException("unsupported_action", target + " cannot be opened with an address. Open it first, then go there inside the app. Nothing was opened.");
             psi.FileName = "shell:AppsFolder\\" + id;
+            BeginInput();
             try {
               started = Process.Start(psi);
             } catch (Exception second) {
+              if (Current != null) Current.InputStarted = false;
               throw new AgentException("app_not_found", "could not launch " + target + ": " + second.Message);
             }
           }
@@ -3198,8 +3303,7 @@ namespace CodewhaleComputerUse {
       bool named = appRef != null && appRef.Count > 0;
       if (windowId.HasValue && windowId.Value > 65535 && Win32Native.IsWindow(new IntPtr(windowId.Value))) {
         IntPtr direct = new IntPtr(windowId.Value);
-        int? pid = named ? GetNullableInt(appRef, "pid") : null;
-        if (!named || (pid.HasValue ? Win32Native.PidOf(direct) == pid.Value : WindowAnswersTo(direct, GetString(appRef, "name") ?? GetString(appRef, "bundle_id")))) return direct;
+        if (!named || HwndMatchesRef(direct, GetNullableInt(appRef, "pid"), GetString(appRef, "name") ?? GetString(appRef, "bundle_id"))) return direct;
       }
       if (!named) {
         IntPtr front = Win32Native.GetForegroundWindow();
@@ -3280,14 +3384,17 @@ namespace CodewhaleComputerUse {
 
     private static bool WindowMatchesRef(WindowEntry win, Dictionary<string, object> appRef) {
       if (appRef == null) return true;
-      int? pid = GetNullableInt(appRef, "pid");
-      if (pid.HasValue) {
-        if (win.Pid != pid.Value) return false;
-        if (!IsUwpHostProcess(win.ProcessName)) return true;
-      }
       string name = GetString(appRef, "name");
       if (String.IsNullOrEmpty(name)) name = GetString(appRef, "bundle_id");
-      return String.IsNullOrEmpty(name) || WindowAnswersTo(win.Hwnd, name);
+      return HwndMatchesRef(win.Hwnd, GetNullableInt(appRef, "pid"), name);
+    }
+
+    private static bool HwndMatchesRef(IntPtr hwnd, int? pid, string name) {
+      if (pid.HasValue) {
+        if (Win32Native.PidOf(hwnd) != pid.Value) return false;
+        if (!WindowIdentity.IsFrameHost(hwnd)) return true;
+      }
+      return String.IsNullOrEmpty(name) || WindowAnswersTo(hwnd, name);
     }
 
     private static AutomationElement ResolveElementStrict(Dictionary<string, object> target, bool requireEnabled) {
@@ -3517,7 +3624,7 @@ namespace CodewhaleComputerUse {
       IntPtr selected;
       if (edit != IntPtr.Zero && TakesWholeText(edit, value) && Win32Native.IsWindowEnabled(edit)) {
         BeginInput();
-        Ask(edit, Win32Native.EM_SETSEL, IntPtr.Zero, new IntPtr(-1), 2000, out selected);
+        if (!Ask(edit, Win32Native.EM_SETSEL, IntPtr.Zero, new IntPtr(-1), 2000, out selected)) throw new AgentException("app_not_responding", "The field did not answer, so its text was not replaced.");
         receipt = InsertIntoEdit(edit, value);
         receipt["action_sent"] = true;
         receipt["pointer_moved"] = false;
@@ -3816,25 +3923,29 @@ namespace CodewhaleComputerUse {
 
       if (Win32Native.IsIconic(hwnd)) WindowIdentity.AssertUsableForInput(hwnd);
       IntPtr target = LeaseWindow(hwnd);
-      bool visible = WindowIdentity.BelongsTo(RootAt(x, y), hwnd);
+      bool visible = WindowIdentity.BelongsTo(RootAt(x, y), hwnd) && Win32Native.WheelFollowsPointer();
       ForegroundLease lease = visible ? ForegroundLease.Observe(target, WantsRestore(args)) : ForegroundLease.Take(target, WantsRestore(args));
-      string pictureBefore = null;
-      string pictureAfter = null;
+      int[] pictureBefore = null;
+      int[] pictureAfter = null;
       try {
         AssertPointReaches(x, y, hwnd);
-        BeginInput();
+        WaitForPersonKeys();
         MovePointer(lease, x, y);
         Pause(60);
         pictureBefore = SettledPatch(hwnd, x, y);
+        Aim(lease, x, y, hwnd);
+        BeginInput();
         uint flag = vertical ? Win32Native.MOUSEEVENTF_WHEEL : Win32Native.MOUSEEVENTF_HWHEEL;
         int notch = vertical ? (forward ? -120 : 120) : (forward ? 120 : -120);
         for (int i = 0; i < amount; i++) {
           CheckLive();
+          Win32Native.POINT now;
+          if (i > 0 && Win32Native.GetCursorPos(out now) && (now.X != x || now.Y != y)) Aim(lease, x, y, hwnd);
           Win32Native.SendMouse(flag, unchecked((uint)notch));
           Thread.Sleep(8);
         }
         Pause(180);
-        pictureAfter = PatchHash(hwnd, x, y);
+        pictureAfter = Patch(hwnd, x, y);
       } finally {
         lease.Release();
       }
@@ -3842,7 +3953,7 @@ namespace CodewhaleComputerUse {
       receipt["action_sent"] = true;
       receipt["strategy"] = "wheel";
       if (pictureBefore != null && pictureAfter != null) {
-        bool changed = !String.Equals(pictureBefore, pictureAfter, StringComparison.Ordinal);
+        bool changed = Differences(pictureBefore, pictureAfter) > 120;
         receipt["moved"] = changed;
         receipt["evidence"] = "picture";
         receipt["note"] = changed
@@ -3854,24 +3965,38 @@ namespace CodewhaleComputerUse {
       return receipt;
     }
 
-    private static string SettledPatch(IntPtr hwnd, int x, int y) {
-      string last = PatchHash(hwnd, x, y);
+    private static int Differences(int[] a, int[] b) {
+      if (a == null || b == null || a.Length != b.Length) return Int32.MaxValue;
+      int count = 0;
+      for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) count++;
+      return count;
+    }
+
+    private static int[] SettledPatch(IntPtr hwnd, int x, int y) {
+      int[] last = Patch(hwnd, x, y);
       for (int i = 0; i < 8 && last != null; i++) {
         Pause(40);
-        string next = PatchHash(hwnd, x, y);
-        if (String.Equals(next, last, StringComparison.Ordinal)) return next;
+        int[] next = Patch(hwnd, x, y);
+        if (Differences(next, last) <= 120) return next;
         last = next;
       }
       return null;
     }
 
-    private static string PatchHash(IntPtr hwnd, int x, int y) {
+    private static int[] Patch(IntPtr hwnd, int x, int y) {
       try {
         Win32Native.RECT frame;
         using (Bitmap bmp = CaptureWindowBitmap(hwnd, out frame)) {
           Rectangle want = Rectangle.Intersect(new Rectangle(x - frame.Left - 200, y - frame.Top - 150, 400, 300), new Rectangle(0, 0, bmp.Width, bmp.Height));
           if (want.Width < 8 || want.Height < 8) return null;
-          using (Bitmap patch = bmp.Clone(want, PixelFormat.Format32bppArgb)) return HashBitmapFnv1a(patch);
+          BitmapData bits = bmp.LockBits(want, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+          try {
+            int[] pixels = new int[want.Width * want.Height];
+            for (int row = 0; row < want.Height; row++) Marshal.Copy(new IntPtr(bits.Scan0.ToInt64() + (long)row * bits.Stride), pixels, row * want.Width, want.Width);
+            return pixels;
+          } finally {
+            bmp.UnlockBits(bits);
+          }
         }
       } catch (AgentException ex) {
         if (ex.Code == "cancelled") throw;
@@ -3948,18 +4073,18 @@ namespace CodewhaleComputerUse {
       string effect = null;
       try {
         AssertPointReaches(x, y, hwnd);
+        bool chromium = hwnd != IntPtr.Zero && Win32Native.ClassOf(hwnd).StartsWith("Chrome_WidgetWin", StringComparison.Ordinal);
+        lease.AwaitMenu = button == 1 && !chromium;
+        lease.PageMenu |= chromium && clicks == 1 && !PageMenuOpen(hwnd);
         WaitForPersonKeys();
         CheckLive();
         MovePointer(lease, x, y);
         Pause(25);
         uint down = button == 1 ? Win32Native.MOUSEEVENTF_RIGHTDOWN : (button == 2 ? Win32Native.MOUSEEVENTF_MIDDLEDOWN : Win32Native.MOUSEEVENTF_LEFTDOWN);
         uint up = button == 1 ? Win32Native.MOUSEEVENTF_RIGHTUP : (button == 2 ? Win32Native.MOUSEEVENTF_MIDDLEUP : Win32Native.MOUSEEVENTF_LEFTUP);
-        AssertPointReaches(x, y, hwnd);
-        bool chromium = hwnd != IntPtr.Zero && Win32Native.ClassOf(hwnd).StartsWith("Chrome_WidgetWin", StringComparison.Ordinal);
-        lease.AwaitMenu = button == 1 && !chromium;
-        lease.PageMenu |= chromium && clicks == 1 && !PageMenuOpen(hwnd);
-        BeginInput();
         for (int i = 0; i < clicks; i++) {
+          Aim(lease, x, y, hwnd);
+          BeginInput();
           Win32Native.SendMouse(down, 0);
           Thread.Sleep(20);
           Win32Native.SendMouse(up, 0);
@@ -3995,6 +4120,7 @@ namespace CodewhaleComputerUse {
         MovePointer(lease, tx, ty);
         MovePointer(lease, fx, fy);
         Pause(50);
+        Aim(lease, fx, fy, hwnd);
         BeginInput();
         Win32Native.SendMouse(Win32Native.MOUSEEVENTF_LEFTDOWN, 0);
         try {
@@ -4044,6 +4170,7 @@ namespace CodewhaleComputerUse {
       try {
         AssertPointReaches(at.X, at.Y, hwnd);
         if (x.HasValue && y.HasValue) MovePointer(lease, at.X, at.Y);
+        if (x.HasValue && y.HasValue) Aim(lease, at.X, at.Y, hwnd);
         BeginInput();
         Win32Native.SendMouse(Win32Native.MOUSEEVENTF_LEFTDOWN, 0);
         pressed = true;
@@ -4087,7 +4214,26 @@ namespace CodewhaleComputerUse {
 
     private const int TypingBurst = 6;
 
+    private static void AssertNotOnButton(int[] start, int sent, int total) {
+      string label = null;
+      RunBounded(delegate() {
+        AutomationElement now = FocusedElementOrNull();
+        try {
+          if (now != null && IsPressable(CleanRole(now)) && !IntArraysEqual(now.GetRuntimeId(), start)) label = now.Current.Name ?? "";
+        } catch (ElementNotAvailableException) { }
+      }, 1500);
+      if (label != null) throw new AgentException("input_interrupted", "Focus moved to " + (label.Length > 0 ? "\"" + label + "\"" : "a button") + " after " + sent + " of " + total + " characters, so typing stopped before pressing it. Press it with its own call if that is what you want.");
+    }
+
     private static void TypeKeys(string text, IntPtr hwnd, bool newlinesAsReturn) {
+      int[] start = null;
+      bool tabbed = false;
+      if (text.IndexOf('\t') >= 0 || text.IndexOfAny(new char[] { '\r', '\n' }) > 0) {
+        RunBounded(delegate() {
+          AutomationElement first = FocusedElementOrNull();
+          try { if (first != null) start = first.GetRuntimeId(); } catch (ElementNotAvailableException) { }
+        }, 1500);
+      }
       IntPtr front = Win32Native.GetForegroundWindow();
       uint ignored;
       IntPtr layout = Win32Native.GetKeyboardLayout(Win32Native.GetWindowThreadProcessId(front, out ignored));
@@ -4103,14 +4249,19 @@ namespace CodewhaleComputerUse {
           if (IsProtectedHwnd(now)) throw new AgentException("protected_application", "The Computer Use controls belong to the user and cannot be operated by this plugin.");
           allowed = now;
         }
-        BeginInput();
         char c = text[i];
+        if (i > 0 && (c == '\r' || c == '\n' || (c == ' ' && tabbed))) {
+          AssertNotOnButton(start, i, text.Length);
+          tabbed = false;
+        }
+        BeginInput();
         if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n') continue;
         if (c == '\r' || c == '\n') {
           Win32Native.SendVk(Win32Native.VK_RETURN, new ushort[0], layout);
           Thread.Sleep(15);
         } else if (c == '\t') {
           Win32Native.SendVk(Win32Native.VK_TAB, new ushort[0], layout);
+          tabbed = true;
           Thread.Sleep(15);
         } else {
           ushort vk;
@@ -4194,6 +4345,10 @@ namespace CodewhaleComputerUse {
           }
         }
         edit = EditHandle(el);
+        string focusRole = el == null ? "" : CleanRole(el);
+        if (text.IndexOf(' ') >= 0 && (IsPressable(focusRole) || (text[0] == ' ' && (focusRole == "ListItem" || focusRole == "TreeItem" || focusRole == "DataItem")))) {
+          throw new AgentException("not_a_text_field", "not_a_text_field: the control with keyboard focus is a " + focusRole + ", and typing a space would press it, so nothing was typed. Click a text field first, or press this control with its own call.");
+        }
         lease.ClosesEdit = pressesEnter;
         if (edit != IntPtr.Zero && !pressesEnter && TakesWholeText(edit, text)) {
           receipt = InsertIntoEdit(edit, text);
@@ -4209,6 +4364,7 @@ namespace CodewhaleComputerUse {
             receipt = InsertIntoEdit(edit, expected);
             receipt["action_sent"] = true;
             verified = Equals(receipt["verified"], true);
+            if (!verified) throw new AgentException("input_interrupted", "The text does not read back as typed, so Enter was not pressed. Read the field before going on; do not retype it.");
             TypeKeys("\n", hwnd, true);
             before = null;
           } else {
@@ -4425,19 +4581,25 @@ namespace CodewhaleComputerUse {
     private static Dictionary<string, object> HandleReleaseInput(Dictionary<string, object> args) {
       string[] buttons = GetStringArray(args, "buttons");
       int[] keys = GetIntArray(args, "keys") ?? new int[0];
+      Exception failure = null;
       if (buttons != null) {
         for (int i = 0; i < buttons.Length; i++) {
           string b = buttons[i];
           uint flag = b == "RIGHT" ? Win32Native.MOUSEEVENTF_RIGHTUP : (b == "MIDDLE" ? Win32Native.MOUSEEVENTF_MIDDLEUP : Win32Native.MOUSEEVENTF_LEFTUP);
-          Win32Native.SendMouse(flag, 0);
+          try { Win32Native.SendMouse(flag, 0); } catch (Exception ex) { failure = ex; }
         }
       }
       for (int i = keys.Length - 1; i >= 0; i--) {
-        Win32Native.SendKey((ushort)keys[i], Win32Native.KEYEVENTF_KEYUP);
+        try { Win32Native.SendKey((ushort)keys[i], Win32Native.KEYEVENTF_KEYUP); } catch (Exception ex) { failure = ex; }
       }
       ForegroundLease held = HeldLease;
       HeldLease = null;
-      if (held != null) held.Release();
+      if (held != null) {
+        Win32Native.POINT now;
+        if (Win32Native.GetCursorPos(out now)) held.PointerAt(now.X, now.Y);
+        held.Release();
+      }
+      if (failure != null) throw new AgentException("agent_error", "Not everything that was held could be released: " + failure.Message);
       return new Dictionary<string, object> { { "ok", true } };
     }
 
@@ -4614,7 +4776,7 @@ namespace CodewhaleComputerUse {
       WaitForPersonKeys();
       MovePointer(lease, x, y);
       Pause(40);
-      AssertPointReaches(x, y, hwnd);
+      Aim(lease, x, y, hwnd);
       BeginInput();
       Win32Native.SendMouse(Win32Native.MOUSEEVENTF_LEFTDOWN, 0);
       Thread.Sleep(20);
@@ -4622,14 +4784,18 @@ namespace CodewhaleComputerUse {
       return true;
     }
 
-    private static bool OpenItem(ForegroundLease lease, IntPtr hwnd, AutomationElement el) {
+    private static bool OpenItem(ForegroundLease lease, IntPtr hwnd, AutomationElement el, out bool acted) {
       object pat;
+      acted = false;
       if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat) && ((ExpandCollapsePattern)pat).Current.ExpandCollapseState != ExpandCollapseState.LeafNode) {
         if (((ExpandCollapsePattern)pat).Current.ExpandCollapseState == ExpandCollapseState.Collapsed) {
           RunBounded(delegate() { ((ExpandCollapsePattern)pat).Expand(); }, 3000);
         }
         return true;
       }
+      ControlType kind = el.Current.ControlType;
+      if (kind != ControlType.MenuItem && kind != ControlType.TabItem) return false;
+      acted = true;
       if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)) { ((SelectionItemPattern)pat).Select(); return true; }
       if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) {
         RunBounded(delegate() { ((InvokePattern)pat).Invoke(); }, 3000);
@@ -4677,6 +4843,7 @@ namespace CodewhaleComputerUse {
       string effect = null;
       bool finished = false;
       bool chosen = false;
+      bool acted = false;
       try {
         AutomationElement item = items[at];
         for (int level = 0; ; level++) {
@@ -4690,7 +4857,9 @@ namespace CodewhaleComputerUse {
           HashSet<long> popupsBefore = WindowIdentity.OpenPopups(hwnd);
           if (Current != null) Current.InputStarted = true;
           opened.Add(item);
-          if (!OpenItem(lease, hwnd, item)) throw new AgentException("menu_item_not_found", "menu_item_not_found: " + title + " does not open a menu");
+          bool pressedItem;
+          if (!OpenItem(lease, hwnd, item, out pressedItem)) throw new AgentException("menu_item_not_found", "menu_item_not_found: " + title + " does not open a menu");
+          acted |= pressedItem;
           AutomationElement next = null;
           int lastCount = -1;
           int settled = 0;
@@ -4707,6 +4876,7 @@ namespace CodewhaleComputerUse {
               }
             }
             List<string> ownTitles = new List<string>(shownTitles);
+            if (pressedItem && ownTitles.Count > 0) { pressedItem = false; acted = false; }
             if (ownTitles.Count == 0) {
               List<AutomationElement> inWindow = new List<AutomationElement>();
               List<string> inWindowTitles = new List<string>();
@@ -4757,7 +4927,7 @@ namespace CodewhaleComputerUse {
         }
       } finally {
         if (!finished && opened.Count > 0) CloseMenus(hwnd, opened, popupsAtStart);
-        if (!chosen && Current != null && !WindowIdentity.MenuOpen(hwnd, popupsAtStart)) Current.InputStarted = false;
+        if (!chosen && !acted && Current != null && !WindowIdentity.MenuOpen(hwnd, popupsAtStart)) Current.InputStarted = false;
         lease.Release();
       }
       return MenuReceipt(pressed, lease.PointerUsed ? "pointer" : "a11y", effect, lease);
