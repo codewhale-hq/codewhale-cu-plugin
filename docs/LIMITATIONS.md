@@ -47,6 +47,9 @@ web app that a browser installed is not told apart from the browser. The newest
 answer counts: approving another entry of a blocked program in strict mode
 allows that program again.
 
+If Windows cannot list the Start menu, input is refused while an app is blocked,
+because the blocked app could not be recognized under its other names.
+
 ## Native macOS installation trust, strict approval (since 0.13.0)
 
 In strict mode the updated helper asks once when a host first requests local
