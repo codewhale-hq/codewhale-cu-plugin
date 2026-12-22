@@ -38,16 +38,16 @@ function controlClient(stream, { timeoutMs = 5_000, signal, diagnostics = () => 
       if (!state || typeof state !== "object") return fail("malformed control state");
       const waiting = pending.get(state.id);
       if (!waiting) continue;
-      if (state.error) return fail(`${waiting.command} failed: ${state.error}`);
+      if (state.error && !waiting.mayFail) return fail(`${waiting.command} failed: ${state.error}`);
       clearTimeout(waiting.timer); pending.delete(state.id); waiting.resolve(state);
     }
   });
-  return (command, extra = {}) => {
+  return (command, extra = {}, { mayFail = false } = {}) => {
     if (failure) return Promise.reject(failure);
     const id = ++seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => fail(`${command} timed out after ${timeoutMs}ms`), timeoutMs);
-      pending.set(id, { command, resolve, reject, timer });
+      pending.set(id, { command, resolve, reject, timer, mayFail });
       try { stream.write(JSON.stringify({ id, command, ...extra }) + "\n", error => { if (error) fail(error.message); }); }
       catch (error) { fail(error.message); }
     });
@@ -55,7 +55,7 @@ function controlClient(stream, { timeoutMs = 5_000, signal, diagnostics = () => 
 }
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-test("human Pause and Stop cannot be bypassed; a lost owner exits and can reopen stopped", { timeout: 20_000 }, async t => {
+test("human Pause and Stop cannot be bypassed; a lost owner exits and can reopen stopped", { timeout: 40_000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-control-"));
   const log = path.join(dir, "calls.jsonl");
   const endpoint = process.platform === "win32"
@@ -130,18 +130,34 @@ test("human Pause and Stop cannot be bypassed; a lost owner exits and can reopen
   assert.equal(savedMode(),"stopped","the last command is the one that is saved");
   await control("resume");
   if (process.platform === "win32") {
+    const holdFile = async () => {
+      const busy = spawn("powershell.exe",["-NoProfile","-NonInteractive","-Command","$f=[IO.File]::Open($env:CU_LOCK,'Open','Read','Read'); [Console]::Out.WriteLine('x'); Start-Sleep 60"],{stdio:["ignore","pipe","ignore"],env:{...process.env,CU_LOCK:path.join(dir,"control.json")}});
+      const free = new Promise(resolve => busy.once("exit",resolve));
+      t.after(() => busy.kill());
+      await new Promise(resolve => busy.stdout.once("data",resolve));
+      return async () => { busy.kill(); await free; };
+    };
     await control("pause");
-    const busy = spawn("powershell.exe",["-NoProfile","-NonInteractive","-Command","$f=[IO.File]::Open($env:CU_LOCK,'Open','Read','Read'); [Console]::Out.WriteLine('x'); Start-Sleep 60"],{stdio:["ignore","pipe","ignore"],env:{...process.env,CU_LOCK:path.join(dir,"control.json")}});
-    const free = new Promise(resolve => busy.once("exit",resolve));
-    t.after(() => busy.kill());
-    await new Promise(resolve => busy.stdout.once("data",resolve));
+    let release = await holdFile();
     const resuming = control("resume"); resuming.catch(() => {});
     await delay(100);
     await control("stop_session",{sessionId});
-    busy.kill(); await free;
+    await release();
     assert.equal((await resuming).mode,"ready");
     assert.equal((await call("type",{text:"stopped while resume was being saved"})).error.code,"control_stopped");
     await control("resume");
+    assert.equal((await call("get_app_state",{app_ref:{name:"Practice"}})).ok,true);
+    for (const command of ["stop","pause"]) {
+      release = await holdFile();
+      daemon.stdio[3].cork();
+      const both = Promise.all([control(command), control("resume",{},{mayFail:true})]);
+      daemon.stdio[3].uncork();
+      await delay(60);
+      await release();
+      await both;
+      assert.equal(savedMode(),(await control("status")).mode,`a refused resume does not cancel saving ${command}`);
+      await control("resume");
+    }
     assert.equal((await call("get_app_state",{app_ref:{name:"Practice"}})).ok,true);
   }
   const records=fs.readFileSync(log,"utf8").trim().split("\n").map(JSON.parse);

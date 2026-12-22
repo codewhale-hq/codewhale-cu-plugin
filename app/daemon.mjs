@@ -313,9 +313,9 @@ async function saveControlMode(mode, turn) {
   fs.rmSync(temporary, { force: true });
 }
 async function userControl(mode) {
-  const turn = ++controlSaves;
   if (mode !== "ready") consentController.cancel();
   const work = setControlMode(mode);
+  const turn = controlStatus().mode === mode ? ++controlSaves : controlSaves;
   if (mode === "ready") await work;
   let storageError;
   try { await saveControlMode(mode, turn); } catch (error) { storageError = error; }

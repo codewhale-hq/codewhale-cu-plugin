@@ -1959,6 +1959,7 @@ namespace CodewhaleComputerUse {
         if (folder == null) throw new InvalidOperationException("The list of installed apps is not available.");
         object items = folder.GetType().InvokeMember("Items", call, null, folder, null, CultureInfo.InvariantCulture);
         int count = Convert.ToInt32(items.GetType().InvokeMember("Count", get, null, items, null, CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
+        if (count == 0) throw new InvalidOperationException("The list of installed apps is empty.");
         for (int i = 0; i < count && i < 2000; i++) {
           CheckLive();
           object item = items.GetType().InvokeMember("Item", call, null, items, new object[] { i }, CultureInfo.InvariantCulture);

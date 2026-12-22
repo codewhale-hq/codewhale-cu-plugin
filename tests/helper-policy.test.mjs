@@ -71,3 +71,23 @@ test("the helper judges each named identity: a newer allow on a pid does not hid
     assert.equal(r.error?.code, "app_denied", tool);
   }
 });
+
+test("the helper refuses input itself when an app's other names cannot be read and an app is blocked", async () => {
+  const calls = path.join(stateDir, "calls.jsonl");
+  const names = ["FAKE_BACKEND_CALLS", "FAKE_BACKEND_OWNER"];
+  const before = names.map((name) => process.env[name]);
+  process.env.FAKE_BACKEND_CALLS = calls;
+  process.env.FAKE_BACKEND_OWNER = JSON.stringify({ name: "magnify", comm: "magnify", pid: 4343, aliases_unreadable: true });
+  const blocked = (apps) => fs.writeFileSync(path.join(stateDir, "consent.json"), JSON.stringify({ version: 1, computers: { local: { apps } } }));
+  const sent = () => fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").split("\n").filter((line) => /"(type|left_click)"/.test(line)).length : 0;
+  const inputs = [{ tool: "type", args: { text: "hi" } }, { tool: "left_click", args: { target: { type: "coordinate", x: 5, y: 5 } } }];
+  try {
+    blocked({ "name:magnifier": { decision: "deny", at: new Date().toISOString() } });
+    for (const req of inputs) assert.equal((await handle(req, { computerId: "local", sessionId: "unread" })).error?.code, "start_menu_unreadable", req.tool);
+    assert.equal(sent(), 0);
+    blocked({});
+    for (const req of inputs) assert.notEqual((await handle(req, { computerId: "local", sessionId: "unread" })).error?.code, "start_menu_unreadable", req.tool);
+  } finally {
+    names.forEach((name, i) => { if (before[i] === undefined) delete process.env[name]; else process.env[name] = before[i]; });
+  }
+});

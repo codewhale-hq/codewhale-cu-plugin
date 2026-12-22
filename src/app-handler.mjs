@@ -1062,6 +1062,9 @@ async function localConsentRefusal(tool, args, computerId, session, instance, im
           ];
           const verdict = consent.decisionFor(computerId, [...new Set(keys)], { pidName: owner.name ?? null });
           if (stateBlocked(verdict.state)) return refRefusal(verdict.state, owner);
+          if (owner.aliases_unreadable === true && consent.anyDenied(computerId)) {
+            return { code: "start_menu_unreadable", message: `The Start menu could not be read, so ${owner.name ?? "this app"} cannot be checked against blocked apps and nothing was sent. Try again.` };
+          }
         }
       }
       if (sawOwner) return null;
