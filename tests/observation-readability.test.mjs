@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { formatMarkdownDiff, formatMarkdownTree, innerText, plainAction, readingOrder } from "../src/observation-format.mjs";
+import { formatElementLine, formatMarkdownDiff, formatMarkdownTree, innerText, plainAction, readingOrder } from "../src/observation-format.mjs";
 
 const W = { windowIndex: 0 };
 const settings = [
@@ -189,4 +189,10 @@ test("hidden row names survive in short runs and diffs, and long lists of them a
   assert.match(JSON.stringify(formatMarkdownDiff([row(1, "Displays")], [row(1, "Sound")])), /~[^+]*Sound/);
   const many = formatMarkdownTree(Array.from({ length: 300 }, (_, i) => row(i, `Item ${i}`))).markdown;
   assert.match(many, /Item 39 and 260 more$/);
+});
+
+test("a description that adds something is shown, and a repeated one is not", () => {
+  const el = { index: 4, role: "AXButton", label: "Send", path: [4], ...W };
+  assert.match(formatElementLine({ ...el, description: "Sends to 3 people" }), /"Send" desc="Sends to 3 people"/);
+  assert.doesNotMatch(formatElementLine({ ...el, description: "Send" }), /desc=/);
 });

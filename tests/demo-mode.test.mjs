@@ -270,6 +270,8 @@ test("darwin backend keeps Demo Mode in background with a second neutral cursor,
   const calls = [];
   let fieldValue = "old text";
   let failTypeMode = null;
+  let refuseWheel = false;
+  let outsideWindow = false;
   const fakeExec = {
     async run(cmd, argv) {
       if (cmd !== fakeHelper) return { code: 0, stdout: "", stderr: "" };
@@ -285,6 +287,8 @@ test("darwin backend keeps Demo Mode in background with a second neutral cursor,
       if (tool === "resolve_element") {
         return { code: 0, stdout: JSON.stringify({ found: true, element: { role: "AXTextField", label: "Title", position: { x: 200, y: 150 }, size: { w: 200, h: 30 } } }), stderr: "" };
       }
+      if (tool === "bg_pointer" && outsideWindow) return { code: 1, stdout: "", stderr: "the element is outside the visible part of its window; no input was sent. Scroll it into view and observe again." };
+      if (tool === "bg_pointer" && refuseWheel) return { code: 1, stdout: "", stderr: "pointer_reading_toolkit: this toolkit follows the hardware cursor. No input was sent" };
       if (tool === "bg_pointer") {
         return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "pid-routed", demo_mode: Boolean(args.demo_mode), pointer_moved: false, window: { id: 77 } }), stderr: "" };
       }
@@ -389,6 +393,19 @@ test("darwin backend keeps Demo Mode in background with a second neutral cursor,
   assert.equal(bgScroll.args.demo_mode, true);
   assert.equal(bgScroll.args.steps.length, 4);
   assert.equal(bgScroll.args.agent_pointer.demo_mode, true);
+
+  refuseWheel = true;
+  const beforeRefusal = calls.length;
+  await darwin.scroll({ target: { x: 300, y: 300 }, direction: "down", amount: 1 }).catch(() => {});
+  refuseWheel = false;
+  const afterRefusal = calls.slice(beforeRefusal).map((c) => c.tool);
+  assert.ok(afterRefusal.indexOf("hit_test") > afterRefusal.indexOf("bg_pointer"), `a refused wheel still tries the scroll bar: ${afterRefusal}`);
+
+  outsideWindow = true;
+  const beforeOutside = calls.length;
+  await darwin.scroll({ target: { type: "element", app_ref: { pid: 4242 }, windowIndex: 0, path: [0], role: "AXScrollArea", x: 300, y: 3000 }, direction: "down", amount: 1 });
+  outsideWindow = false;
+  assert.equal(calls.slice(beforeOutside).at(-1).tool, "scroll_element");
 
   const typed = await darwin.type({ text: "Hello demo" });
   assert.equal(typed.demo_mode, true);

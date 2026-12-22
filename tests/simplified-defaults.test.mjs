@@ -215,6 +215,18 @@ test("darwin backend stays background-only by default (auto-binding clicks witho
   assert.equal(elClick.pointer_moved, false);
   assert.equal(elClick.fallback_from, "a11y_failed");
 
+  const menuTarget = { type: "element", app_ref: { pid: 777 }, windowIndex: 0, path: [0, 1], role: "AXRow", x: 50, y: 60 };
+  behavior = { click_element: () => ({ code: 1, stdout: "", stderr: "no supported accessibility click for this element" }) };
+  const elRight = await backend.right_click({ target: menuTarget });
+  assert.equal(elRight.fallback_from, "a11y_failed");
+  assert.equal(seen.at(-1).tool, "bg_pointer");
+  behavior.bg_pointer = () => ({ code: 1, stdout: "", stderr: "window_minimized: the element is in a minimized window, which takes no pointer input. No input was sent" });
+  await assert.rejects(() => backend.right_click({ target: menuTarget }), (err) => err.code === "window_minimized");
+  behavior = { click_element: () => ({ code: 1, stdout: "", stderr: "element_stale: element moved since observation; observe again" }) };
+  const beforeStale = seen.length;
+  await assert.rejects(() => backend.right_click({ target: menuTarget }), (err) => err.code === "element_stale");
+  assert.equal(seen.slice(beforeStale).some((r) => r.tool === "bg_pointer"), false);
+
   consent.recordForeground("local", "allow", { remember: false });
   behavior = {
     hit_test: () => ({ code: 1, stdout: "", stderr: "pointer_reading_toolkit: VCL cannot take background clicks" }),
@@ -242,6 +254,80 @@ test("darwin backend stays background-only by default (auto-binding clicks witho
   };
   await assert.rejects(() => backend.left_click({ target: { type: "coordinate", x: 50, y: 60 } }), (err) => err.code === "pointer_reading_toolkit");
   delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
+});
+
+test("a minimized window is captured without restoring it, and coordinates on that capture are refused before input", async (t) => {
+  const saved = { bin: process.env.CODEWHALE_CU_HELPER_BIN, approval: process.env.CODEWHALE_CU_APPROVAL };
+  const fakeBin = path.join(stateDir, "fake-ax-minimized");
+  fs.writeFileSync(fakeBin, "");
+  process.env.CODEWHALE_CU_HELPER_BIN = fakeBin;
+  delete process.env.CODEWHALE_CU_APPROVAL;
+  t.after(() => {
+    if (saved.bin === undefined) delete process.env.CODEWHALE_CU_HELPER_BIN; else process.env.CODEWHALE_CU_HELPER_BIN = saved.bin;
+    if (saved.approval !== undefined) process.env.CODEWHALE_CU_APPROVAL = saved.approval;
+  });
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+  const seen = [];
+  const run = async (cmd, argv) => {
+    if (cmd === "screencapture") { fs.writeFileSync(argv.at(-1), png); return { code: 0, stdout: "", stderr: "" }; }
+    if (cmd !== fakeBin) return { code: 0, stdout: "pixelWidth: 230\npixelHeight: 408\n", stderr: "" };
+    const req = JSON.parse(argv[0]);
+    seen.push(req.tool);
+    const reply = {
+      input_capabilities: { window_record: 1, pid_input: 1, hid_pointer: 1, input_owner: 1, element_identity: 1, background_actions: 1, background_focus_guard: 1, input_lease: 1 },
+      app_info: { found: true, name: "Calc", pid: 777, bundle_id: "x.calc", frontmost: false },
+      window_info: { window_id: 9, name: "Calc", title: "Calc", pid: 777, minimized: true, window_index: 0, window_count: 1, points: { x: 321, y: 601, w: 230, h: 408 } },
+    }[req.tool] ?? { action_sent: true };
+    return { code: 0, stdout: JSON.stringify(reply), stderr: "" };
+  };
+  const backend = createDarwin({ exec: { run, runOk: run, runInputLease: async () => { throw new Error("no lease expected"); } } });
+  await backend.open_application({ name: "Calc", activate: false });
+  const shot = await backend.screenshot({ app_ref: { pid: 777 } });
+  assert.equal(shot.minimized, true);
+  assert.match(shot.note, /minimized/);
+  const sent = seen.length;
+  await assert.rejects(() => backend.left_click({ target: { type: "coordinate", x: 400, y: 700, coordinate_space: "raster" } }), (err) => err.code === "window_minimized");
+  process.env.CODEWHALE_CU_ALLOW_TAKEOVER = "1";
+  t.after(() => { delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER; });
+  const unbound = createDarwin({ exec: { run, runOk: run, runInputLease: async () => { throw new Error("no lease expected"); } } });
+  const loose = await unbound.screenshot({ app_ref: { pid: 777 } });
+  assert.equal(loose.minimized, true);
+  await assert.rejects(() => unbound.left_click({ target: { type: "coordinate", x: 400, y: 700, coordinate_space: "raster" } }), (err) => err.code === "window_minimized");
+  assert.equal(seen.slice(sent).some((tool) => ["bg_pointer", "hid_pointer"].includes(tool)), false);
+});
+
+test("an element click that falls back to a pointer event stays in the element's app when another app is on top", async (t) => {
+  const saved = { bin: process.env.CODEWHALE_CU_HELPER_BIN, approval: process.env.CODEWHALE_CU_APPROVAL, takeover: process.env.CODEWHALE_CU_ALLOW_TAKEOVER };
+  const fakeBin = path.join(stateDir, "fake-ax-covered");
+  fs.writeFileSync(fakeBin, "");
+  process.env.CODEWHALE_CU_HELPER_BIN = fakeBin;
+  delete process.env.CODEWHALE_CU_APPROVAL;
+  t.after(() => {
+    for (const [key, value] of [["CODEWHALE_CU_HELPER_BIN", saved.bin], ["CODEWHALE_CU_APPROVAL", saved.approval], ["CODEWHALE_CU_ALLOW_TAKEOVER", saved.takeover]])
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+  for (const takeover of [false, true]) {
+    if (takeover) process.env.CODEWHALE_CU_ALLOW_TAKEOVER = "1"; else delete process.env.CODEWHALE_CU_ALLOW_TAKEOVER;
+    for (const click of ["left_click", "right_click"]) {
+      const seen = [];
+      const run = async (_cmd, argv) => {
+        const req = JSON.parse(argv[0]);
+        seen.push(req);
+        if (["click_element", "perform_action"].includes(req.tool)) return { code: 1, stdout: "", stderr: "no supported accessibility click for this element" };
+        const reply = {
+          input_capabilities: { window_record: 1, pid_input: 1, hid_pointer: 1, input_owner: 1, element_identity: 1, background_actions: 1, background_focus_guard: 1, input_lease: 1 },
+          input_owner: { pid: 999, name: "Cover", bundle_id: "x.cover" },
+          app_info: { found: true, name: "Below", pid: req.args?.app_ref?.pid ?? 999, bundle_id: "x.app", frontmost: false },
+        }[req.tool] ?? { action_sent: true };
+        return { code: 0, stdout: JSON.stringify(reply), stderr: "" };
+      };
+      const backend = createDarwin({ exec: { run, runOk: run, runInputLease: async () => { throw new Error("no lease expected"); } } });
+      const res = await backend[click]({ target: { type: "element", app_ref: { pid: 777 }, windowIndex: 0, path: [0], role: "AXRow", x: 50, y: 60 } });
+      const pointers = seen.filter((r) => ["bg_pointer", "hid_pointer"].includes(r.tool));
+      assert.deepEqual(pointers.map((r) => [r.tool, r.args.input_app_ref?.pid]), [["bg_pointer", 777]], `${click} takeover=${takeover}`);
+      assert.equal(res.auto_bound?.pid, 777);
+    }
+  }
 });
 
 test("approval.json strict setting and appScriptMode(env) respect explicit env", (t) => {

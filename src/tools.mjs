@@ -610,11 +610,11 @@ export const TOOLS = [
     inputSchema: { type: "object", required: ["target", "action"], properties: { target: elementTargetSchema, action: { type: "string" }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "invoke_menu", description: "macOS: invoke an app menu item by exact title path (e.g. [\"File\",\"New\"]). For Save use key cmd+s on a window ref; for Close use the window close button.",
+    name: "invoke_menu", description: "macOS: invoke an app menu item by title path (e.g. [\"File\",\"New\"]). For Save use key cmd+s on a window ref; for Close use the window close button.",
     inputSchema: {
       type: "object", required: ["path"],
       properties: {
-        path: { type: "array", minItems: 1, items: { type: "string", minLength: 1 }, description: "Exact menu titles from menu bar inward." },
+        path: { type: "array", minItems: 1, items: { type: "string", minLength: 1 }, description: "Menu titles from menu bar inward." },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -937,6 +937,19 @@ TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.ite
   .filter(tool => !tool.hidden && !(Array.isArray(tool._meta?.ui?.visibility) && !tool._meta.ui.visibility.includes("model")) && !["run_actions", "run_script", "app_script", "consent"].includes(tool.name)).map(tool => tool.name);
 
 
+const DRAG_ENDS = { from: "from_target", to_target: "to" };
+
+function withDragEnds(args) {
+  const out = { ...args };
+  for (const [given, field] of Object.entries(DRAG_ENDS)) {
+    if (out[given] === undefined) continue;
+    if (out[field] === undefined) out[field] = out[given];
+    else if (JSON.stringify(out[field]) !== JSON.stringify(out[given])) throw Object.assign(new Error(`drag got both ${given} and ${field} with different values; send one`), { code: "bad_args" });
+    delete out[given];
+  }
+  return out;
+}
+
 /**
  * Expand a merged, advertised tool into the wire tool it dispatches to.
  * Runs before every gate in the dispatcher (required args, kill switch,
@@ -946,6 +959,7 @@ TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.ite
  * unchanged — the alias surface is the rest of TOOLS.
  */
 export function resolveTool(name, args = {}) {
+  if (["drag", "left_click_drag"].includes(name) && args && typeof args === "object") args = withDragEnds(args);
   const bad = (message) => Object.assign(new Error(message), { code: "bad_args" });
   switch (name) {
     case "drag": return { name: "left_click_drag", args };

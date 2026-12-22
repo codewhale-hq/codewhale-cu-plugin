@@ -279,7 +279,11 @@ vend their page content (pre-0.6.0 builds saw only browser chrome — the
 "AXWebArea blindness" defect). Traversal budgets are depth 16 / 900 elements
 for summaries and depth 24 / 1600 for `detail:"full"` and `query`/`role`
 filtered observes; receipts still report `truncated:true` honestly on
-pathological pages. If an `AXWebArea` arrives with no descendants — the page
+pathological pages. Chromium turns page accessibility on two seconds after the
+last write of those attributes, so the helper writes them at most once every
+three seconds per process, and an observation waits up to three seconds for
+the page after each of the first three writes. If none appears the result
+carries `web_content: "unavailable"` and its note says so. If an `AXWebArea` arrives with no descendants — the page
 was still populating — the observe retries once after 200 ms before
 returning. A re-observation remains the right answer when a control you can
 see is absent from the tree.
@@ -452,7 +456,10 @@ an alternative rather than replaying the drag. Already active native sessions
 refuse `drag_session_active`.
 
 Raw Tk pointer gestures refuse `pointer_reading_toolkit` when its mapped
-library is detected, in either input mode. Semantic actions remain subject to
+library is detected, in either input mode. LibreOffice (VCL) reads the
+hardware cursor, so its raw gestures refuse the same way; a coordinate click
+there is delivered only as an accessibility action on a control whose frame
+contains the point. Semantic actions remain subject to
 the app's actual accessibility support. Web keyboard scrolling requires a
 confirmed page or scroll-area focus and key window; text controls refuse it.
 It reports unverified line input until the effect is observed. Menus accept
@@ -461,8 +468,10 @@ cleanup-unconfirmed error must be handled by observation.
 
 These are signed development-source qualifications on macOS 26.1 with
 Electron 45.2.1 and Chrome 156.0.8078.76. They are not features of the published
-0.14.0 assets. Older Chromium 136 lacked usable page accessibility in the
-fixture. See [the dated parity evidence](CUA_PARITY.md#october-31-macos-phase-3-source-candidate)
+0.14.0 assets. Chromium 136 appeared to lack usable page accessibility in that
+fixture; the cause was the repeated attribute write described under
+[web-area traversal](#version-060-web-area-traversal-and-targeting), and its
+page is readable since 0.17.6. See [the dated parity evidence](CUA_PARITY.md#october-31-macos-phase-3-source-candidate)
 for launch/setup and broader platform limits.
 
 ## What "background" actually means on macOS
@@ -624,7 +633,7 @@ not Engine/model parity; see [the commands](DEMO.md).
 | AppKit (`parity/fixtures/native-macos.m`) | 101 | yes | yes | yes | **verified live** |
 | Browser — Google Chrome | 85* | target was frontmost | effect observed | not established | **background unqualified** |
 | Chromium-based — Chromium | 122 | target was frontmost | effect observed | not established | **background unqualified** |
-| Electron — Visual Studio Code | 12 | **no** | no oracle-backed control to press | yes | **verified failed** |
+| Electron — Visual Studio Code | 17 at first look | yes (0.17.6) | dialog buttons only; no oracle | target was frontmost | **background unqualified** |
 | Tk — python3 tkinter | 6 | **no** | **no** (no pressable element exists) | yes | **verified failed** |
 | Java — Swing/AWT | — | — | — | — | **untested** (no Java runtime on this host) |
 
@@ -632,18 +641,14 @@ not Engine/model parity; see [the commands](DEMO.md).
 85 was the browser chrome only. See "Version 0.6.0 web-area traversal" above;
 the input verdicts in this table are unaffected and still unrequalified.
 
-The two failures in detail:
+Two rows in detail:
 
-- **Electron (VS Code).** Keystrokes posted to the process do not reach the
-  editor: with the previous batched encoding exactly the final batch arrived
-  (three characters of a nineteen-character marker, reproducibly, 3/3 runs),
-  and with one grapheme per event nothing arrives. Its window exposes 12
-  accessibility elements — `AXWindow`, `AXGroup`, `AXButton` — and no editable
-  element at all, so there is no semantic route either. The `type` receipt
-  says so: the focused element has no readable text value, so it returns
-  `verified: false` with `verification_required: "screenshot"` instead of
-  claiming success. Confirm through a screenshot or the application's own
-  state before relying on a keystroke here.
+- **Electron (VS Code).** Earlier receipts recorded this as a failure. A fresh
+  profile opens on a sign-in dialog that covers the editor and takes every key,
+  and the harness could not see it. Since 0.17.6 the harness dismisses it by
+  name, clicks the empty editor area and types; the saved file confirms the
+  text. The editor's own text element has no width, so clicking it by ref
+  refuses `degenerate_frame`; click the editor area by coordinate instead.
 - **Tk (python3 tkinter).** Tk/Aqua consumes no CGEvent posted to its process —
   not keyboard, not pointer — whether the application is frontmost or not, and
   it exposes almost no accessibility tree (6 elements for a window with a dozen

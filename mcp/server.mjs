@@ -776,6 +776,7 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
     }
     if (typeof rest.identifier === "string" && rest.identifier.trim() !== "") row.identifier = rest.identifier.slice(0, 80);
     if (typeof rest.help === "string" && rest.help.trim() !== "") row.help = rest.help.slice(0, 80);
+    if (typeof rest.description === "string" && rest.description.trim() !== "" && ![rest.label, rest.value, rest.help].includes(rest.description)) row.description = rest.description.slice(0, 80);
     if (rest.focused === true) row.focused = true;
     if (rest.enabled === false) row.enabled = false;
     if (Array.isArray(rest.actions) && rest.actions.length > 0) row.actions = rest.actions;
@@ -853,6 +854,9 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
     interactive: args.interactive === true, exact: args.exact === true,
   });
   const { roleCounts, ...filteredPublic } = filtered;
+  const webNote = result.web_content === "unavailable"
+    ? " This app draws web content but published no page to accessibility, so the page is not listed here; use screenshot, or observe again if it is still loading."
+    : "";
   const ephemeral = args.ephemeral === true || (bindWhen && (result.found === false || !bindWhen({ matched: filteredPublic.matched, tree_truncated: result.truncated === true })));
   const compact = args.detail === "compact" || args.compact === true;
   const detail = args.detail === "full" ? "full" : compact ? "compact" : "summary";
@@ -906,8 +910,8 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
         ...(rendered.collapsed ? { collapsed_wrappers: rendered.collapsed } : {}),
         ...(truncatedFlag ? { next_offset: (filteredPublic.offset ?? 0) + list.length } : {}),
         note: ephemeral
-          ? "Ephemeral poll: elements are not bound to a state_id."
-          : "Pass an element ref [s-...:<index>] as target. Refs pin this observation and computer; re-observe after UI changes.",
+          ? `Ephemeral poll: elements are not bound to a state_id.${webNote}`
+          : `Pass an element ref [s-...:<index>] as target. Refs pin this observation and computer; re-observe after UI changes.${webNote}`,
         ...extra,
       };
       delete out.elements;
@@ -975,8 +979,8 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
     detail,
     tree_truncated: result.truncated === true,
     note: ephemeral
-      ? "Ephemeral poll: elements are not bound to a state_id."
-      : "Pass an element ref as target. Refs pin this observation and computer; re-observe after UI changes.",
+      ? `Ephemeral poll: elements are not bound to a state_id.${webNote}`
+      : `Pass an element ref as target. Refs pin this observation and computer; re-observe after UI changes.${webNote}`,
   };
   if (compact && data.ocr && args.include_ocr !== true) delete data.ocr;
   // Diffs compare the same bounded view, never replace the complete records

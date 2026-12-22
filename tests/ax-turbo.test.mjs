@@ -347,10 +347,10 @@ test("native macOS AX engine compiles cleanly and enforces 12-attr batch, AXIden
       ],
     },
   };
-  const missSub = runTool("inspect_menu_items", { app: menuApp, path: ["File", "Save As..."] });
+  const missSub = runTool("inspect_menu_items", { app: menuApp, path: ["File", "Save Everything"] });
   assert.equal(missSub.ok, false);
   assert.equal(missSub.name, "menu_item_not_found");
-  assert.match(missSub.reason, /^menu_item_not_found: Save As\.\.\. under File; available: New, Open…, Save, Save As…, Extra 1, /);
+  assert.match(missSub.reason, /^menu_item_not_found: Save Everything under File; available: New, Open…, Save, Save As…, Extra 1, /);
   assert.match(missSub.reason, /; use the exact observed title;/);
   const availMatch = missSub.reason.match(/; available: ([^;]+); use the exact observed title/);
   assert.ok(availMatch);
@@ -376,6 +376,58 @@ test("native macOS AX engine compiles cleanly and enforces 12-attr batch, AXIden
   const hitMenu = runTool("inspect_menu_items", { app: menuApp, path: ["File", "Save As…"] });
   assert.equal(hitMenu.ok, true);
   assert.deepEqual(hitMenu.result.menu, ["File", "Save As…"]);
+
+  assert.deepEqual(hitMenu.presses, ["Save As…"], "a listed item is pressed directly, without opening its menu first");
+  for (const spelling of ["Save As...", "save as", "SAVE AS…"]) {
+    const loose = runTool("inspect_menu_items", { app: menuApp, path: ["file", spelling] });
+    assert.equal(loose.ok, true, spelling);
+    assert.deepEqual(loose.result.menu, ["File", "Save As…"]);
+  }
+  const buyApp = { AXMenuBar: { AXRole: "AXMenuBar", AXChildren: [{ AXRole: "AXMenuBarItem", AXTitle: "File", actions: ["AXPress"],
+    AXChildren: [{ AXRole: "AXMenu", AXChildren: [{ AXRole: "AXMenuItem", AXTitle: "Check Out", actions: ["AXPress"] }] }] }] } };
+  const disguised = runTool("inspect_menu_items", { app: buyApp, path: ["File", "chec\u212A out"] });
+  assert.equal(disguised.name, "menu_item_not_found", "a look-alike letter that the purchase check does not read must not match");
+  assert.deepEqual(disguised.presses, ["File"]);
+  assert.equal(runTool("inspect_menu_items", { app: buyApp, path: ["File", "check out..."] }).ok, true);
+  const lazyApp = { AXMenuBar: { AXRole: "AXMenuBar", AXChildren: [{ AXRole: "AXMenuBarItem", AXTitle: "File", actions: ["AXPress"],
+    AXChildren: [{ AXRole: "AXMenu", AXChildren: [{ AXRole: "AXMenuItem", AXTitle: "Open Recent", actions: ["AXPress"] }] }] }] } };
+  const lazy = runTool("inspect_menu_items", { app: lazyApp, path: ["File", "Open Recent", "a.txt"] });
+  assert.deepEqual(lazy.presses, ["File", "Open Recent"], "a submenu that fills in when opened is opened from the top");
+  for (const [file, follows] of [["libvclplug_osxlo.dylib", true], ["libvcllo.dylib", false], ["libvclplug_osxlo.txt", false]])
+    assert.equal(runTool("inspect_follows_cursor", { file }).follows, follows, file);
+  const win = (id, onscreen) => ({ kCGWindowNumber: id, kCGWindowOwnerPID: 7, kCGWindowLayer: 0, kCGWindowBounds: { X: 10, Y: 20, Width: 300, Height: 200 }, ...(onscreen ? { kCGWindowIsOnscreen: true } : {}) });
+  assert.equal(runTool("inspect_window_match", { minimized: true, pid: 7, bounds: { x: 10, y: 20, w: 300, h: 200 }, windows: [win(1, true), win(2, false)] }).window_id, 2, "a visible window with the same frame is not the minimized one");
+  const inWindow = (AXMinimized) => ({ AXRole: "AXButton", AXParent: { AXRole: "AXGroup", AXParent: { AXRole: "AXWindow", AXMinimized } } });
+  assert.equal(runTool("inspect_minimized", { element: inWindow(true) }).minimized, true);
+  assert.equal(runTool("inspect_minimized", { element: inWindow(false) }).minimized, false);
+  const doubled = runTool("inspect_menu_items", { app: menuApp, path: ["File", "Save"] });
+  assert.equal(doubled.name, "menu_item_ambiguous");
+  assert.deepEqual(doubled.presses, []);
+  const greyApp = { AXMenuBar: { AXRole: "AXMenuBar", AXChildren: [{ AXRole: "AXMenuBarItem", AXTitle: "Edit", actions: ["AXPress"],
+    AXChildren: [{ AXRole: "AXMenu", AXChildren: [{ AXRole: "AXMenuItem", AXTitle: "Paste", AXEnabled: false, actions: ["AXPress"] }] }] }] } };
+  const grey = runTool("inspect_menu_items", { app: greyApp, path: ["Edit", "Paste"] });
+  assert.equal(grey.name, "menu_item_disabled");
+  assert.deepEqual(grey.presses, ["Edit"], "a closed menu can hold a stale disabled state, so it is opened once before refusing");
+
+  const ask = runTool("inspect_web_ask", { pid: 4242, times: [100, 100.5, 102.9, 103, 105.9, 106.5] });
+  assert.deepEqual(ask.due, [true, false, false, true, false, true], "repeating the write restarts Chromium's two-second wait");
+  assert.deepEqual(ask.entry, [106.5, 3]);
+  const page = { AXRole: "AXWindow", AXChildren: [{ AXRole: "AXGroup", AXChildren: [{ AXRole: "AXWebArea", AXChildren: [] }] }] };
+  assert.equal(runTool("inspect_web_area", { windows: [page] }).found, true);
+  assert.equal(runTool("inspect_web_area", { windows: [{ AXRole: "AXWindow", AXChildren: [{ AXRole: "AXGroup" }] }] }).found, false);
+  const crowded = { AXRole: "AXWindow", AXChildren: [{ AXRole: "AXTabGroup", AXChildren: Array.from({ length: 2100 }, () => ({ AXRole: "AXRadioButton" })) }] };
+  assert.equal(runTool("inspect_web_area", { windows: [crowded] }).found, true, "a search that was cut short must not claim there is no page");
+  assert.deepEqual(runTool("inspect_window_point", { origin: { x: 1146, y: 234 }, x: 1200, y: 300 }), { x: 54, y: 66 });
+
+  assert.deepEqual(runTool("inspect_no_caret", {}), { none: [true, true], some: [false, false] }, "a control without a caret is typed into with key events");
+
+  const sizedBar = (w, h, extra = {}) => ({ AXRole: "AXScrollBar", AXValue: 5, AXPosition: { x: 0, y: 0 }, AXSize: { w, h }, ...extra });
+  const runsAlong = (element, horizontal) => runTool("inspect_scroll_bar", { element, horizontal }).value;
+  assert.equal(runsAlong(sizedBar(17, 873), false), 5);
+  assert.equal(runsAlong(sizedBar(17, 873), true), null);
+  assert.equal(runsAlong(sizedBar(1980, 17), true), 5);
+  assert.equal(runsAlong(sizedBar(17, 873, { AXOrientation: "AXHorizontalOrientation" }), true), 5, "a reported orientation wins over the shape");
+  assert.equal(runsAlong(sizedBar(20, 20), false), null);
 
   const directAvail = runTool("inspect_menu_items", { parent: menuApp.AXMenuBar, role: "AXMenuBarItem" });
   assert.deepEqual(directAvail.available, ["File", "Edit"]);

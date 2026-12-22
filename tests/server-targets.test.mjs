@@ -228,6 +228,11 @@ test("state diffs report changes/removals and resync on changed scope, expired o
       assert.equal(full.resync_required, true);
       assert.equal(full.returned, 1);
     }
+    setControl({ observation: { elements: [field], web_content: "unavailable" } });
+    for (const format of ["markdown", "json"]) {
+      const pageless = await tool("get_app_state", { app_ref: { name: "FakeApp" }, format });
+      assert.match(pageless.note, /published no page to accessibility/, format);
+    }
     setControl({ observation: { elements: [field], truncated: true } });
     const partial = await tool("get_app_state", { detail: "compact" });
     assert.equal(partial.tree_truncated, true);

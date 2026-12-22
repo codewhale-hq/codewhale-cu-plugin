@@ -141,6 +141,12 @@ export function recoveryHint(code, context = {}) {
         next_call: observeCall(appRef),
       };
       break;
+    case "window_minimized":
+      entry = {
+        hint: "The window is minimized: act on it by element ref or key, not by coordinate.",
+        next_call: observeCall(appRef),
+      };
+      break;
     case "window_not_capturable":
     case "window_off_space":
       entry = {

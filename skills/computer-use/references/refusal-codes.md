@@ -37,13 +37,14 @@ stop; never change targets or routes to bypass it.
 | --- | --- | --- |
 | `background_focus_required` | strict approval mode, or a held chord / web value replacement, would need keyboard focus | use element targets; select the app with activate:true when the task needs focus |
 | `app_upgrade_required` | the running helper predates the brief focus lease | update and restart the Codewhale Computer Use app, or use an accessibility action |
+| `window_minimized` | the last raster shows a minimized window, which has no place on screen | act by element ref or key; ask the person to restore it for pixel input |
 | `window_off_space` | the last raster shows a window on another Space; coordinates on it are not supported | use an element action, or ask the person to bring the window to this desktop |
 | `screen_locked` | the Mac is locked; apps cannot be read or controlled | stop and tell the person; nothing was sent, and only they can unlock |
 | `app_not_identified` | strict mode or observation has no named, bound or frontmost app | pass `app_ref`, or `open_application` first |
 | `bg_dispatch_unavailable` | the window-routed pointer cannot be resolved (strict mode or foreground denied) | update Computer Use, use element targets, or allow standard fallback |
 | `real_pointer_refused` | legacy `pointer_sequence` route was called | use `click`, `pointer`, `drag`, or `scroll` |
 | `background_scroll_unavailable` | no scrollbar at that point | target an observed scroll area |
-| `menu_item_not_found` | exact title not present (menus expose items only while open) | check the exact title; an ellipsis is part of it |
+| `menu_item_not_found` | no item with that title | pick one of the listed titles; capitals and a final `...` do not matter |
 | `menu_item_disabled` | item present but the app refuses it right now (often a missing key window) | use the window's own control element instead |
 | `app_not_found` | selector missed — `open_application` names/bundle ids that resolve nowhere and dead pids report it too | `list_apps` for running names/pids, or `installed:true` for a launchable app |
 | `ambiguous_application` | an app name or bundle id matched several running apps (observation, input or `kill_app`) | pass `pid` to choose one |

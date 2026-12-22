@@ -1197,6 +1197,7 @@ test("Slice 4: recoveryHint unit and MCP end-to-end, GRANT filtering, current_st
     "not_text_control",
     "window_not_capturable",
     "window_off_space",
+    "window_minimized",
     "condition_not_met",
     "batch_timeout",
     "script_timeout",

@@ -161,6 +161,8 @@ export function formatElementLine(el, { rawEl = null, stateId = null, prefix = "
   if (valStr && valStr !== label) line += ` val="${valStr}"`;
   if (idStr && !(label && idStr.endsWith("…"))) line += ` id=${idStr}`;
   if (helpStr && helpStr !== label && helpStr !== valStr) line += ` help="${helpStr}"`;
+  const desc = cleanInline(el.description ?? src.description ?? "", 80);
+  if (desc && ![label, valStr, helpStr].includes(desc)) line += ` desc="${desc}"`;
   if ((el.focused ?? src.focused) === true) line += " (focused)";
   if (el.enabled === false || src.enabled === false) line += " (disabled)";
   if (altActions.length) line += ` actions=[${altActions.join(",")}]`;

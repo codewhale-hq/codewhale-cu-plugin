@@ -93,8 +93,8 @@ waiting on explicit UI conditions (`wait_for`/`expect`).
 - `run_script {code, timeout_ms?, max_calls?}` — sandboxed async JS with `cu.*` / `cu.app(...)` and per-call timing `trace`.
 - `select_text {target, text_range, post_action_wait?}` · `focus {target, post_action_wait?}`
 - `perform_action {target, action, post_action_wait?}` — invoke an advertised accessibility action (e.g. `AXPress`, `Invoke`, or `AXShowAlternateUI` to reveal hover-only controls).
-- `scroll {target, direction, amount?, post_action_wait?}` · `drag {from_target, to, post_action_wait?}`
-- `invoke_menu {path:["File","New"]}` — macOS app-level/menu-only commands; `menu_item_not_found` lists up to 20 available titles at that level. For document Save use `key {text:"cmd+s", target}` with an observed window ref; use its close button for Close.
+- `scroll {target, direction, amount?, post_action_wait?}` · `drag {from_target, to, post_action_wait?}` (`from` and `to_target` also work)
+- `invoke_menu {path:["File","New"]}` — macOS app-level/menu-only commands; `menu_item_not_found` lists up to 20 available titles at that level. Capitals and a final `...` in titles do not matter. For document Save prefer `key {text:"cmd+s", target}` with an observed window ref.
 - `pointer {action, target?, post_action_wait?}` — `move`/`down`/`up` primitives (background window-routed by default; foreground HID requires `open_application {activate:true}`).
 - `app_script {script, language?, timeout?}` — macOS local only: AppleScript (default) or JXA via `osascript`. Respects the app blocklist and Automation permissions (`automation_denied`). Strict mode (`CODEWHALE_CU_APPROVAL=strict` or `CODEWHALE_CU_APP_SCRIPT=apps`) enables exact-script approval and lexical restrictions.
 

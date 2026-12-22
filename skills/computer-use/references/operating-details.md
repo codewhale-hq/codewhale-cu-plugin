@@ -241,8 +241,9 @@ Calc may expose a cell as an editable text field while ignoring its AX value
 or focus writes. Its Name Box has an editable `AXTextArea` child; the combo
 wrapper is not the text receiver. A window-targeted `cmd+shift+t` focuses the
 Name Box on macOS. Entering a cell/range and Return navigates; typing data and
-Return commits it. VCL background coordinate input refuses before dispatch;
-use refs or keyboard navigation. Text focus must be confirmed before a batch
+Return commits it. A coordinate click on a cell or button is delivered through
+accessibility; raw drags and double-clicks refuse, so select ranges through the
+Name Box. Scroll by its scroll bar's ref. Text focus must be confirmed before a batch
 continues. Verify the resulting cells and saved workbook. These app
 semantics do not make an unverified input safe to replay.
 

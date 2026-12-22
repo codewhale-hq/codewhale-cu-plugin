@@ -143,7 +143,6 @@ function chromiumFamily({ id, label, family, binary }) {
         `--user-data-dir=${profile}`, `--app=http://127.0.0.1:${page.port}/browser.html`,
         "--window-size=1000,800", "--window-position=0,60",
         "--no-first-run", "--no-default-browser-check", "--disable-features=Translate",
-        "--force-renderer-accessibility",
       ], { stdio: "ignore", detached: true });
       try {
         await waitFor(async () => page.frame, 30_000, `${label} window`);
@@ -281,24 +280,31 @@ const electronFamily = {
       const before = frontmost();
       record.observable(state.elements.length);
 
-      // VS Code renders its editor on a canvas and exposes no editable
-      // accessibility element, so the caret — which it puts in the file it was
-      // asked to open — is the only way in. That is also the realistic case:
-      // type, save, and let the file on disk say whether the keys landed.
-      const editor = findElement(state, (e) => e.role === "AXTextArea") ?? findElement(state, (e) => e.role === "AXTextField");
-      if (editor) {
-        await tool("left_click", { target: editor.ref, strategy: "a11y" });
-        await sleep(400);
+      // A fresh profile opens on a sign-in dialog that covers the editor and
+      // takes every key. The editor's own text element has no width, so the
+      // caret is placed by clicking the empty editor area.
+      await sleep(5000);
+      let dismissed = 0;
+      for (const label of ["Continue without Signing In", "Get Started"]) {
+        const found = await tool("get_app_state", { app_ref: { pid: proc.pid }, query: label, limit: 5 });
+        const button = findElement(found, (e) => e.role === "AXButton" && e.label === label);
+        if (!button) continue;
+        await tool("left_click", { target: button.ref, strategy: "a11y" });
+        dismissed += 1;
+        await sleep(1500);
       }
-      await sleep(6000);   // the editor takes the caret several seconds after first paint
+      const shot = await tool("screenshot", { app_ref: { pid: proc.pid } });
+      await tool("left_click", { target: { type: "coordinate", raster_id: shot.raster_id,
+        x: Math.round(shot.points.w * 0.4 * shot.scale), y: Math.round(shot.points.h * 0.5 * shot.scale) } });
+      await sleep(500);
       await tool("type", { text: MARKER });
       await sleep(900);
       await tool("key", { text: "cmd+s" });
       await sleep(2500);
       const saved = fs.readFileSync(file, "utf8");
       record.keyboard(saved.includes(MARKER),
-        `saved file contains ${JSON.stringify(saved.slice(0, 40))}; editable accessibility element: ${editor ? editor.role : "none (roles: " + [...new Set(state.elements.map((e) => e.role))].slice(0, 6).join(", ") + ")"}`);
-      record.a11yClick(null, "no pressable control with an oracle in an empty editor window");
+        `saved file contains ${JSON.stringify(saved.slice(0, 40))}; first-run dialogs dismissed: ${dismissed}`);
+      record.a11yClick(null, "dialog buttons were pressed, but the saved file cannot confirm a press");
       record.foreground(before, frontmost());
     } finally {
       killTree(proc);

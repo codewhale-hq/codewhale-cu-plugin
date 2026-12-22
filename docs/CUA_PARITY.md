@@ -97,7 +97,9 @@ AX hit-test action or raw pointer delivery. A real-app control refused before
 input, stopped the following select-all, then successfully navigated using
 window-targeted keys and default typing. Eighteen existing grant/session and
 ten affected pointer checks passed. Element refs and keyboard navigation stay
-available; the failed model journey remains a failure.
+available; the failed model journey remains a failure. Since 0.17.6 the
+coordinate hit-test is allowed again when the chosen control's frame contains
+the point; raw pointer delivery to VCL still refuses.
 
 A subsequent goal-only DeepSeek Calc task passed every saved worksheet value,
 the four formula relationships, seven currency formats and a fresh-process

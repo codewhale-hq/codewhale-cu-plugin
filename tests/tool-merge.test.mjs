@@ -18,6 +18,10 @@ const ROOT = path.resolve(__dirname, "..");
 
 test("click expands by button and clicks; unsupported shapes are bad_args", () => {
   const t = { type: "element", index: 3 };
+  for (const args of [{ from: t, to: t }, { from_target: t, to_target: t }, { from: t, to_target: t }]) {
+    assert.deepEqual(resolveTool("drag", args), { name: "left_click_drag", args: { from_target: t, to: t } });
+  }
+  assert.throws(() => resolveTool("drag", { from: t, from_target: { type: "element", index: 9 }, to: t }), (e) => e.code === "bad_args");
   assert.deepEqual(resolveTool("click", { target: t }), { name: "left_click", args: { target: t } });
   assert.deepEqual(resolveTool("click", { target: t, clicks: 2 }), { name: "double_click", args: { target: t } });
   assert.deepEqual(resolveTool("click", { target: t, clicks: 3 }), { name: "triple_click", args: { target: t } });

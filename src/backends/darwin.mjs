@@ -151,7 +151,7 @@ export function nativeErrorCode(message) {
   if (/^user_busy:/.test(m)) return "user_busy";
   if (/^screen_locked:/.test(m)) return "screen_locked";
   if (/^element_stale:/.test(m)) return "element_stale";
-  for (const code of ["pointer_reading_toolkit", "chromium_pointer_unavailable", "drag_session_active", "drag_session_detected", "menu_item_not_found", "menu_item_disabled", "menu_item_ambiguous", "key_window_unconfirmed", "text_focus_unconfirmed", "sharing_stopped", "screen_recording_missing"]) if (m.startsWith(`${code}:`)) return code;
+  for (const code of ["pointer_reading_toolkit", "window_minimized", "chromium_pointer_unavailable", "drag_session_active", "drag_session_detected", "menu_item_not_found", "menu_item_disabled", "menu_item_ambiguous", "key_window_unconfirmed", "text_focus_unconfirmed", "sharing_stopped", "screen_recording_missing"]) if (m.startsWith(`${code}:`)) return code;
   if (/ambiguous/i.test(m)) return "window_ambiguous";
   if (/not capturable/i.test(m)) return "window_not_capturable";
   if (/several running applications match/i.test(m)) return "ambiguous_application";
@@ -410,7 +410,7 @@ export function create({ exec }) {
     "text_focus_unconfirmed", "background_focus_required", "background_scroll_unavailable",
   ]);
   const NON_FALLBACK_ELEMENT_CODES = new Set([
-    "cancelled", "screen_locked", "protected_application", "element_stale",
+    "cancelled", "screen_locked", "protected_application", "element_stale", "window_minimized",
     "degenerate_frame", "window_blocked_by_modal_sheet", "user_busy", "input_busy",
     "app_denied", "foreground_denied", "control_paused", "control_stopped",
     "app_not_found", "app_upgrade_required", "sharing_stopped",
@@ -1340,7 +1340,10 @@ export function create({ exec }) {
 
   function buttonCode(button) { return button === "middle" ? 2 : button === "right" ? 1 : 0; }
 
+  const autoBoundFields = (bound) => bound ? { auto_bound: bound.app, ...(bound.container ? { container: bound.container } : {}) } : {};
+
   function pointerBinding(target) {
+    if (target?.coordinate_space === "raster" && state.lastRaster?.minimized) throw Object.assign(new ExecError("window_minimized: this raster shows a minimized window, which has no place on screen to point at. No input was sent; use element refs or keys, or ask the person to restore it."), { code: "window_minimized" });
     if (!state.inputApp) return {};
     if (target?.coordinate_space !== "raster") return target?.type === "element" ? { target } : {};
     const observed = state.lastRaster?.observed_window;
@@ -1743,6 +1746,7 @@ export function create({ exec }) {
         observed_window: { id: window.window_id, pid: window.pid ?? state.inputApp?.pid, frame: window.points },
       } : {}),
       ...(capture ? { capture_route: capture.route } : {}),
+      ...(window?.minimized ? { minimized: true, note: "This window is minimized; it was captured without restoring it. Coordinates on it are refused (window_minimized); element refs and keys still work." } : {}),
       ...(window?.off_space ? { off_space: true, note: "This window is on another Space; it was captured without switching Spaces. Coordinates on it are refused (window_off_space)." } : {}),
       bytes: stat.size,
       display: region ? d?.index ?? disp ?? 1 : disp ?? 1,
@@ -2169,7 +2173,7 @@ export function create({ exec }) {
 
   async function invokeMenu(menuPath) {
     if (!state.inputApp) throw new ExecError("open_application first — invoke_menu acts on the bound application");
-    if (!Array.isArray(menuPath) || menuPath.length < 1 || menuPath.some(s => typeof s !== "string" || !s.trim())) throw new ExecError('invoke_menu needs a non-empty path of exact menu titles, e.g. ["File","New"]');
+    if (!Array.isArray(menuPath) || menuPath.length < 1 || menuPath.some(s => typeof s !== "string" || !s.trim())) throw new ExecError('invoke_menu needs a non-empty path of menu titles, e.g. ["File","New"]');
     if ((await native("input_capabilities"))?.menu_path !== 1) throw Object.assign(new ExecError("Update the helper and plugin together for nested menu commands."), { code: "app_upgrade_required" });
     return native("invoke_menu", { app_ref: state.inputApp, path: menuPath.map(s => s.trim()) });
   }
@@ -2396,7 +2400,7 @@ export function create({ exec }) {
           element: { role: target.role, label: target.label ?? null }, verified: receipt.verified ?? false, verification_required: "observation",
           ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
       } catch (error) {
-        if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
+        const rollback = async () => { if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {}); };
         const canElementFallback = !isStrict() && strategy === "auto"
           && Number.isFinite(target?.x) && Number.isFinite(target?.y)
           && !error?.inputMayHaveBeenSent
@@ -2404,9 +2408,15 @@ export function create({ exec }) {
           && (RECOVERABLE_BG_CODES.has(error?.code)
             || /action is not advertised|no supported accessibility click|accessibility .+ failed|element press was not acknowledged/i.test(String(error?.message ?? "")));
         if (canElementFallback) {
-          const fallback = await pointerClick("left", target.x, target.y, 1, "event", target);
-          return { ...fallback, fallback_from: error.code ?? "a11y_failed" };
+          try {
+            const fallback = await pointerClick("left", target.x, target.y, 1, "event", target);
+            return { ...fallback, fallback_from: error.code ?? "a11y_failed", ...autoBoundFields(autoBound) };
+          } catch (fallbackError) {
+            await rollback();
+            throw fallbackError;
+          }
         }
+        await rollback();
         error.message += ' — no coordinate fallback was sent; take a fresh screenshot or OCR observation and choose an advertised action or a separate computer';
         throw error;
       }
@@ -2428,7 +2438,17 @@ export function create({ exec }) {
         if (demoActive()) noteDemoActionDone();
         return { ...res, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
       } catch (error) {
-        if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
+        const rollback = async () => { if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {}); };
+        if (!isStrict() && Number.isFinite(target?.x) && Number.isFinite(target?.y) && !error?.inputMayHaveBeenSent
+          && !NON_FALLBACK_ELEMENT_CODES.has(error?.code) && /no supported accessibility click/i.test(String(error?.message ?? ""))) {
+          try {
+            return { ...(await pointerClick("right", target.x, target.y, 1, "event", target)), fallback_from: error.code ?? "a11y_failed", ...autoBoundFields(autoBound) };
+          } catch (fallbackError) {
+            await rollback();
+            throw fallbackError;
+          }
+        }
+        await rollback();
         throw error;
       }
     },
@@ -2521,13 +2541,13 @@ export function create({ exec }) {
               const res = await windowPointer(steps, {}, pointerBinding(target), target);
               return { ...res, ...(autoBound && !res.auto_bound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}), direction, amount, ...(res?.verified === true ? {} : { verified: false, verification_required: "observation" }) };
             } catch (scrollErr) {
-              if (target?.type === "element" && !scrollErr?.inputMayHaveBeenSent && !NON_FALLBACK_ELEMENT_CODES.has(scrollErr?.code) && isRecoverableBackgroundError(scrollErr)) {
+              if (target?.type === "element" && !scrollErr?.inputMayHaveBeenSent && !NON_FALLBACK_ELEMENT_CODES.has(scrollErr?.code) && (isRecoverableBackgroundError(scrollErr) || /outside the visible part of its window/.test(String(scrollErr?.message ?? "")))) {
                 await requireBackgroundActions();
                 const res = await native("scroll_element", { target: { ...target, x: pt.x, y: pt.y }, direction, amount });
                 noteDemoActionDone();
                 return { ...res, demo_mode: true, ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
               }
-              throw scrollErr;
+              if (target?.type === "element" || scrollErr?.inputMayHaveBeenSent || !state.inputApp || state.foregroundInput || scrollErr?.code !== "pointer_reading_toolkit") throw scrollErr;
             }
           }
         }
