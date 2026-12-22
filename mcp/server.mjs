@@ -75,14 +75,18 @@ const TURN_TRACK_SKIP = new Set([
   "computer_list", "consent_status", "list_sessions", "trajectory_status",
 ]);
 const helperComputers = new Set();
-async function blockInHelper(computer) {
+const HELPER_HELD_BLOCK = new Set(["control_stopped", "sharing_stopped", "host_trust_unavailable", "app_shutting_down", "outcome_unknown", "cancelled"]);
+async function blockInHelper(computer, refusal = null) {
   helperComputers.add(computer.id);
-  setSessionBlocks(SESSION_ID, () => {
-    const keys = [...new Set([...helperComputers].flatMap((id) => consent.sessionDenials(id)))];
-    return { keys: keys.filter((key) => key !== "scope:foreground"), foreground: keys.includes("scope:foreground") };
+  setSessionBlocks(SESSION_ID, {
+    read: () => [...helperComputers].flatMap((id) => consent.sessionBlocks(id)),
+    saved: (block, saved) => consent.markBlockSaved(block.computerId, block.keys, saved),
+    lifted: () => { for (const id of helperComputers) consent.clearSessionDenials(id); },
   });
   const reply = await syncSessionBlocks(SESSION_ID).catch(() => null);
-  return reply?.ok === true || backendCache.get(computer.id)?.usedApp !== true ? "" : " The desktop helper has not recorded this yet; it gets the block before it does anything else.";
+  if (refusal?.code === "host_trust_unavailable") return ` The Computer Use app could not save this block (${refusal.message}) and may refuse every app until it is reopened. This session sends the block again then.`;
+  if (reply?.ok === true || (!refusal && backendCache.get(computer.id)?.usedApp !== true)) return "";
+  return ` The desktop helper has not recorded this yet${refusal?.message ? ` (${refusal.message})` : ""}; it gets the block before it does anything else.`;
 }
 onLocalSessionReconnect(({ sessionId }) => {
   if (sessionId !== SESSION_ID) return;
@@ -1959,9 +1963,11 @@ async function callTool(params, bindWhen = null) {
       if (computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
         const ex = await executorFor(computer, await bindComputer(computer));
         if (ex.kind === "app" && Number(ex.app?.hostTrustProtocol) >= 1) {
+          const synced = await syncSessionBlocks(SESSION_ID).catch(() => null);
+          const waiting = synced?.ok ? [] : consent.sessionBlocks(computer.id).filter((block) => !block.saved).flatMap((block) => block.keys);
           const rep = await ex.remote({ tool: "consent_status" }, { timeoutMs: 5_000 });
           if (!rep?.ok) throw new ServerError(rep?.error?.code ?? "consent_error", rep?.error?.message ?? "The helper could not report consent status");
-          return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ...rep, tool: name, switched })) }] };
+          return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ...rep, tool: name, switched, ...(waiting.length ? { blocks_not_applied_yet: waiting } : {}) })) }] };
         }
       }
     } catch (err) {
@@ -1987,14 +1993,33 @@ async function callTool(params, bindWhen = null) {
       }
       const verb = { consent_allow: "allow", consent_deny: "deny" }[name] ?? null;
       const remember = decided?.via === "daemon" || decided?.via === "standard" ? false : args.remember === true;
+      let refusal = null;
       if (name !== "consent_allow" && computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
-        const app = decided?.helper ?? (await executorFor(computer, await bindComputer(computer))).app;
+        const binding = await bindComputer(computer);
+        const { app } = decided?.helper ? { app: decided.helper } : await executorFor(computer, binding).catch((error) => {
+          if (name !== "consent_deny") throw error;
+          refusal = { code: error?.code };
+          return {};
+        });
         if (Number(app?.hostTrustProtocol) >= 1) {
           const ref = scope === "app" ? refFromConsentArgs(args) : null;
           if (ref && !consent.appKeys(ref).length) throw new ServerError("bad_args", `consent ${name.slice(8)} needs an app identity (app, name, bundle_id or pid) — or scope:"foreground"`);
-          const rep = await appExec(app).remote({ tool: name, scope, ...(ref ? { app: ref } : {}) }, { timeoutMs: 10_000 });
-          if (!rep?.ok) throw new ServerError(rep?.error?.code ?? "consent_error", rep?.error?.message ?? "The helper did not apply the consent change");
-          return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ...rep, tool: name, switched })) }] };
+          const rep = await appExec(app).remote({ tool: name, scope, ...(ref ? { app: ref } : {}) }, { timeoutMs: 10_000 }).catch((error) => {
+            if (name !== "consent_deny") throw error;
+            return { ok: false, unanswered: true, error: { code: error?.code } };
+          });
+          if (!rep?.ok) {
+            if (name !== "consent_deny" || !(rep?.unanswered || HELPER_HELD_BLOCK.has(rep?.error?.code))) throw new ServerError(rep?.error?.code ?? "consent_error", rep?.error?.message ?? "The helper did not apply the consent change");
+            refusal = rep.error;
+          }
+          if (rep.ok && rep.decision === "deny") {
+            const keys = scope === "foreground" ? ["scope:foreground"] : rep.keys ?? consent.appKeys(ref);
+            if (scope === "foreground") consent.recordForeground(computer.id, "deny");
+            else consent.record(computer.id, keys, "deny", { name: rep.app?.name ?? ref.name ?? null });
+            consent.markBlockSaved(computer.id, keys, rep.persisted === true);
+            await blockInHelper(computer);
+          }
+          if (rep.ok) return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ...rep, tool: name, switched })) }] };
         }
       }
       if (scope === "foreground") {
@@ -2003,7 +2028,7 @@ async function callTool(params, bindWhen = null) {
           : consent.revokeForeground(computer.id);
         let pending = "";
         if ((name === "consent_deny" || name === "consent_revoke") && computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
-          if (verb === "deny") pending = await blockInHelper(computer);
+          if (verb === "deny") pending = await blockInHelper(computer, refusal);
           else await appExec().remote({ tool: name, scope: "foreground" }, { timeoutMs: 1_500 }).catch(() => {});
         }
         return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, ...r, note: verb ? `Shared-desktop (foreground) control ${verb === "allow" ? "allowed" : "denied"} for ${r.persisted ? "this computer until revoked" : "this session"}.${pending}` : "Foreground override removed — approved app access covers activate:true." })) }] };
@@ -2022,7 +2047,7 @@ async function callTool(params, bindWhen = null) {
         const r = consent.record(computer.id, allKeys, verb, { remember, name: resolved?.name ?? ref.name ?? null });
         let pending = "";
         if (name === "consent_deny" && computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
-          pending = await blockInHelper(computer);
+          pending = await blockInHelper(computer, refusal);
         }
         return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, decision: verb, app: resolved ?? ref, keys: allKeys, persisted: r.persisted, note: `${resolved?.name ?? ref.name ?? ref.bundle_id ?? `pid ${ref.pid}`} ${verb === "allow" ? "allowed" : "denied"} ${r.persisted ? "until revoked" : "for this session"}.${program ? ` That is a window title of ${program}, so all of ${program} is blocked. Lifting it takes revoking both names.` : unread ? " Whether this is a window title could not be checked, so only this exact name is blocked. To block the program, deny it by its program name." : ""}${pending}` })) }] };
       }

@@ -2130,6 +2130,12 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   const sendFromParent = (data) => {
     for (const fn of winListeners.get("message") ?? []) fn({ source: parent, data });
   };
+  const nextPoll = async (previous) => {
+    const latest = () => posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+    for (let i = 0; i < 200 && (!latest() || latest() === previous); i += 1) await delay(10);
+    assert.ok(latest() && latest() !== previous, "the page asked for another frame");
+    return latest();
+  };
   const initReq = posted.find((m) => m.method === "ui/initialize");
   sendFromParent({ jsonrpc: "2.0", id: initReq.id, result: { hostCapabilities: { serverTools: true }, hostContext: { displayMode: "inline", containerDimensions: { maxHeight: 420 } } } });
   await delay(10);
@@ -2229,8 +2235,7 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   assert.equal(els.keycapBadge.textContent, "⌘K");
   assert.equal(els.keycapBadge.classList.contains("visible"), true);
 
-  await delay(60);
-  const etagPoll = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  const etagPoll = await nextPoll();
   assert.equal(etagPoll?.params?.arguments?.if_none_match, "h-win-1");
 
   els.pauseBtn.dispatch("click");
@@ -2270,8 +2275,7 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   assert.equal(els.modeBadge.textContent, "Direct");
   assert.equal(els.statusLine.textContent, "Direct mode");
 
-  await delay(60);
-  const pollBeforeSwitch = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  const pollBeforeSwitch = await nextPoll(etagPoll);
   assert.ok(pollBeforeSwitch);
   sendFromParent({
     jsonrpc: "2.0",
@@ -2285,8 +2289,7 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   assert.equal(els.actionPill.classList.contains("visible"), false, "retiring inline card clears stale action pill");
 
   sendFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: { name: "Finder" } } });
-  await delay(60);
-  const afterToolInputPoll = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  const afterToolInputPoll = await nextPoll(pollBeforeSwitch);
   sendFromParent({
     jsonrpc: "2.0",
     id: afterToolInputPoll.id,
@@ -2300,8 +2303,7 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
     method: "ui/notifications/tool-result",
     params: { structuredContent: { ok: true, viewport: true, tool: "preview", target: { name: "Safari", pid: 99 }, parked: false, container_mode: "window", data_url: imgUrl } },
   });
-  await delay(60);
-  const previewPoll = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  const previewPoll = await nextPoll(afterToolInputPoll);
   assert.ok(previewPoll);
   sendFromParent({
     jsonrpc: "2.0",
@@ -2318,8 +2320,7 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
     method: "ui/notifications/tool-result",
     params: { structuredContent: { ok: true, tool: "open_application", target: { name: "Mail.app" }, parked: false, container_mode: "window", data_url: imgUrl } },
   });
-  await delay(60);
-  const fixedHeightPoll1 = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  const fixedHeightPoll1 = await nextPoll(previewPoll);
   sendFromParent({
     jsonrpc: "2.0",
     id: fixedHeightPoll1.id,
@@ -2327,8 +2328,7 @@ test("viewport.html v5.6.1 cockpit supports compact/expanded/hide views, window+
   });
   await delay(10);
   assert.equal(els.modeBadge.textContent, "Background", "late PID resolution and .app suffix normalization for the same app must not falsely retire the card");
-  await delay(60);
-  const fixedHeightPoll2 = posted.findLast((m) => m.method === "tools/call" && m.params?.name === "ui_live_frame");
+  const fixedHeightPoll2 = await nextPoll(fixedHeightPoll1);
   sendFromParent({
     jsonrpc: "2.0",
     id: fixedHeightPoll2.id,

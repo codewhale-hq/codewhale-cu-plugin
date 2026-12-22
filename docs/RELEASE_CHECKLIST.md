@@ -12,6 +12,33 @@ Release status is recorded in [CHANGELOG.md](../CHANGELOG.md). Records below
 come from one maintainer Mac (arm64, Retina) and are evidence, not a
 publication verdict.
 
+### 0.17.7 — candidate, 2026-12-22
+
+Not signed, tagged or published. Contents: the Windows work in pull request
+26, the macOS app-block fix in pull request 28, and this version change.
+
+Mac check of the app-block fix, macOS 27.3, 2026-12-22: `npm test` 793 tests,
+758 pass, 0 fail, 35 platform skips (`tests/server-routes.test.mjs` run as its
+own process; in one earlier whole-suite run two of its tests with a 2-second
+deadline failed, and they passed alone on this tree and on the release branch).
+Ad-hoc test builds of the native app, with their own state folder and a
+throwaway keychain, ran 16 checks against Calculator and Dictionary: 16 pass
+with the fix, 10 without it. They cover blocks made before the app starts and
+across restarts, with and without saved trust, saving to and removing from a
+Keychain, a block the app cannot store, and a locked Keychain. Without the fix
+a blocked app was captured.
+
+Open: the macOS app has not been signed, notarized or installed for this
+version. In the Mac check trust was seeded and restrictions were removed by a
+test hook, so the Touch ID steps and the login Keychain were not exercised;
+the ad-hoc builds had no Accessibility permission, so reads were checked by
+screenshot. A block made with `remember` while the app is closed can still be
+missed by later sessions (see [limitations](LIMITATIONS.md)). Windows was used on one
+display at 100% scaling; other scaling, a second display, Office apps and the
+notification-area Pause and Stop were not tried. The last fixes to app blocks
+passed the automated and controlled desktop tests, but the pass through real
+Windows apps and the parity suite were not repeated after them.
+
 ### 0.17.6 — published 2026-12-21 (PST)
 
 Frozen release source `4502243d833301dd128d3380f906c244c20e133a`, runtime

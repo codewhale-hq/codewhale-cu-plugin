@@ -179,8 +179,13 @@ function updateHostTrust(message) {
     if (before?.decision === "allow" && after?.decision !== "allow") {
       lease.revoked = true; lease.controller.abort(); consentController.cancel(sessionId);
       closeSession(sessionId).catch(error => log(`revoked host cleanup: ${error.message}`));
-    } else if (lease.approved && after?.decision === "allow") {
-      if (before?.exclusions.some(key => !after.exclusions.includes(key))) consent.withSession(sessionId, () => consent.clearSessionDenials("local"));
+    } else if (after?.decision === "allow") {
+      if (before?.exclusions.some(key => !after.exclusions.includes(key))) {
+        consent.withSession(sessionId, () => consent.clearSessionDenials("local"));
+        lease.lifts += 1;
+        if (!lease.socket.destroyed) lease.socket.write(JSON.stringify({ lifts: lease.lifts }) + "\n");
+      }
+      if (!lease.approved) continue;
       consent.setHostAccess(sessionId, { persisted: true, exclusions: after.exclusions });
       if (after.exclusions.some(key => !before?.exclusions.includes(key))) {
         lease.controller.abort(); lease.controller = new AbortController(); consentController.cancel(sessionId);
@@ -193,6 +198,12 @@ function updateHostTrust(message) {
     if (hostTrustError || saved?.decision !== "allow") pending.finish(new Error(hostTrustError || "Computer trust was revoked before the exclusion could be saved."));
     else if (pending.keys.every(key => saved.exclusions.includes(key))) pending.finish();
   }
+}
+function storableExclusions(publicKey, keys) {
+  const storable = keys.filter(key => [...key].length <= 240 && !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(key) && /^(?:scope:foreground$|name:.*\S|bundle:[a-z0-9._-]+$)/.test(key));
+  const exclusions = [...new Set([...trustedHosts.get(publicKey).exclusions, ...storable])];
+  const hosts = [...trustedHosts.values()].map(host => host.publicKey === publicKey ? { ...host, exclusions } : host);
+  return exclusions.length <= 128 && Buffer.byteLength(JSON.stringify({ version: 1, hosts }).replaceAll("/", "\\/")) <= 49152 ? storable : [];
 }
 function persistExclusions(publicKey, keys) {
   if (!keys.length) return Promise.resolve(false);
@@ -287,8 +298,8 @@ async function manageUpdate(req) {
       return result();
     }
     for (const [id, lease] of leases) { lease.stopped = true; lease.controller.abort(); consentController.cancel(id); }
-    const cleanup = await Promise.allSettled([...leases.keys()].map(id => closeSession(id)));
-    cleanup.push(...await closeAllSessions());
+    const cleanup = await Promise.allSettled([...leases.keys()].map(id => closeSession(id, "local", { keepDenials: true })));
+    cleanup.push(...await closeAllSessions({ keepDenials: true }));
     if (cleanup.some(item => item.status === "rejected")) return managedRefusal("input_release_failed", "Computer input cleanup failed; the desktop update remains fenced");
     saveManaged({ ...managed, update: req.action === "prepare" ? { ...managed.update, phase: "drained" } : null });
     notifyControlState();
@@ -607,7 +618,7 @@ async function serve(conn) {
             const owner = { pid: pid(req.owner?.pid), host_pid: pid(req.owner?.host_pid) };
             const host = (hostTrustEnabled || managed) && req.host ? { publicKey: req.host.publicKey, label: String(req.host.label || "This connection").slice(0, 80), persistent: req.host.persistent === true } : null;
             const challenge = host ? crypto.randomBytes(32).toString("hex") : null;
-            leases.set(ownedSession, { socket: conn, token: leaseToken, controller: new AbortController(), grant, owner: owner.pid || owner.host_pid ? owner : null, host, challenge, challengeExpiresAt: Date.now() + 30_000 });
+            leases.set(ownedSession, { socket: conn, token: leaseToken, controller: new AbortController(), grant, owner: owner.pid || owner.host_pid ? owner : null, host, lifts: 0, challenge, challengeExpiresAt: Date.now() + 30_000 });
             reopenSession(ownedSession);
             reply = { ok: true, leaseToken, ...(grant ? { grant: [...grant] } : {}), ...(hostTrustEnabled || managed ? { hostTrustProtocol: 1, ...(challenge ? { challenge } : {}) } : {}) };
           }
@@ -624,7 +635,7 @@ async function serve(conn) {
             valid = !!challenge && Date.now() < lease.challengeExpiresAt && req.publicKey === lease.host?.publicKey && signature.length === 64 && signature.toString("base64") === req.proof && crypto.verify(null, Buffer.from(message), hostPublicKey(req.publicKey), signature);
           } catch {}
           lease.authenticated = valid;
-          reply = valid ? { ok: true, authenticated: true } : { ok: false, error: { code: "host_auth_failed", message: "The connection could not prove its pairing key. Restart the MCP connection." } };
+          reply = valid ? { ok: true, authenticated: true, host_saved: trustedHosts.has(lease.host.publicKey) } : { ok: false, error: { code: "host_auth_failed", message: "The connection could not prove its pairing key. Restart the MCP connection." } };
         } else if (req.tool === "managed_update") {
           reply = await manageUpdate(req);
         } else if (leases.get(req.sessionId).grant && !leases.get(req.sessionId).grant.has(req.tool === "consent_request" ? (req.kind === "app_script" ? "app_script" : "consent_allow") : req.tool) && !["close_session", "release_session_input", "consent_deny", "consent_revoke", "consent_status"].includes(req.tool) && !(req.tool === "ui_live_frame" && ["screenshot", "zoom", "open_application", "preview"].some((t) => leases.get(req.sessionId).grant.has(t))) && !(["unpark_container", "focus_container", "park_container"].includes(req.tool) && ["open_application", "set_window_frame", "ui_control"].some((t) => leases.get(req.sessionId).grant.has(t)))) {
@@ -684,6 +695,8 @@ async function serve(conn) {
           reply = { ok: false, error: reply };
         } else if (req.tool === "consent_request" && req.kind === "trust_host") {
           reply = { ok: false, error: { code: "bad_args", message: "Host trust is requested automatically by the helper." } };
+        } else if (req.tool === "consent_deny" && req.lifts < leases.get(req.sessionId).lifts) {
+          reply = { ok: true, recorded: false, lifts: leases.get(req.sessionId).lifts };
         } else if (["consent_request", "consent_deny", "consent_revoke"].includes(req.tool)) {
           const lease = leases.get(req.sessionId);
           const mode = controlStatus().mode;
@@ -695,9 +708,11 @@ async function serve(conn) {
           if (leases.get(req.sessionId) !== lease || controller.signal.aborted) reply = { ok: false, error: { code: "cancelled", message: "The connection ended before the permission change completed." } };
           if (["consent_deny", "consent_revoke"].includes(req.tool) && reply.ok && host?.persistent && lease.authenticated && trustedHosts.get(host.publicKey)?.decision === "allow") {
             const keys = req.scope === "foreground" ? ["scope:foreground"] : (reply.keys ?? []).filter(key => !key.startsWith("pid:"));
-            try { reply.persisted = await persistExclusions(host.publicKey, keys); }
+            const storable = storableExclusions(host.publicKey, keys);
+            try { reply.persisted = await persistExclusions(host.publicKey, storable) && storable.length === keys.length; }
             catch (error) { reply = { ok: false, error: { code: "host_trust_unavailable", message: error.message } }; }
           }
+          if (lease.lifts) reply.lifts = lease.lifts;
         } else if (req.tool === "focus_container" || req.tool === "park_container") {
           const mode = controlStatus().mode;
           if (mode !== "ready") {
