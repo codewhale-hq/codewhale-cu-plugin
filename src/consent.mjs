@@ -64,8 +64,21 @@ export function setHostAccess(sessionId, grant) {
 }
 const hostGrant = (computerId) => computerId === "local" ? hostAccess.get(currentSession()) : null;
 export const hostExclusions = (computerId) => [...(hostGrant(computerId)?.exclusions ?? [])];
-export function sessionDenials(computerId) {
-  return [...(session.get(sessionKey(computerId)) ?? [])].filter(([, entry]) => entry.decision === "deny").map(([key]) => key);
+export function sessionBlocks(computerId) {
+  const blocks = new Map();
+  for (const [key, entry] of session.get(sessionKey(computerId)) ?? []) {
+    if (entry.decision !== "deny") continue;
+    const id = JSON.stringify([key === "scope:foreground", entry.at, entry.name ?? null]);
+    if (!blocks.has(id)) blocks.set(id, { computerId, keys: [], saved: true });
+    const block = blocks.get(id);
+    block.keys.push(key);
+    block.saved &&= entry.saved === true;
+  }
+  return [...blocks.values()];
+}
+export function markBlockSaved(computerId, keys, saved) {
+  const entries = session.get(sessionKey(computerId));
+  for (const key of keys) if (entries?.get(key)?.decision === "deny") entries.get(key).saved = saved;
 }
 export function clearSessionDenials(computerId) {
   const entries = session.get(sessionKey(computerId));

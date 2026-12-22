@@ -260,18 +260,42 @@ export function onAppSessionReconnect(fn) {
 const sessionBlocks = new Map();
 const WITHOUT_BLOCKS = new Set(["close_session", "release_session_input", "unpark_container", "consent_deny", "consent_revoke", "consent_status", "list_sessions"]);
 
-export function setSessionBlocks(sessionId, read) {
-  sessionBlocks.set(sessionId, { version: (sessionBlocks.get(sessionId)?.version ?? 0) + 1, read });
+export function setSessionBlocks(sessionId, source) {
+  sessionBlocks.set(sessionId, { version: (sessionBlocks.get(sessionId)?.version ?? 0) + 1, ...source });
+}
+
+function noteLifts(sessionId, lease, lifts) {
+  if (!(lifts > lease.lifts)) return;
+  lease.lifts = lifts;
+  sessionBlocks.get(sessionId)?.lifted?.();
+}
+
+function watchLifts(sessionId, lease) {
+  let buffered = "";
+  lease.socket.on("data", (chunk) => {
+    buffered += chunk.toString("utf8");
+    let end;
+    while ((end = buffered.indexOf("\n")) !== -1) {
+      const line = buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+      try { noteLifts(sessionId, lease, JSON.parse(line)?.lifts); } catch {}
+    }
+  });
 }
 
 async function sendBlocks(sessionId, lease, signal) {
   const blocks = sessionBlocks.get(sessionId);
-  if (!blocks || lease.hostTrust || lease.blocksVersion === blocks.version) return null;
-  const { keys, foreground } = blocks.read();
+  if (!blocks || lease.blocksVersion === blocks.version) return null;
   try {
-    for (const block of [...(keys.length ? [{ scope: "app", keys }] : []), ...(foreground ? [{ scope: "foreground" }] : [])]) {
-      const reply = await appRequest({ tool: "consent_deny", ...block, sessionId, leaseToken: lease.token }, { timeoutMs: 3_000, ...(signal === undefined ? {} : { signal }) });
+    const sent = new Set();
+    const next = () => blocks.read().find((block) => !sent.has(JSON.stringify(block.keys)) && !(block.saved && lease.keepsSavedBlocks));
+    for (let block = next(); block; block = next()) {
+      sent.add(JSON.stringify(block.keys));
+      const target = block.keys.includes("scope:foreground") ? { scope: "foreground" } : { scope: "app", keys: block.keys };
+      const reply = await appRequest({ tool: "consent_deny", ...target, lifts: lease.lifts, sessionId, leaseToken: lease.token }, { timeoutMs: lease.hostTrust ? 10_000 : 3_000, ...(signal === undefined ? {} : { signal }) });
       if (!reply?.ok) return reply ?? { ok: false, error: { code: "app_bad_reply", message: "The Computer Use helper did not record the blocked apps" } };
+      noteLifts(sessionId, lease, reply.lifts);
+      blocks.saved(block, reply.persisted === true);
     }
   } catch (error) {
     if (error && typeof error === "object") delete error.requestDispatched;
@@ -307,7 +331,8 @@ export function openAppSession(sessionId) {
         socket.destroy();
         throw Object.assign(new ExecError(reply?.error?.message ?? "Computer session lease was refused"), { code: reply?.error?.code ?? "app_session_closed" });
       }
-      const lease = { token: reply.leaseToken, socket, closed: socket.destroyed, deliberate: false, epoch: localSessionEpoch, hostTrust: Number(reply.hostTrustProtocol) >= 1 };
+      const lease = { token: reply.leaseToken, socket, closed: socket.destroyed, deliberate: false, epoch: localSessionEpoch, hostTrust: Number(reply.hostTrustProtocol) >= 1, keepsSavedBlocks: false, lifts: 0 };
+      watchLifts(sessionId, lease);
       socket.once("close", () => {
         lease.closed = true;
         if (sessionLeases.get(sessionId) === pending && !lease.deliberate) sessionLeases.delete(sessionId);
@@ -324,6 +349,7 @@ export function openAppSession(sessionId) {
           const proof = crypto.sign(null, message, identity.privateKey).toString("base64");
           const authenticated = await appRequest({ tool: "authenticate_session", sessionId, leaseToken: lease.token, publicKey: identity.publicKey, proof }, { timeoutMs: 3_000, signal: null });
           if (!authenticated?.ok) throw Object.assign(new ExecError(authenticated?.error?.message ?? "Computer host authentication was refused"), { code: authenticated?.error?.code ?? "host_authentication_required" });
+          lease.keepsSavedBlocks = authenticated.host_saved !== false;
         }
         if (socket.destroyed) throw Object.assign(new ExecError("Computer session closed during authentication"), { code: "app_session_closed" });
       } catch (error) {
@@ -388,6 +414,10 @@ export async function appSessionRequest(request, options = {}) {
         throw Object.assign(new ExecError("the local helper session restarted — rebind with open_application and observe before acting"), { code: "remote_session_restarted" });
       }
       reply = await withBlocks();
+    }
+    if (reply?.lifts !== undefined) {
+      noteLifts(sessionId, lease, reply.lifts);
+      delete reply.lifts;
     }
     return reply;
   } finally { if (request.tool === "close_session") { lease.deliberate = true; lease.socket.destroy(); } }
