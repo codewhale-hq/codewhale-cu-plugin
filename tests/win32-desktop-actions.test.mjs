@@ -1,0 +1,184 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import win32 from "../src/backends/win32.mjs";
+import * as exec from "../src/exec.mjs";
+
+const DESKTOP = { skip: process.platform !== "win32" || process.env.CU_WINDOWS_DESKTOP_TESTS !== "1", timeout: 120_000 };
+const SOURCE = fileURLToPath(new URL("./fixtures/windows-controls.cs", import.meta.url));
+const aim = (element, app) => ({ ...element, type: "element", app_ref: app.app_ref, windowIndex: 0,
+  x: element.position.x + element.size.w / 2, y: element.position.y + element.size.h / 2 });
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function fixture(t, dir, { left = 60, topmost = false } = {}) {
+  const title = `CU actions ${crypto.randomUUID()}`;
+  const log = path.join(dir, `${crypto.randomUUID()}.log`);
+  fs.writeFileSync(log, "");
+  const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command",
+    "$ErrorActionPreference='Stop'; Add-Type -Path $env:CU_FIXTURE_SOURCE -ReferencedAssemblies System.Windows.Forms,System.Drawing; [WindowsControlsFixture]::Run($env:CU_FIXTURE_TITLE, $env:CU_FIXTURE_LOG, [int]$env:CU_FIXTURE_LEFT, $env:CU_FIXTURE_TOP -eq '1')"],
+  { stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, CU_FIXTURE_SOURCE: SOURCE, CU_FIXTURE_TITLE: title, CU_FIXTURE_LOG: log, CU_FIXTURE_LEFT: String(left), CU_FIXTURE_TOP: topmost ? "1" : "0" } });
+  let errors = "";
+  child.stderr.on("data", (chunk) => { errors += chunk; });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  t.after(async () => { if (child.exitCode === null) child.kill(); await exited; });
+  const lines = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean);
+  const saw = async (line, ms = 5_000) => {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      if (lines().includes(line)) return true;
+      assert.equal(child.exitCode, null, errors);
+      await wait(50);
+    }
+    assert.fail(`expected "${line}"; saw ${JSON.stringify(lines().slice(-6))} ${errors}`);
+  };
+  await saw("ready", 40_000);
+  return { title, pid: child.pid, lines, saw, app_ref: { name: title } };
+}
+
+test("Windows desktop actions: text, menus, lists, pointer, minimized, covered and frozen windows report what really happened", DESKTOP, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-win-actions-"));
+  const before = process.env.CODEWHALE_CU_RECORDINGS_DIR;
+  process.env.CODEWHALE_CU_RECORDINGS_DIR = dir;
+  const backend = win32.create({ exec: { ...exec, persistentInputOwner: true } });
+  t.after(async () => {
+    await backend.closeSession();
+    if (before === undefined) delete process.env.CODEWHALE_CU_RECORDINGS_DIR; else process.env.CODEWHALE_CU_RECORDINGS_DIR = before;
+  });
+  const [app, other] = await Promise.all([fixture(t, dir), fixture(t, dir, { left: 700 })]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+
+  const look = async (label, role, from = app) => {
+    const state = await backend.get_app_state({ app_ref: from.app_ref, detail: "full" });
+    const element = state.elements.find((e) => e.label === label && (!role || e.role === role));
+    assert.ok(element, `${label} is missing from ${JSON.stringify(state.elements.map((e) => `${e.role} ${e.label}`))}`);
+    return aim(element, from);
+  };
+  const opened = await backend.open_application({ name: app.title });
+  assert.equal(opened.launched, false);
+
+  await t.test("a click presses the control and says how", async () => {
+    const pressed = await backend.left_click({ target: await look("Press me") });
+    assert.equal(pressed.action_sent, true);
+    assert.equal(pressed.pointer_moved, false);
+    await app.saw("pressed");
+  });
+
+  await t.test("text reaches the field with accents, emoji and new lines, and replacing keeps nothing behind", async () => {
+    const text = "Dear Zoë,\nnaïve “quotes” 😀\nEnd";
+    assert.equal((await backend.type({ target: await look("Body"), text })).verified, true);
+    await app.saw(`body ${text.replaceAll("\n", "\\n")}`);
+    assert.equal((await backend.key({ target: await look("Body"), text: "ctrl+a" })).verified, true);
+    assert.equal((await backend.type({ target: await look("Body"), text: "new" })).verified, true);
+    await app.saw("body new");
+    assert.equal((await backend.get_value({ target: await look("Body") })).value, "new");
+    assert.equal((await backend.select_text({ target: await look("Body"), text_range: [1, 2] })).text, "ew");
+    await backend.type({ target: await look("Body"), text: "o" });
+    await app.saw("body no");
+  });
+
+  await t.test("set_value on a file dialog is the name that gets saved", async () => {
+    await backend.left_click({ target: await look("Save dialog") });
+    let name;
+    for (let i = 0; i < 40 && !name; i++) {
+      await wait(150);
+      const state = await backend.get_app_state({ app_ref: app.app_ref, detail: "full" });
+      const field = state.elements.find((e) => e.role === "Edit" && /^File name/.test(e.label));
+      const save = state.elements.find((e) => e.role === "Button" && e.label === "Save");
+      if (field && save) name = { field: aim(field, app), save: aim(save, app) };
+    }
+    assert.ok(name, "the save dialog never became readable");
+    assert.equal((await backend.set_value({ target: name.field, value: "chosen name" })).verified, true);
+    await backend.left_click({ target: name.save });
+    await app.saw("save chosen name.txt");
+  });
+
+  await t.test("menus work by title, ignore capitals and the final dots, and explain what is missing", async () => {
+    await backend.invoke_menu({ path: ["file", "save as"] });
+    await app.saw("menu save as");
+    await backend.invoke_menu({ path: ["Tools", "OPTIONS"] });
+    await app.saw("strip options");
+    await assert.rejects(backend.invoke_menu({ path: ["File", "Locked"] }), (error) => error.code === "menu_item_disabled");
+    await assert.rejects(backend.invoke_menu({ path: ["File", "Nope"] }), (error) => error.code === "menu_item_not_found" && /Save As/.test(error.message));
+    assert.equal(app.lines().includes("menu locked"), false);
+  });
+
+  await t.test("a drop-down takes a listed choice and refuses an unknown one", async () => {
+    const combo = async () => aim((await backend.get_app_state({ app_ref: app.app_ref, detail: "full" })).elements.find((e) => e.role === "ComboBox"), app);
+    assert.equal((await backend.set_value({ target: await combo(), value: "Green" })).verified, true);
+    await app.saw("combo Green");
+    await assert.rejects(backend.set_value({ target: await combo(), value: "Purple" }), (error) => error.code === "option_not_found");
+  });
+
+  await t.test("scrolling says whether anything moved", async () => {
+    const down = await backend.scroll({ target: await look("Rows", "List"), direction: "down", amount: 3 });
+    assert.equal(down.moved, true);
+    await backend.scroll({ target: await look("Rows", "List"), direction: "up", amount: 50 });
+    const top = await backend.scroll({ target: await look("Rows", "List"), direction: "up", amount: 1 });
+    assert.equal(top.moved, false);
+    assert.match(top.note, /top/);
+    const glow = await look("Glow");
+    const lit = await backend.scroll({ target: { type: "coordinate", x: glow.x, y: glow.y, app_ref: app.app_ref }, direction: "up", amount: 1 });
+    assert.equal(lit.moved, false, "a control that lights up under the pointer has not scrolled");
+  });
+
+  await t.test("clicks and drags land on the exact point", async () => {
+    const canvas = await look("Canvas");
+    const at = (x, y) => ({ type: "coordinate", x: canvas.position.x + x, y: canvas.position.y + y, app_ref: app.app_ref });
+    await backend.right_click({ target: at(33, 21) });
+    await app.saw("down Right 33,21");
+    await backend.double_click({ target: at(60, 40) });
+    await app.saw("double");
+    await backend.left_click_drag({ from_target: at(100, 30), to: at(240, 110) });
+    await app.saw("down Left 100,30");
+    await app.saw("up 240,110");
+  });
+
+  await t.test("a window that stays on top is never clicked by mistake", async () => {
+    const cover = await fixture(t, dir, { topmost: true });
+    const canvas = await look("Canvas");
+    await assert.rejects(backend.left_click({ target: { type: "coordinate", x: canvas.position.x + 50, y: canvas.position.y + 50, app_ref: app.app_ref } }), (error) => error.code === "point_covered");
+    assert.equal(cover.lines().some((line) => line.startsWith("down")), false);
+    await backend.kill_app({ pid: cover.pid, force: true }).catch(() => {});
+  });
+
+  await t.test("one name for an app leads to all of its names", async () => {
+    const identity = await backend.identify_app({ name: app.title });
+    assert.equal(identity.pid, app.pid);
+    assert.ok(identity.aliases.includes("powershell") && identity.aliases.some((alias) => /^Windows PowerShell/.test(alias)), JSON.stringify(identity));
+  });
+
+  await t.test("a minimized window stays minimized and is never shown as a picture", async () => {
+    await backend.open_application({ name: other.title });
+    await backend.left_click({ target: await look("Minimize", "Button", other) });
+    let listed;
+    for (let i = 0; i < 20 && !listed?.minimized; i++) {
+      await wait(100);
+      listed = (await backend.list_windows()).windows.find((w) => w.title === other.title);
+    }
+    assert.equal(listed?.minimized, true);
+    assert.ok((await backend.get_app_state({ app_ref: other.app_ref, detail: "full" })).elements.length > 5);
+    await assert.rejects(backend.screenshot({ app_ref: other.app_ref }), (error) => error.code === "window_minimized");
+    assert.equal((await backend.list_windows()).windows.find((w) => w.title === other.title)?.minimized, true);
+  });
+
+  await t.test("a frozen app fails quickly and holds up nothing else", async () => {
+    await backend.open_application({ name: app.title });
+    const press = await look("Press me");
+    const freeze = await look("Freeze");
+    await backend.left_click({ target: freeze }).catch(() => {});
+    await app.saw("frozen");
+    const started = Date.now();
+    await assert.rejects(backend.left_click({ target: press }), (error) => error.code === "app_not_responding");
+    assert.ok(Date.now() - started < 5_000, "the frozen app held the call too long");
+    const again = Date.now();
+    assert.equal((await backend.get_app_state({ app_ref: other.app_ref, detail: "full" })).found, true);
+    assert.ok(Date.now() - again < 3_000, "a frozen app slowed another app down");
+    await app.saw("thawed", 12_000);
+    assert.equal(app.lines().filter((line) => line === "pressed").length, 1);
+  });
+});

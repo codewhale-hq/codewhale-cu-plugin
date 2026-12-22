@@ -147,9 +147,12 @@ The Linux source candidate adds an approval and Pause/Stop window; neither
 platform has qualified exact-window targeting or a signed installer, and both
 are excluded from the plugin's public host eligibility until those gates pass.
 Their raw input uses the shared desktop
-and must not be treated as background control. Windows semantic mutations
-bind the observed window and element runtime identities and refuse stale
-paths. See the
+and must not be treated as background control. On Windows, buttons, text
+fields, menus and scroll areas are used through UI Automation without moving
+the cursor or taking focus where the app allows it. Everything else takes the
+foreground briefly, says so in the result, and restores the person's window
+and cursor. Windows semantic mutations bind the observed window and element
+runtime identities and refuse stale paths. See the
 [publication review](docs/PUBLICATION_REVIEW.md) and
 [porting plan](docs/PORTING.md).
 The SSH route remains experimental. See the platform-specific
@@ -417,10 +420,12 @@ to the window on `up`. Return to `activate: false` when the foreground step
 ends.
 
 `activate: false` is the default on every platform, not just macOS: Windows
-launches the app minimized and Linux hands focus back to the previous window
-after launch. Raw input on Windows and Linux is still shared-surface by
-nature — background there means the launch does not steal focus, not that
-input becomes background-safe.
+and Linux hand focus back to the previous window after launch. Raw input on
+Windows and Linux is still shared-surface by nature. On Windows, actions that
+go through UI Automation do run in the background; clicks by position, drags,
+wheel scrolling and most typing need the foreground for a moment, and their
+results report `foreground_taken`, `foreground_restored`, `pointer_moved` and
+`pointer_restored`.
 
 The binding receipt exposes `input_scope`, `shared_pointer: false`,
 `pointer_route: "pid-routed"` and `isolated_desktop: false`. The preview title distinguishes background app
@@ -628,8 +633,9 @@ permission** — it never guesses and never half-acts.
 - **macOS** — Accessibility + Screen Recording for the app (or, in direct
   mode, for the terminal that hosts the server). python3+pyobjc or cliclick
   improves cursor reads.
-- **Windows** — PowerShell (built in). Recording is unavailable pending
-  session-owned recorder cleanup.
+- **Windows** — PowerShell (built in). It cannot control windows that run as
+  administrator, UAC prompts or the lock screen. Recording is unavailable
+  pending session-owned recorder cleanup.
 - **Linux** — X11: xdotool, wmctrl, scrot or imagemagick, xclip, and ffmpeg
   for recording (`x11grab`); Python 3 and xmodmap for non-ASCII typing;
   python3-pyatspi for the accessibility tree.
@@ -651,8 +657,8 @@ permission** — it never guesses and never half-acts.
 | Ability | macOS | Windows | Linux | HarmonyOS |
 |---|---|---|---|---|
 | Accessibility tree | Native Accessibility API | UIAutomation | AT-SPI (pyatspi) | `uitest dumpLayout` |
-| Raw input | Native CGEvent to the selected process | user32 SendInput/mouse_event (PowerShell) | xdotool (X11); virtual keyboard and pointer on sway/Hyprland; refused on other Wayland compositors | `uitest uiInput` |
-| Screenshots | `screencapture` | .NET CopyFromScreen | scrot/import (X11), grim (Wayland) | `snapshot_display` |
+| Raw input | Native CGEvent to the selected process | UI Automation first, then user32 SendInput | xdotool (X11); virtual keyboard and pointer on sway/Hyprland; refused on other Wayland compositors | `uitest uiInput` |
+| Screenshots | `screencapture` | Window capture (PrintWindow), then .NET CopyFromScreen | scrot/import (X11), grim (Wayland) | `snapshot_display` |
 | Recording | ScreenCaptureKit → .mov (no recorder overlay) | unavailable pending owned cleanup | ffmpeg `x11grab` → .mp4 (X11); unavailable on Wayland | snapshot-series + ffmpeg mux |
 | Clipboard | pbcopy/pbpaste | Get/Set-Clipboard | xclip/xsel, wl-clipboard | fail-closed (not exposed by hdc) |
 
@@ -799,7 +805,7 @@ foreground/cursor observer: `node scripts/verify-background-macos.mjs`.
 Older per-family receipts do not establish background isolation — details in
 [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
 
-**Not live-verified:** macOS non-Retina and mixed-DPI, Windows, Wayland beyond headless sway,
+**Not live-verified:** macOS non-Retina and mixed-DPI, Windows scaling other than 100% and multiple displays, Wayland beyond headless sway,
 HarmonyOS, SSH remote — implemented, no device receipts. A
 [same-document native editing comparison](parity/results/native-text-comparison-darwin-2026-09-07.json)
 completed 5/5 trials with each of Codewhale and Codex; it covers one workflow,
@@ -838,9 +844,10 @@ npm run build:app     # bundles into dist/ (compiles the mac launcher when clang
 ```
 
 Proven levels are separated: local live (this Mac: darwin) > mocked transport
-(ssh protocol, harmony backend logic) > code-complete (win32/linux paths,
-implemented to their documented tool interfaces but only verifiable on those
-platforms).
+(ssh protocol, harmony backend logic) > code-complete (paths implemented to
+their documented tool interfaces but only verifiable on those platforms).
+Windows has been run live on one Windows 11 machine with one display at 100%
+scaling.
 
 This repository supplies the independently installed Computer Use plugin and
 native helper. Codewhale installs and updates the plugin through Connectors

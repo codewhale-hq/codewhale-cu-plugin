@@ -610,7 +610,7 @@ export const TOOLS = [
     inputSchema: { type: "object", required: ["target", "action"], properties: { target: elementTargetSchema, action: { type: "string" }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "invoke_menu", description: "macOS: invoke an app menu item by title path (e.g. [\"File\",\"New\"]). For Save use key cmd+s on a window ref; for Close use the window close button.",
+    name: "invoke_menu", description: "Invoke an app menu item by title path (e.g. [\"File\",\"New\"]) on macOS and Windows. For Save prefer key cmd+s (macOS) or ctrl+s (Windows) on a window ref; for Close use the window close button.",
     inputSchema: {
       type: "object", required: ["path"],
       properties: {

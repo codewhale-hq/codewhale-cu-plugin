@@ -54,9 +54,9 @@ const SECRET_ROLE = /secure|password/i;
 function ownText(el) {
   if (SECRET_ROLE.test(`${el.role} ${el.subrole ?? ""}`)) return "";
   const value = typeof el.value === "string" ? el.value.trim() : "";
-  return el.role === "AXStaticText" ? value || nameOf(el) : nameOf(el) || value;
+  return el.role === "AXStaticText" || el.role === "Text" ? value || nameOf(el) : nameOf(el) || value;
 }
-const NAMED_BY_CONTENT = /^(AX(Row|Cell|Button|Link|MenuButton|PopUpButton|CheckBox|RadioButton))$/;
+const NAMED_BY_CONTENT = /^(AX(Row|Cell|Button|Link|MenuButton|PopUpButton|CheckBox|RadioButton)|Button|Hyperlink|SplitButton|MenuItem|ListItem|DataItem|TreeItem|TabItem|CheckBox|RadioButton)$/;
 
 export function innerText(elements) {
   const unnamed = new Map();
@@ -66,7 +66,7 @@ export function innerText(elements) {
   });
   if (!unnamed.size) return new Map();
   for (const el of list) {
-    if (!Array.isArray(el?.path) || el.role === "AXImage") continue;
+    if (!Array.isArray(el?.path) || el.role === "AXImage" || el.role === "Image") continue;
     const text = ownText(el);
     if (!text) continue;
     for (let len = 0; len < el.path.length; len += 1) {
@@ -131,6 +131,8 @@ function diffSemanticSignature(el, raw) {
     value: el.value !== undefined ? el.value : (raw?.value ?? null),
     focused: (el.focused ?? raw?.focused) === true,
     enabled: el.enabled === false || raw?.enabled === false ? false : true,
+    selected: (el.selected ?? raw?.selected) === true,
+    expanded: el.expanded ?? raw?.expanded ?? null,
     actions,
   };
   return JSON.stringify(sig);
@@ -165,6 +167,9 @@ export function formatElementLine(el, { rawEl = null, stateId = null, prefix = "
   if (desc && ![label, valStr, helpStr].includes(desc)) line += ` desc="${desc}"`;
   if ((el.focused ?? src.focused) === true) line += " (focused)";
   if (el.enabled === false || src.enabled === false) line += " (disabled)";
+  if ((el.selected ?? src.selected) === true) line += " (selected)";
+  if (typeof (el.expanded ?? src.expanded) === "boolean") line += (el.expanded ?? src.expanded) ? " (expanded)" : " (collapsed)";
+  if ((el.offscreen ?? src.offscreen) === true) line += " (out of view)";
   if (altActions.length) line += ` actions=[${altActions.join(",")}]`;
   if (hasGeo) line += ` (${Math.round(pos.x)},${Math.round(pos.y)} ${Math.round(sz.w)}×${Math.round(sz.h)})`;
   if (ref) line += ` [${ref}]`;

@@ -880,6 +880,8 @@ async function decisionForLocalRef(instance, computerId, ref, cachedApps) {
   if (!isStrict() && !consent.anyDenied(computerId)) return { state: "allowed", ref };
   const keys = consent.appKeys(ref);
   if (!keys.length) return { state: "undecided", unverified: isStrict(), ref };
+  const blocked = await consent.blockedIdentity(computerId, ref, instance);
+  if (blocked) return { state: "denied", ref: blocked };
   const direct = consent.decisionFor(computerId, keys);
   const restricted = isStrict() && consent.hostExclusions(computerId).some(key => key !== "scope:foreground");
   if (direct.state === "denied" || (direct.state === "allowed" && direct.via !== "scope:host" && !restricted && !consent.anyDenied(computerId))) return { state: direct.state, ref };
@@ -1084,7 +1086,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
   if (tool === "platform") return { ok: true, platform: process.platform };
   const refusal = policyRefusal(tool, req.args ?? {}, computerId);
   if (refusal) return { ok: false, platform: process.platform, tool, error: refusal };
-  if (controlMode !== "ready") return { ok: false, error: { code: `control_${controlMode}`, message: `Computer Use is ${controlMode} by the user. Wait for them to resume it in the menu bar.` } };
+  if (controlMode !== "ready") return { ok: false, error: { code: `control_${controlMode}`, message: `Computer Use is ${controlMode} by the user. Wait for them to resume it in the ${process.platform === "win32" ? "notification area" : "menu bar"}.` } };
   const generation = controlGeneration;
   const key = `${computerId}:${sessionId}`;
   let session = sessions.get(key);
@@ -1255,6 +1257,13 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         }
         if (killedPid != null) appWriters.delete(`${computerId}:${killedPid}`);
         if (cleared) onStateChange();
+      }
+      if (tool === "open_application" && data?.resolved && computerId === "local") {
+        const blocked = await consent.blockedIdentity(computerId, data.resolved, instance);
+        if (blocked) {
+          await withSignal(null, () => instance.rollbackBinding?.()).catch(() => {});
+          return { ok: false, error: refRefusal("denied", blocked) };
+        }
       }
       if (tool === "open_application" && data?.resolved) {
         clearObserveTimer(session);

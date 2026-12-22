@@ -189,9 +189,11 @@ Once the GUI is the right interface: observe once, act once, then verify.
    (click → type → key return → get_value).
    macOS provides background element actions; Linux AT-SPI support depends
    on the control. Windows semantic mutations bind the observed window and
-   element identities and refuse a stale path; they are untested on Windows.
-   Windows and Linux are development backends: do not assume their raw
-   input is background-safe or that native Pause/Stop controls are available.
+   element identities and refuse a stale path. On Windows most element
+   actions work in the background; when an app only accepts real input, its
+   window comes forward briefly and the receipt says so
+   (`foreground_taken`, `foreground_restored`, `pointer_moved`). Linux is a
+   development backend: do not assume its raw input is background-safe.
 5. When accessibility cannot read visible text, macOS supports
    `get_app_state({app_ref, include_ocr:true})`. Pass `ocr_region:[x,y,w,h]`
    in screen points to recognize one rect instead of the whole window. This
@@ -226,8 +228,8 @@ Once the GUI is the right interface: observe once, act once, then verify.
    the same wait.
 6. Verify with a fresh observation or a task oracle before claiming success.
    `action_sent: true` means it may already have happened — never replay.
-   On macOS `type` also reports `verified`: `false` (with
-   `verification_required: "screenshot"`) means the focused control's value
+   On macOS and Windows `type` also reports `verified`: `false` (with
+   `verification_required`) means the focused control's value
    did not reflect the text, so confirm with a screenshot before relying on
    the input.
 
@@ -303,9 +305,11 @@ semantics do not make an unverified input safe to replay.
   - **Preview:** The nonactivating preview panel is off by default; enable only
     when the user asks to watch (`preview(enabled:true)`).
 - Windows/Linux: `open_application` still defaults to `activate:false` —
-  Windows launches the app minimized and Linux hands focus back to the
-  previous window — but raw input there is foreground by nature;
-  UIA/AT-SPI element actions are the precise path.
+  Windows opens the app behind the current window and Linux hands focus back
+  to the previous window — but raw input there is foreground by nature;
+  UIA/AT-SPI element actions are the precise path. On Windows, Start menu
+  names such as `Settings` work, and a menu or list that closes when its
+  window loses focus needs `activate:true`.
 - HarmonyOS: `uitest` synthesizes touches; there is no hover or cursor.
 
 ## Keyboard

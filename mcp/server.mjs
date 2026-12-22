@@ -557,6 +557,8 @@ function rasterToPoints(computerId, x, y, rasterId) {
   return { x: (r.origin?.x ?? 0) + x / scale, y: (r.origin?.y ?? 0) + y / scale, rasterId: r.raster_id };
 }
 
+const REFUSED_BEFORE_LOOKING = new Set(["control_paused", "control_stopped", "app_denied", "screen_locked", "app_not_responding", "elevated_window"]);
+
 /**
  * Normalize a target into backend form: points for coordinates, resolved
  * element for elements. Element targets are revalidated against the live
@@ -585,7 +587,8 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
     let fresh = null;
     if (resolve) {
       const res = await resolve({ app_ref: state.app_ref, windowIndex: element.windowIndex ?? 0, path: element.path,
-        ...(element.native_ref ? { native_ref: element.native_ref, role: element.role, label: element.label } : {}) });
+        ...(element.native_ref ? { native_ref: element.native_ref, role: element.role, label: element.label } : {}),
+        ...(element.runtime_id ? { runtime_id: element.runtime_id, window_runtime_id: element.window_runtime_id, role: element.role, label: element.label } : {}) });
       const latestId = latestStateByComputer.get(computer.id);
       const staleExtra = latestId && appStates.has(latestId) ? { current_state_id: latestId } : null;
       if (!res?.found || !res.element) {
@@ -597,7 +600,8 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
       }
       // In-place replacement: same role and geometry but a different label is
       // still a different element (e.g. "Load" → "Confirm").
-      if (fresh.label !== element.label) {
+      const retitledWindow = element.role === "Window" && element.path?.length === 1 && !!element.runtime_id;
+      if (fresh.label !== element.label && !retitledWindow) {
         throw new ServerError("element_stale", `element ${target.index} of ${where} changed label (${element.label} → ${fresh.label}) — call get_app_state again`, staleExtra);
       }
     }
@@ -620,7 +624,8 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
     // substitute whichever element happens to occupy an oversized AX center.
     const c = { x: Math.round(pos.x + sz.w / 2), y: Math.round(pos.y + sz.h / 2) };
     return { ...c, strategy: "a11y-center", role: element.role, label: element.label, app_ref: state.app_ref,
-      windowIndex: element.windowIndex ?? 0, path: element.path, native_ref: element.native_ref, reacquired: moved };
+      windowIndex: element.windowIndex ?? 0, path: element.path, native_ref: element.native_ref, reacquired: moved,
+      ...(element.runtime_id ? { runtime_id: element.runtime_id, window_runtime_id: element.window_runtime_id } : {}) };
   }
   throw new ServerError("bad_target", "target must be {type:'coordinate',x,y} or {type:'element',index} (state_id optional to pin a specific observation)");
 }
@@ -760,7 +765,7 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
   const sliced = cap != null ? rows.slice(start, start + cap) : rows.slice(start);
   const view = sliced.map((el) => {
     if (full) return el;
-    const { path, windowIndex, ...rest } = el;
+    const { path, windowIndex, runtime_id, window_runtime_id, ...rest } = el;
     if (!compact) return rest;
     const row = { index: rest.index, role: rest.role };
     if (rest.label != null && String(rest.label) !== "") {
@@ -779,6 +784,9 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
     if (typeof rest.description === "string" && rest.description.trim() !== "" && ![rest.label, rest.value, rest.help].includes(rest.description)) row.description = rest.description.slice(0, 80);
     if (rest.focused === true) row.focused = true;
     if (rest.enabled === false) row.enabled = false;
+    if (rest.selected === true) row.selected = true;
+    if (typeof rest.expanded === "boolean") row.expanded = rest.expanded;
+    if (rest.offscreen === true) row.offscreen = true;
     if (Array.isArray(rest.actions) && rest.actions.length > 0) row.actions = rest.actions;
     return row;
   });
@@ -799,7 +807,8 @@ function fitStatePayload(data, budget) {
   let elements = payload.elements ?? [];
   const matched = payload.matched ?? elements.length;
   while (elements.length > 4 && json.length > budget) {
-    elements = elements.slice(0, Math.max(4, Math.floor(elements.length / 2)));
+    const fits = Math.min(elements.length - 1, Math.floor(elements.length * budget * 0.95 / json.length));
+    elements = elements.slice(0, Math.max(4, fits));
     payload = {
       ...payload,
       elements,
@@ -814,7 +823,17 @@ function fitStatePayload(data, budget) {
   return payload;
 }
 
-async function invokeType(invoke, prepared) {
+function typingRoute(computer, current, backend) {
+  const windows = computerPlatform(computer, backend) === "win32";
+  return { whole: windows && current, keepTarget: windows };
+}
+
+async function invokeType(invoke, prepared, { whole = false, keepTarget = false } = {}) {
+  const lines = prepared.press_enter === true || /[\r\n]/.test(String(prepared.text ?? ""));
+  if (whole) {
+    const typed = await invoke("type", prepared);
+    return lines ? { ...typed, text_verified: typed.verified === true, newlines_as_return: true } : typed;
+  }
   const text = String(prepared.text ?? "");
   const pressEnter = prepared.press_enter === true;
   const parts = text.split(/\r\n|\n|\r/);
@@ -830,7 +849,7 @@ async function invokeType(invoke, prepared) {
       textVerified &&= part.verified === true;
     }
     if (i < parts.length - 1 || (pressEnter && i === parts.length - 1)) {
-      steps.push(await invoke("key", { text: "return" }));
+      steps.push(await invoke("key", { text: "return", ...(keepTarget && rest.target ? { target: rest.target } : {}) }));
     }
   }
   const last = steps.at(-1) ?? { action_sent: true };
@@ -1239,8 +1258,10 @@ async function frontmostApp(computer) {
  * spelling covers the others. Returns {verdict, ref} where ref is the richest
  * identity known (for the refusal's app field and alias merging).
  */
-async function consentForRef(computer, ref) {
+async function consentForRef(computer, ref, backend = null) {
   if (!isStrict() && !consent.anyDenied(computer.id)) return { verdict: { state: "undecided" }, ref };
+  const blocked = await consent.blockedIdentity(computer.id, ref, backend);
+  if (blocked) return { verdict: { state: "denied" }, ref: blocked };
   const identityKeys = (identity) => consent.appKeys({ bundle_id: identity.bundle_id, name: identity.name });
   let known = ref;
   if (!identityKeys(ref).length) {
@@ -1275,7 +1296,7 @@ function launchIdentityRefs(args) {
  * call targets no app. Throws ServerError consent_required / app_denied /
  * foreground_denied.
  */
-async function consentCheck(computer, name, args) {
+async function consentCheck(computer, name, args, backend = null) {
   if (computer.transport !== "local" || computer.owned === true) return null;
   const refs = [];
   let implicit = null;
@@ -1339,7 +1360,7 @@ async function consentCheck(computer, name, args) {
   if (wholeScreen && (computer.platform ?? process.platform) === "darwin") {
     const front = await frontmostApp(computer);
     if (front) {
-      const { verdict, ref: known } = await consentForRef(computer, front);
+      const { verdict, ref: known } = await consentForRef(computer, front, backend);
       if (verdict.state === "denied") {
         throw new ServerError("app_denied",
           `the user denied access to ${known.name ?? known.bundle_id ?? `pid ${known.pid}`} on this computer, and it is in front, so a whole-screen capture would show it — capture another app with app_ref, or ask the user (consent {action:"revoke"} lifts a deny).`,
@@ -1353,7 +1374,7 @@ async function consentCheck(computer, name, args) {
     // to consent to — observation never named one either, so there is nothing
     // a recorded decision could match.
     if (!ref || !consent.appKeys(ref).length) continue;
-    const { verdict, ref: known } = await consentForRef(computer, ref);
+    const { verdict, ref: known } = await consentForRef(computer, ref, backend);
     const desc = known.name ?? known.bundle_id ?? (known.pid ? `pid ${known.pid}` : "the application");
     const arg = known.bundle_id ?? known.name ?? (known.pid ? `pid:${known.pid}` : "the app");
     if (verdict.state === "denied") {
@@ -1461,7 +1482,8 @@ const CONFIRM_TOOLS = new Set(["left_click", "double_click", "triple_click", "le
 // Entering text into a field labelled "Send to" activates nothing.
 const TEXT_ROLE = /text|edit|entry|search|combo|field/i;
 const CONTAINER_ROLE = /window|application|group|scroll|split|toolbar|area|document|pane|frame|list|table|outline|sheet|dialog|browser|menubar|^menu$|AXMenu$/i;
-const PRESSABLE_ROLE = /^AX(Button|Link|MenuButton|PopUpButton)$/;
+const PRESSABLE_ROLE = /^(AX(Button|Link|MenuButton|PopUpButton)|Button|Hyperlink|SplitButton|MenuItem|ListItem|DataItem|TreeItem|TabItem|CheckBox|RadioButton)$/;
+const canActivate = (role) => PRESSABLE_ROLE.test(role) || (!CONTAINER_ROLE.test(role) && !TEXT_ROLE.test(role));
 const CONFIRM_TTL_MS = 5 * 60_000;
 const confirmations = new Map(); // token -> {hash, tool, label, app, expires, confirmed}
 
@@ -1469,6 +1491,20 @@ function stableJson(value) {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   if (value && typeof value === "object") return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(",")}}`;
   return JSON.stringify(value ?? null);
+}
+
+function controlAt(point, state) {
+  let best = null;
+  const inner = innerText(state.elements);
+  for (const [i, el] of (state.elements ?? []).entries()) {
+    const role = String(el.role ?? "");
+    const label = [el.label, el.title, el.description].find((v) => typeof v === "string" && v.trim())
+      ?? (PRESSABLE_ROLE.test(role) ? inner.get(i) : null);
+    if (!label || !el.position || !el.size || !canActivate(role)) continue;
+    const inside = point.x >= el.position.x && point.y >= el.position.y && point.x < el.position.x + el.size.w && point.y < el.position.y + el.size.h;
+    if (inside && (!best || el.size.w * el.size.h < best.area)) best = { label, area: el.size.w * el.size.h };
+  }
+  return best ? { label: best.label, last: best.label, app: state.app_ref ?? null } : null;
 }
 
 /** The control a call would activate, as {label, app}, or null when none is known. */
@@ -1485,6 +1521,9 @@ function activatedControl(computer, name, args) {
       if (custom && IRREVERSIBLE_LABEL.test(custom)) return { label: custom, last: custom, app: state.app_ref ?? null };
       const label = [element.label, element.title, element.description].find((v) => typeof v === "string" && v.trim())
         ?? (PRESSABLE_ROLE.test(String(element.role ?? "")) ? innerText(state.elements).get(state.elements.indexOf(element)) : null);
+      if (element.role === "Text" && element.position && element.size) {
+        return controlAt({ x: element.position.x + element.size.w / 2, y: element.position.y + element.size.h / 2 }, state);
+      }
       if (!label || TEXT_ROLE.test(String(element.role ?? ""))) return null;
       return { label, last: label, app: state.app_ref ?? null };
     } catch { return null; }
@@ -1495,21 +1534,11 @@ function activatedControl(computer, name, args) {
   try { point = target.space === "screen" ? { x: target.x, y: target.y } : rasterToPoints(computer.id, target.x, target.y); } catch { return null; }
   const st = appStates.get(latestStateByComputer.get(computer.id));
   if (!st || (st.computerId && st.computerId !== computer.id)) return null;
-  let best = null;
-  const inner = innerText(st.elements);
-  for (const [i, el] of (st.elements ?? []).entries()) {
-    const label = [el.label, el.title, el.description].find((v) => typeof v === "string" && v.trim())
-      ?? (PRESSABLE_ROLE.test(String(el.role ?? "")) ? inner.get(i) : null);
-    const role = String(el.role ?? "");
-    if (!label || !el.position || !el.size || CONTAINER_ROLE.test(role) || TEXT_ROLE.test(role)) continue;
-    const inside = point.x >= el.position.x && point.y >= el.position.y && point.x < el.position.x + el.size.w && point.y < el.position.y + el.size.h;
-    if (inside && (!best || el.size.w * el.size.h < best.area)) best = { label, area: el.size.w * el.size.h };
-  }
-  return best ? { label: best.label, last: best.label, app: st.app_ref ?? null } : null;
+  return controlAt(point, st);
 }
 
-function confirmationCheck(computer, name, args, control = activatedControl(computer, name, args), activates = CONFIRM_TOOLS.has(name), repeated = 0) {
-  if (!activates || computer.owned === true) return;
+function confirmationCheck(computer, name, args, control = activatedControl(computer, name, args), applies = CONFIRM_TOOLS.has(name), repeated = 0) {
+  if (!applies || computer.owned === true) return;
   if (!control || (!repeated && !IRREVERSIBLE_LABEL.test(control.last))) return;
   const { computer: _computer, ...callArgs } = args;
   const hash = crypto.createHash("sha256").update(stableJson([computer.id, name, callArgs, control.label])).digest("hex");
@@ -1545,7 +1574,7 @@ async function focusedControlCheck(computer, name, args, focusedOf) {
   if (!presses) return;
   const ctl = await focusedOf();
   const role = String(ctl?.role ?? "");
-  if (!ctl || TEXT_ROLE.test(role) || CONTAINER_ROLE.test(role)) return;
+  if (!ctl || !canActivate(role)) return;
   const label = [ctl.label, ctl.description].find((v) => typeof v === "string" && v.trim());
   if (presses > 1 && isStrict()) return confirmationCheck(computer, name, args, { label: label ?? (role || "the focused control"), last: label ?? role, app: ctl.app ?? null }, true, presses);
   if (!label) return;
@@ -1995,7 +2024,7 @@ async function callTool(params, bindWhen = null) {
     if (localExecutor?.kind === "app") binding.appExec = localExecutor;
     const helperOwnsConsent = computer.owned !== true && localExecutor?.kind === "app" && Number(localExecutor.app?.hostTrustProtocol) >= 1;
     if (!helperOwnsConsent) {
-      try { gateResult = await consentCheck(computer, name, args); }
+      try { gateResult = await consentCheck(computer, name, args, localExecutor && localExecutor.kind !== "app" && computer.owned !== true ? await getBackend(computer, binding) : null); }
       catch (error) {
         if (error?.code !== "consent_required" || name !== "open_application" || computer.transport !== "local" || computer.owned === true || !consent.appKeys(args).length) throw error;
         if (localExecutor?.kind !== "app" || !(Number(localExecutor.app?.consentProtocol) >= 1)) throw error;
@@ -2123,7 +2152,10 @@ async function callTool(params, bindWhen = null) {
       };
       const resolve = async (req) => {
         const rep = await remoteCall({ tool: "resolve_element", args: req }, { timeoutMs: 30_000 });
-        if (!rep?.ok) return { found: false, element: null, reason: rep?.error?.code ?? "remote_error" };
+        if (!rep?.ok) {
+          if (REFUSED_BEFORE_LOOKING.has(rep?.error?.code)) throw new ServerError(rep.error.code, rep.error.message);
+          return { found: false, element: null, reason: rep?.error?.code ?? "remote_error" };
+        }
         return rep.data;
       };
       const wireArgs = await prepareArgs(computer, name, args, resolve, sink);
@@ -2170,7 +2202,7 @@ async function callTool(params, bindWhen = null) {
             pairedShotError = new ServerError("unsupported_on_backend", '"screenshot" is not available on this remote');
           }
         } else {
-          data = name === "type" ? await invokeType(invoke, wireArgs) : await invoke(backendMethod, wireArgs);
+          data = name === "type" ? await invokeType(invoke, wireArgs, typingRoute(computer, ex.app?.lineInput === 1)) : await invoke(backendMethod, wireArgs);
         }
         trackedOk = true;
         trackedResult = data;
@@ -2272,7 +2304,7 @@ async function callTool(params, bindWhen = null) {
           }
         } else {
           data = await withStepPacing(pacing, () => (name === "type"
-            ? invokeType((tool, a) => backend[BACKEND_METHOD[tool] ?? tool](a), cleanPrepared)
+            ? invokeType((tool, a) => backend[BACKEND_METHOD[tool] ?? tool](a), cleanPrepared, typingRoute(computer, backend.lineInput === true, backend))
             : backend[backendMethod](cleanPrepared)));
         }
         trackedOk = true;
@@ -2378,6 +2410,15 @@ async function callTool(params, bindWhen = null) {
     // Binding a different app retires this computer's element cache: a bare
     // index must never silently address the previous app's observation —
     // under a concurrent user that mistake clicks the wrong window.
+    if (name === "open_application" && data?.resolved && !helperOwnsConsent && computer.transport === "local" && computer.owned !== true) {
+      const blocked = await consent.blockedIdentity(computer.id, data.resolved, binding.backend);
+      if (blocked) {
+        await binding.backend.rollbackBinding?.();
+        throw new ServerError("app_denied",
+          `the user denied access to ${blocked.name ?? `pid ${blocked.pid}`} on this computer — do not work around it; only they can change it (consent {action:"revoke"}).`,
+          { app: blocked });
+      }
+    }
     if (name === "open_application" && data?.resolved) {
       if (data.launched === true && computer.transport === "local") consent.noteLaunched(computer.id, data.resolved);
       boundApps.set(computer.id, data.resolved);

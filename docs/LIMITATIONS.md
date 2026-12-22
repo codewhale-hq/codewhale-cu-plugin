@@ -195,10 +195,12 @@ the default local flow. Shared-input yielding still applies to both.
 - **App approval covers foreground selection on every local platform** —
   `activate:true` uses that app's permission without another prompt; a recorded
   foreground denial still blocks it. Only macOS has a real background/foreground split:
-  `activate:false` on Windows launches minimized and on Linux re-restores
-  focus after launch; raw input on both is still shared-surface by nature,
-  so background there means "don't steal focus on launch", not
-  "background-safe input".
+  `activate:false` on Windows and Linux restores focus after launch; raw
+  input on both is still shared-surface by nature. On Windows, UI Automation
+  actions run in the background, while clicks by position, drags, wheel
+  scrolling and most typing take the foreground briefly and restore the
+  person's window and cursor. With no app chosen, input goes to the whole
+  screen and the cursor stays where it was used.
 - **Legacy remembered decisions are not native host trust.** Host-signed app
   entries are keyed by computer id. They do not replace native enrollment, and
   re-registering a computer does not confer new authority.
@@ -335,7 +337,7 @@ family table below.
 
 The menu-bar setup panel, practice check and verified updater are macOS
 features. The Linux source candidate has a GTK approval and Pause/Stop window;
-Windows still uses host-side permission probes and the stop tool. No signed
+The Windows preview has a tray icon with Pause, Resume and Stop. No signed
 installer qualification is claimed for those platforms. The self-contained
 macOS bundle requires macOS 13.5+ (its pinned Node runtime minimum).
 
@@ -365,7 +367,7 @@ Every row marked **untested** in the matrix's "Platforms" table appears here:
 | macOS Retina | local 0.2.1 development receipts on one arm64 Mac (macOS 26.1): 26-task run 129/130, dynamic-page retry 5/5, upload retry 5/5; all 27 workflows have five-trial passing evidence, with earlier failures retained; final artifact and full Codex parity remain separate |
 | macOS non-Retina | code-complete; every macOS receipt so far is from a 2x display |
 | macOS mixed | code-complete, no receipts (mixed-scale display moves are unprobed live) |
-| Windows | Qualification in progress. PowerShell/user32 input contracts and controlled WinForms UIA/capture acceptance run in canonical Windows CI. Semantic mutations bind the observed window and leaf runtime IDs and refuse stale paths. Browser discovery uses native vendor installation folders. An interactive parity driver exists (`scripts/lib/desktop-win32.mjs`, `parity/tasks.win32.json`, `parity/win32-probe.ps1`); installed-Engine, mixed-DPI, raw-input interference, signed installer and user onboarding remain unqualified. Windows uses a shared console session. The backend names the window that receives keyboard and pointer input (`input_owner`) and reads the focused control (`focused_control`), so the consent ledger and the irreversible-action confirmation apply on the direct, desktop-helper and ssh routes; that code is source-only and has not been run on Windows (CW-7440). Held input needs the desktop helper, which has no Windows pause/stop control. |
+| Windows | Qualification in progress. Used live on one Windows 11 machine (build 26300, one display at 100% scaling) in Calculator, Notepad, File Explorer, Settings, Paint, Chrome, Edge, VS Code, and WinForms and Tk test apps. Controlled WinForms acceptance runs in canonical Windows CI. Semantic mutations bind the observed window and leaf runtime IDs and refuse stale paths. Browser discovery uses native vendor installation folders. An interactive parity driver exists (`scripts/lib/desktop-win32.mjs`, `parity/tasks.win32.json`, `parity/win32-probe.ps1`); scaling other than 100%, mixed-DPI, a second display, switching keyboard layouts while typing, installed-Engine, signed installer and user onboarding remain unqualified. Windows uses a shared console session. The backend names the window that receives keyboard and pointer input (`input_owner`) and reads the focused control (`focused_control`), so the consent ledger and the irreversible-action confirmation apply on the direct, desktop-helper and ssh routes; the direct and desktop-helper routes have been run live, ssh has not. Held input and drags need the desktop helper. Known limits: windows that run as administrator are refused with `elevated_window`, and UAC prompts and the lock screen cannot be used. Some apps, such as Calculator, do not show an effect that can be read from the clicked button, so those clicks are reported as unverified. Pop-ups that close when they lose focus, such as the VS Code Command Palette, need `activate:true`. Text recognition and recording are unavailable. |
 | Wayland | sway: keyboard and pointer input through virtual devices (`src/backends/wayland-input.py`), attributed to the app the compositor names: the focused window's pid for keys, the window under the point for the pointer. Receipts: headless sway 1.9 with XWayland, direct route, repeats 5 at c24d746: 21 of 27 tasks demonstrated, 2 held-input rows untested on this route, `browser.upload` failing (GTK draws the file chooser with a header bar on Wayland, so Open is at the top right where the task's X11-layout click does not reach), `browser.unicode_type` failing (Chromium on Wayland drops 🐳; GTK3 receives it), `native.modal_dialog` failing (Tk's toolkit-modal dialog, as on Xvfb) and `native.unicode_type` 4/5, each with its reason in the receipt (`parity/results/linux-wayland-isolated-sway-2026-10-11.json`). Not exercised: a real sway login session, the desktop-helper route, multiple outputs, output scale other than 1. Hyprland uses the same path but is unit-tested only. Every other compositor, GNOME and KDE included, is observation only: screenshots (grim, wlroots only), the clipboard (wl-clipboard) and the AT-SPI tree; input is refused (`input_owner_unknown`) and `request_access` says why. Refused even on sway: a point where floating windows, or XWayland windows, of two different apps overlap (neither compositor reports that stacking, and XWayland routes by its own); pointer input with no coordinates (sway does not report the pointer position). Not covered by the attribution: layer-shell surfaces and popup menus are not in the compositor's window list, so a launcher holding keyboard focus or a menu extending over another app receives input attributed to the window beneath (X11 has the same gap for override-redirect windows; the AT-SPI popup guard still refuses keys while a menu is open in the owner). Recording is unavailable. A session counts as Wayland when `XDG_SESSION_TYPE=wayland` or the `WAYLAND_DISPLAY` socket exists, even with an XWayland `DISPLAY` set. |
 | HarmonyOS (hdc) | code-complete, no receipts (no device) |
 | SSH remote | experimental transport; persistent agent sessions (`agent --serve`) since 0.5.0, with one-shot fallback for older agents; no remote device receipts; see session limitation below |
@@ -716,12 +718,11 @@ standalone Linux on purpose: X does not release a button or key that a crashed
 client pressed through XTEST, so even an atomic drag can leave a stuck button
 if the server dies mid-gesture. Linux held gestures require the helper and its
 system approval setup. On Windows the helper route carries input once the backend names
-the receiving window (source-only, not yet run on Windows); held input still
-needs the helper and has no native stop control there. UWP and Store apps
-share one host process (`ApplicationFrameHost`), so one approval covers all
-of them, and the desktop belongs to `explorer`. Ordinary one-shot and
-semantic operations remain available according to the platform's capabilities.
-These command paths have local injected-runner tests, not fresh device proof.
+the receiving window, and held input is released by Stop. UWP and Store apps
+share one host process (`ApplicationFrameHost`); each is approved and blocked
+under its own name, the host's name is refused, and the desktop belongs to
+`explorer`. Ordinary one-shot and semantic operations remain available
+according to the platform's capabilities.
 
 Linux X11 recording runs ffmpeg `x11grab` as a child this server owns. The
 recording is finished by `recording_stop`, by session close, and when the

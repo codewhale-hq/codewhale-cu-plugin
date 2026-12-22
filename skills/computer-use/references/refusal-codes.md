@@ -38,8 +38,17 @@ stop; never change targets or routes to bypass it.
 | `background_focus_required` | strict approval mode, or a held chord / web value replacement, would need keyboard focus | use element targets; select the app with activate:true when the task needs focus |
 | `app_upgrade_required` | the running helper predates the brief focus lease | update and restart the Codewhale Computer Use app, or use an accessibility action |
 | `window_minimized` | the last raster shows a minimized window, which has no place on screen | act by element ref or key; ask the person to restore it for pixel input |
+| `point_covered` | Windows: another window stays on top of this point even with the app in front; nothing was sent | act by element ref, or ask the person to move that window |
+| `point_off_window` | Windows: the point is outside the app's window; nothing was sent | take a fresh screenshot and use its pixels |
+| `app_not_responding` | Windows: the app is frozen | other apps still work; observe it again later. If the receipt says input may have been sent, observe before retrying |
+| `elevated_window` | Windows: the app runs as administrator, so Windows blocks input to it | ask the person to do that step; never work around it |
+| `input_interrupted` | Windows: another window came to the front while typing or holding a key, so input stopped there | read the field to see how much arrived; do not send it all again |
+| `foreground_refused` | Windows did not let the app come forward; nothing was sent | use element refs, or try again when the person is not typing |
+| `option_not_found` | the list has no choice with that name; nothing changed | observe the list and use one of its names |
+| `dialog_open` | a dialog blocks the app's menus | deal with the dialog first |
+| `menu_item_ambiguous` | two items at that level have the same title | open the menu and choose by element ref |
 | `window_off_space` | the last raster shows a window on another Space; coordinates on it are not supported | use an element action, or ask the person to bring the window to this desktop |
-| `screen_locked` | the Mac is locked; apps cannot be read or controlled | stop and tell the person; nothing was sent, and only they can unlock |
+| `screen_locked` | the screen is locked or shows a secure prompt; apps cannot be read or controlled | stop and tell the person; nothing was sent, and only they can unlock |
 | `app_not_identified` | strict mode or observation has no named, bound or frontmost app | pass `app_ref`, or `open_application` first |
 | `bg_dispatch_unavailable` | the window-routed pointer cannot be resolved (strict mode or foreground denied) | update Computer Use, use element targets, or allow standard fallback |
 | `real_pointer_refused` | legacy `pointer_sequence` route was called | use `click`, `pointer`, `drag`, or `scroll` |

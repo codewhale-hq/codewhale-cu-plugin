@@ -143,7 +143,7 @@ function prepareTextRecognition(attempts = 3) {
 }
 
 function appInfo() {
-  return { id: APP_ID, name: APP_NAME, version: APP_VERSION, build, pluginRoot: PLUGIN_ROOT, sessionProtocol: 2, backgroundProtocol: 1, controlProtocol: 2, consentProtocol: consentController.helperConsent ? 1 : 0, hostTrustProtocol: hostTrustEnabled || managed ? 1 : 0, managedUpdateProtocol: managed ? 1 : 0, managed: managedStatus(), approval: approvalMode(), unbranded: effectiveUnbranded(), demoMode: effectiveDemoMode(), controlOwner, pid: process.pid, platform: process.platform, node: process.version, bundle, startedAt, socket: socketPath() };
+  return { id: APP_ID, name: APP_NAME, version: APP_VERSION, build, pluginRoot: PLUGIN_ROOT, sessionProtocol: 2, backgroundProtocol: 1, controlProtocol: 2, lineInput: process.platform === "win32" ? 1 : 0, consentProtocol: consentController.helperConsent ? 1 : 0, hostTrustProtocol: hostTrustEnabled || managed ? 1 : 0, managedUpdateProtocol: managed ? 1 : 0, managed: managedStatus(), approval: approvalMode(), unbranded: effectiveUnbranded(), demoMode: effectiveDemoMode(), controlOwner, pid: process.pid, platform: process.platform, node: process.version, bundle, startedAt, socket: socketPath() };
 }
 
 if (await hello({ timeoutMs: 1_500, includeGrants: false })) {
@@ -634,7 +634,7 @@ async function serve(conn) {
           const stopReason = leases.get(req.sessionId).stopReason;
           reply = stopReason === "user_stopped_sharing"
             ? { ok: false, error: { code: "sharing_stopped", message: "Screen sharing was stopped by the user; parked windows were returned and no input was sent." } }
-            : { ok: false, error: { code: "control_stopped", message: "The user stopped this computer session. Start a new task after they allow control in the menu bar." } };
+            : { ok: false, error: { code: "control_stopped", message: `The user stopped this computer session. Start a new task after they allow control in the ${process.platform === "win32" ? "notification area" : "menu bar"}.` } };
         } else if (req.tool === "unpark_container") {
           const res = await unparkSession(req.sessionId, { force: false });
           notifyControlState();

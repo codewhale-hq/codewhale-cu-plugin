@@ -121,6 +121,17 @@ export function appKeys(ref) {
   return keys;
 }
 
+export function identityKeys(app) {
+  const others = Array.isArray(app?.aliases) ? app.aliases.flatMap((name) => appKeys({ name })) : [];
+  return [...new Set([...appKeys(app), ...others])];
+}
+
+export async function blockedIdentity(computerId, ref, backend) {
+  if (!anyDenied(computerId) || typeof backend?.identify_app !== "function") return null;
+  const app = await backend.identify_app(ref);
+  return app && decisionFor(computerId, identityKeys(app)).state === "denied" ? { name: app.name ?? null, pid: app.pid ?? null, bundle_id: app.bundle_id ?? null } : null;
+}
+
 /** Split a caller-supplied app string into identity keys. */
 export function parseAppArg({ app, name, bundle_id, pid } = {}) {
   const ref = {};

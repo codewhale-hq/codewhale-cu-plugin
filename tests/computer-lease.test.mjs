@@ -8,12 +8,22 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { readLease, inputRefusal, watchLease, HUMAN_DRIVING, LEASE_UNREADABLE } from "../src/lease.mjs";
 import { LEASE_GATED_TOOLS, OBSERVATION_TOOLS } from "../src/tools.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-lease-"));
 const LEASE = path.join(dir, "lease.json");
+const BACKEND = path.join(dir, "backend.mjs");
+fs.writeFileSync(BACKEND, `
+import { create as fake } from ${JSON.stringify(pathToFileURL(path.join(ROOT, "tests/fixtures/fake-backend.mjs")).href)};
+import { createBrowser } from ${JSON.stringify(pathToFileURL(path.join(ROOT, "src/browser-cdp.mjs")).href)};
+export function create(options) {
+  const browser = createBrowser({ platform: process.platform });
+  return { ...fake(options), browser_status: browser.status, browser_navigate: browser.navigate };
+}
+`);
 const writeLease = (value) => {
   const tmp = `${LEASE}.tmp`;
   fs.writeFileSync(tmp, typeof value === "string" ? value : JSON.stringify(value));
@@ -75,7 +85,7 @@ test("watchLease fires when a person takes the lease", async () => {
 
 // ---- the real MCP server, with a lease file ----
 function startServer() {
-  const env = { ...process.env, CODEWHALE_CU_LEASE_FILE: LEASE, CODEWHALE_CU_APP: "off", CODEWHALE_CU_APP_WARM: "off",
+  const env = { ...process.env, CODEWHALE_CU_LEASE_FILE: LEASE, CODEWHALE_CU_APP: "off", CODEWHALE_CU_APP_WARM: "off", CODEWHALE_CU_TEST_BACKEND: BACKEND,
     CODEWHALE_CU_STATE_DIR: fs.mkdtempSync(path.join(dir, "state-")), CODEWHALE_CU_RECORDINGS_DIR: dir };
   const child = spawn(process.execPath, [path.join(ROOT, "mcp/server.mjs")], { env, stdio: ["pipe", "pipe", "ignore"] });
   child.stdin.write(hostKeysLine());
