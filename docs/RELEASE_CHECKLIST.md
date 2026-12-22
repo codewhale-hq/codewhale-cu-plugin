@@ -12,6 +12,37 @@ Release status is recorded in [CHANGELOG.md](../CHANGELOG.md). Records below
 come from one maintainer Mac (arm64, Retina) and are evidence, not a
 publication verdict.
 
+### 0.17.6 — published 2026-12-21 (PST)
+
+Frozen release source `4502243d833301dd128d3380f906c244c20e133a`, runtime
+`f3a09ab353447777`, published at 2026-12-22 04:39:28 UTC as Latest after a
+draft whose 11 asset SHA-256 digests matched the local files. Exact-source
+[three-platform CI](https://github.com/codewhale-hq/codewhale-cu-plugin/actions/runs/50971097568)
+passed (macOS 706 pass / 31 skip, Linux 673 / 64, Windows 658 / 79 plus 12
+controlled checks; zero failures) and
+[CodeQL](https://github.com/codewhale-hq/codewhale-cu-plugin/actions/runs/50971095733)
+passed. The local `npm test`: 737 tests, 706 pass, 0 fail, 31 platform skips.
+The CI-built portable archive equals a local `git archive` of the commit
+(`e5b6691b19d9…`). The Windows preview is that CI run's artifact.
+
+Apple accepted app `34edd966-68f3-4f63-a868-3a482e7061db` and disk image
+`8cc8e19b-9a27-4c0c-920c-114a499e7ae0`; both are stapled and Gatekeeper
+`Notarized Developer ID`. Mac ZIP `db018b9f6685…`, DMG `695c4bb48d2c…`.
+Anonymous latest-URL downloads of the DMG, ZIP, portable archive and
+`release.json` matched. The updater contract, run against the live release,
+offers 0.17.6 to a 0.17.5 app.
+
+Before publication the notarized app was installed on the maintainer Mac.
+`scripts/background-input.mjs` reported AppKit, Chrome and VS Code verified
+live, and a `run_actions` batch in Calculator read back 6 × 7 = 42.
+
+Open: the parity suite was not rerun for this version; a real updater apply
+from an installed 0.17.5, a clean-machine permission flow and a
+Desktop-managed install were not run; the two fixes made after the
+independent reviewer's clearance were tested but not reviewed again; Windows
+was not run on a real desktop. 0.17.0 through 0.17.5 have no record here;
+their release notes on GitHub carry their qualification.
+
 ### 0.16.3 — published 2026-11-12
 
 Frozen release source `0f0ee2342b9d58439f8c40c72a1fa2edddb45387`, runtime
@@ -737,6 +768,7 @@ receipts belong in a public issue.
 
 ## 5. Final actions — human-only, never scripted
 
+- [x] **Publish release** — v0.17.6 published 2026-12-21 (PST) at Hunter Bown’s direction ("Publish 0.17.6") by Claude Opus 5.6 from the authenticated maintainer session. Tag `4502243`, runtime `f3a09ab353447777`; exact-source three-platform CI 50971097568 and CodeQL 50971095733 passed; app/DMG notarized, stapled and Gatekeeper accepted; all 11 asset digests verified on the draft before publication and anonymous downloads verified after.
 - [x] **Publish release** — v0.16.3 published 2026-11-12 at Hunter Bown’s direction ("Release 0.16.3") by Claude Fable 5.2 from the authenticated maintainer session. Tag `0f0ee23`, runtime `364c70a90c6a84e4`; exact-source three-platform CI 43179370347 and CodeQL 43179371578 passed; app/DMG notarized, stapled and Gatekeeper accepted; all 11 asset digests verified on the draft before publication and anonymous downloads verified after.
 - [x] **Publish release** — v0.16.2 published 2026-11-11 (PST) at Hunter Bown’s direction ("release an updated version") by Claude Fable 5.2 from the authenticated maintainer session. Tag `283e2d3`, runtime `416cf8a9cb999971`; exact-source three-platform CI 43171433783 and CodeQL 43171434335 passed; app/DMG notarized, stapled and Gatekeeper accepted; all 11 asset digests verified on the draft before publication and anonymous downloads verified after. No installed end-to-end task preceded publication; one ran afterwards the same day (see 0.16.2 above).
 - [x] **Publish release** — v0.16.1 published 2026-11-05 (PST) at Hunter Bown’s direction ("Yes, release it") by Claude Opus 5.5 from the authenticated maintainer session. Tag `5b2466a`, runtime `4c743d2017143416`; exact-source three-platform CI 42157461728 and CodeQL 42157460794 passed; app/DMG notarized, stapled and Gatekeeper accepted; all 11 asset digests verified on the draft before publication and anonymous downloads verified after.
