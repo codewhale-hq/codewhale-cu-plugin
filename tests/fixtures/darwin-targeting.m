@@ -38,6 +38,7 @@ static AXError fixtureSet(AXUIElementRef element, CFStringRef name, CFTypeRef va
 #define AXUIElementSetAttributeValue fixtureSet
 #define AXIsProcessTrusted() true
 #define CU_TEST 1
+#define CU_TEST_WORKSPACE 1
 #define main unusedNativeMain
 #include "../../src/backends/darwin-accessibility.m"
 #undef main

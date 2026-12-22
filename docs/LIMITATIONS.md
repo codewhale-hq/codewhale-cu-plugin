@@ -766,6 +766,11 @@ recording-file listing remain available on every platform.
   backend state in the long-running daemon. New clients also require background
   protocol 1 so an older app cannot silently serve the preemption/scoping fixes.
   Bind explicitly at the start of a task.
+- **Text recognition needs a minute after an install or update on macOS** — the
+  system prepares its model once for each new version. The helper starts this in
+  the background when it opens. Until it finishes, `include_ocr:true` can take up
+  to 12 seconds and return `unavailable` with that reason. The accessibility data
+  is still returned; other requests wait for that call to finish.
 - **`request_access` cannot read macOS Screen Recording TCC state** — the probe
   can attempt a capture but cannot query the TCC database directly.
 - **`request_access` / `probe` now fail closed on Linux**: `no_session` when no

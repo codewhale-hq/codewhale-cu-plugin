@@ -161,6 +161,8 @@ test("hello reports macOS grants when the native helper provides them and omits 
     fs.rmSync(dir, { recursive: true, force: true });
   });
   let seq = 0;
+  const preparingBundle = path.join(dir, "preparing.app");
+  const slowBundle = path.join(dir, "slow-preparation.app");
   async function withBundleDaemon(bundlePath, fn, { timeoutMs = 500 } = {}) {
     const subDir = path.join(dir, `run-${++seq}`);
     fs.mkdirSync(subDir, { recursive: true });
@@ -169,7 +171,7 @@ test("hello reports macOS grants when the native helper provides them and omits 
       : path.join(subDir, "app.sock");
     process.env.CODEWHALE_CU_APP_SOCKET = endpoint;
     const child = spawn(process.execPath, [path.join(ROOT, "app", "daemon.mjs")], {
-      env: { ...process.env, CODEWHALE_CU_STATE_DIR: subDir, CODEWHALE_CU_APP_SOCKET: endpoint, CODEWHALE_CU_APP_BUNDLE: bundlePath },
+      env: { ...process.env, CODEWHALE_CU_STATE_DIR: subDir, CODEWHALE_CU_APP_SOCKET: endpoint, CODEWHALE_CU_APP_BUNDLE: bundlePath, CODEWHALE_CU_APP_WARM: [preparingBundle, slowBundle].includes(bundlePath) ? "on" : "off" },
       stdio: ["ignore", "ignore", "pipe"],
     });
     child.stderr.on("data", () => {});
@@ -237,6 +239,42 @@ test("hello reports macOS grants when the native helper provides them and omits 
     assert.equal(Object.hasOwn(fresh, "grants"), false);
     assert.ok(elapsedMs < 2_000, `expected hello in under 2000ms, got ${elapsedMs}ms`);
   }, { timeoutMs: 2_000 });
+
+  if (process.platform === "darwin") {
+    const preparingHelper = path.join(preparingBundle, "Contents", "MacOS", "accessibility");
+    const attempts = path.join(dir, "attempts");
+    fs.mkdirSync(path.dirname(preparingHelper), { recursive: true });
+    fs.writeFileSync(preparingHelper, `#!/bin/sh
+case "$1" in
+  *prepare_text_recognition*) echo x >> "${attempts}"; [ "$(wc -l < "${attempts}")" -ge 2 ] && echo '{"status":"ok"}' || echo '{"status":"unavailable"}' ;;
+  *) echo '{"trusted":true,"screen_recording":true}' ;;
+esac
+`, { mode: 0o755 });
+    await withBundleDaemon(preparingBundle, async () => {
+      const count = () => fs.existsSync(attempts) ? fs.readFileSync(attempts, "utf8").trim().split("\n").length : 0;
+      const deadline = Date.now() + 8_000;
+      while (count() < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal(count(), 2, "preparation retries in a new process and stops once ready");
+    }, { timeoutMs: 2_000 });
+
+    const slowHelper = path.join(slowBundle, "Contents", "MacOS", "accessibility");
+    const slowPid = path.join(dir, "slow-pid");
+    fs.mkdirSync(path.dirname(slowHelper), { recursive: true });
+    fs.writeFileSync(slowHelper, `#!/bin/sh
+case "$1" in
+  *prepare_text_recognition*) echo $$ > "${slowPid}"; exec sleep 30 ;;
+  *) echo '{"trusted":true,"screen_recording":true}' ;;
+esac
+`, { mode: 0o755 });
+    await withBundleDaemon(slowBundle, async () => {
+      const deadline = Date.now() + 8_000;
+      while (!(fs.existsSync(slowPid) && fs.readFileSync(slowPid, "utf8").trim()) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    }, { timeoutMs: 2_000 });
+    const pid = Number(fs.readFileSync(slowPid, "utf8"));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "shutdown ends text preparation");
+  }
 
   const realBundle = path.join(dir, "real.app");
   const realHelper = path.join(realBundle, "Contents", "MacOS", "accessibility");

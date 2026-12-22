@@ -925,7 +925,7 @@ function refRefusal(verdict, ref) {
   return { code: "consent_required", message: `${effectiveUnbranded() ? "Computer Use" : "Codewhale"} needs the user's permission to use ${desc} on this computer.` };
 }
 
-async function localConsentRefusal(tool, args, computerId, session, instance) {
+async function localConsentRefusal(tool, args, computerId, session, instance, implicit = {}) {
   if (computerId !== "local") return null;
   if (hasMalformedOrUnsupportedSelector(tool, args)) return null;
   const appExclusions = consent.hostExclusions(computerId).filter(key => key !== "scope:foreground");
@@ -1058,6 +1058,7 @@ async function localConsentRefusal(tool, args, computerId, session, instance) {
       }
       const verdict = await decisionForLocalRef(instance, computerId, front, cachedApps);
       if (refBlocked(verdict)) return blockedRefusal(verdict);
+      if (process.platform === "darwin" && IMPLICIT_FRONTMOST_TOOLS.has(tool)) Object.assign(implicit, { app_ref: { pid: front.pid }, name: front.name });
       return null;
     }
     if (isStrict() && typeof instance?.open_application === "function") {
@@ -1121,7 +1122,8 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       const instance = await backend(computerId, sessionId, persistentInputOwner);
       throwIfAborted();
       let rawArgs = req.args ?? {};
-      let consentRefusal = await localConsentRefusal(tool, rawArgs, computerId, session, instance);
+      const implicit = {};
+      let consentRefusal = await localConsentRefusal(tool, rawArgs, computerId, session, instance, implicit);
       if (consentRefusal?.code === "consent_required" && computerId === "local" && tool === "open_application" && typeof requestConsent === "function" && namedApps(tool, rawArgs).length) {
         if (rawArgs.activate === true && consent.foregroundDecision(computerId).state === "denied") return { ok: false, platform: process.platform, tool, error: { code: "foreground_denied", message: "the user denied foreground control on this computer" } };
         const app = Object.fromEntries(["name", "bundle_id", "pid"].filter((field) => rawArgs[field] != null).map((field) => [field, rawArgs[field]]));
@@ -1138,6 +1140,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         consentRefusal = await localConsentRefusal(tool, rawArgs, computerId, session, instance);
       }
       if (consentRefusal) return { ok: false, platform: process.platform, tool, error: consentRefusal };
+      if (implicit.app_ref && rawArgs.app_ref === undefined) rawArgs = { ...rawArgs, app_ref: implicit.app_ref };
       throwIfAborted();
       if (tool === "kill_app" || tool === "set_window_frame" || (tool === "open_application" && rawArgs.activate === true)) {
         const targetRef = tool === "set_window_frame"
@@ -1169,7 +1172,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         }
       } else if (!session.target && OBSERVE_TOOLS.has(tool)) {
         const ref = rawArgs.app_ref;
-        const hintName = ref?.name ?? ref?.bundle_id ?? (Number.isInteger(ref?.pid) ? `PID ${ref.pid}` : null) ?? session.displayTarget?.name ?? (rawArgs.display != null ? `Display ${rawArgs.display}` : "Screen");
+        const hintName = ref?.name ?? (ref && ref === implicit.app_ref ? implicit.name : null) ?? ref?.bundle_id ?? (Number.isInteger(ref?.pid) ? `PID ${ref.pid}` : null) ?? session.displayTarget?.name ?? (rawArgs.display != null ? `Display ${rawArgs.display}` : "Screen");
         const hintPid = Number.isInteger(ref?.pid) && ref.pid > 0 ? ref.pid : (session.displayTarget?.pid ?? 0);
         clearObserveTimer(session);
         session.displayTarget = { name: String(hintName).slice(0, 128), pid: hintPid, observedOnly: true };

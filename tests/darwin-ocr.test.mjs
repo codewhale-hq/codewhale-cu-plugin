@@ -44,6 +44,7 @@ function fixture(t, options = {}) {
     else if (request.tool === 'displays') body = [{ index: 1, scale: 2 }];
     else if (request.tool === 'recognize_text') {
       if (options.cancelled) return { code: -1, stdout: '', stderr: '', aborted: true };
+      if (options.preparing) return { code: -1, stdout: '', stderr: '', timedOut: true };
       body = options.ocr ?? { status: 'ok', engine: 'apple_vision', coordinate_space: 'raster_pixels', pixels: { w: 200, h: 100 }, blocks: [{ text: 'Invoice total', confidence: 0.92, bounds: { x: 20, y: 10, w: 40, h: 20 } }] };
     } else assert.fail(`unexpected native tool ${request.tool}`);
     return { code: 0, stdout: JSON.stringify(body), stderr: '' };
@@ -117,6 +118,14 @@ test('an older helper is refused before it can capture a different window', asyn
   assert.deepEqual(calls.map(call => call.tool), ['get_app_state', 'input_capabilities']);
 });
 
+test('OCR that is still being prepared by macOS says so and keeps AX state', async t => {
+  const { backend, observed } = fixture(t, { preparing: true });
+  const result = await backend.get_app_state({ app_ref: { pid: 731 }, include_ocr: true });
+  assert.deepEqual(result.elements, observed.elements);
+  assert.equal(result.ocr.status, 'unavailable');
+  assert.match(result.ocr.reason, /prepares it once after Computer Use is installed or updated/);
+});
+
 test('OCR cancellation remains cancellation', async t => {
   const { backend } = fixture(t, { cancelled: true });
   await assert.rejects(backend.get_app_state({ app_ref: { pid: 731 }, include_ocr: true }), error => error.code === 'cancelled');
@@ -139,13 +148,13 @@ int main(int argc,const char **argv) { @autoreleasepool {
   [[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:file atomically:YES];
   NSDictionary *recognized=cuRecognizeText(file);
   [@"invalid image" writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  NSDictionary *result=@{@"recognized":recognized,@"invalid":cuRecognizeText(file),@"missing":cuRecognizeText([file stringByAppendingString:@".missing"]),@"bounds":cuOCRPixelBounds(CGRectMake(.125,.25,.25,.5),1000,800),@"clipped":cuOCRPixelBounds(CGRectMake(-.5,-.5,2,2),1000,800)};
+  NSDictionary *result=@{@"recognized":recognized,@"invalid":cuRecognizeText(file),@"prepared":cuPrepareTextRecognition(),@"missing":cuRecognizeText([file stringByAppendingString:@".missing"]),@"bounds":cuOCRPixelBounds(CGRectMake(.125,.25,.25,.5),1000,800),@"clipped":cuOCRPixelBounds(CGRectMake(-.5,-.5,2,2),1000,800)};
   NSData *json=[NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
   puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
 } return 0; }`);
   const build = spawnSync('clang', ['-fobjc-arc', '-Os', '-framework', 'Cocoa', '-framework', 'Vision', source, '-o', binary], { encoding: 'utf8' });
   assert.equal(build.status, 0, build.stderr);
-  const run = spawnSync(binary, [image], { encoding: 'utf8', timeout: 20000 });
+  const run = spawnSync(binary, [image], { encoding: 'utf8', timeout: 180000 });
   assert.equal(run.status, 0, run.stderr);
   const result = JSON.parse(run.stdout);
   assert.equal(result.recognized.status, 'ok', JSON.stringify(result.recognized));
@@ -157,6 +166,8 @@ int main(int argc,const char **argv) { @autoreleasepool {
   assert.ok(second.bounds.y > 200 && second.bounds.y < 260, 'Vision lower-left coordinates became top-left raster coordinates');
   assert.deepEqual(result.bounds, { x: 125, y: 200, w: 250, h: 400 });
   assert.deepEqual(result.clipped, { x: 0, y: 0, w: 1000, h: 800 });
+  assert.equal(result.prepared.status, 'ok');
+  assert.ok(result.prepared.blocks.some(block => block.text.includes('Computer Use')), JSON.stringify(result.prepared));
   assert.equal(result.invalid.status, 'unavailable');
   assert.equal(result.missing.status, 'unavailable');
 });

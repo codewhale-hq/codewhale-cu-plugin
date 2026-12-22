@@ -19,6 +19,45 @@ static NSDictionary *cuOCRPixelBounds(CGRect box, size_t width, size_t height) {
   return @{ @"x":@(x), @"y":@(y), @"w":@(right-x), @"h":@(bottom-y) };
 }
 
+static NSDictionary *cuRecognizeImage(CGImageRef image) {
+  size_t width=CGImageGetWidth(image),height=CGImageGetHeight(image);
+  if(!width || !height || width>50000000/height)
+    return cuOCRUnavailable(@"The captured window image exceeds the 50 megapixel OCR limit");
+  @try {
+    VNRecognizeTextRequest *request=[VNRecognizeTextRequest new];
+    request.recognitionLevel=VNRequestTextRecognitionLevelAccurate;
+    // Preserve literal UI strings, including code, instead of correcting words.
+    request.usesLanguageCorrection=NO;
+    if(@available(macOS 13.0,*)) request.automaticallyDetectsLanguage=YES;
+    VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    NSError *error=nil;
+    if(![handler performRequests:@[request] error:&error]) {
+      if([error.domain hasPrefix:@"TextRecognition."])
+        return cuOCRUnavailable(@"macOS is still preparing text recognition. It does this once after Computer Use is installed or updated; try again in a minute");
+      return cuOCRUnavailable([NSString stringWithFormat:@"Apple Vision could not recognize this image: %@",error.localizedDescription?:@"unknown error"]);
+    }
+    NSMutableArray *blocks=[NSMutableArray array];
+    NSUInteger characters=0;
+    BOOL truncated=NO;
+    for(VNRecognizedTextObservation *observation in request.results) {
+      VNRecognizedText *candidate=[observation topCandidates:1].firstObject;
+      if(!candidate.string.length) continue;
+      if(blocks.count>=256 || characters+candidate.string.length>16000) { truncated=YES; break; }
+      CGRect box=observation.boundingBox;
+      if(!isfinite(box.origin.x) || !isfinite(box.origin.y) || !isfinite(box.size.width) || !isfinite(box.size.height)) continue;
+      NSDictionary *bounds=cuOCRPixelBounds(box,width,height);
+      if([bounds[@"w"] doubleValue]<=0 || [bounds[@"h"] doubleValue]<=0) continue;
+      [blocks addObject:@{ @"text":candidate.string, @"confidence":@(candidate.confidence), @"bounds":bounds }];
+      characters+=candidate.string.length;
+    }
+    return @{ @"status":@"ok", @"engine":@"apple_vision", @"coordinate_space":@"raster_pixels",
+              @"pixels":@{ @"w":@(width), @"h":@(height) }, @"blocks":blocks,
+              @"truncated":@(truncated), @"character_count":@(characters) };
+  } @catch(NSException *error) {
+    return cuOCRUnavailable([NSString stringWithFormat:@"Apple Vision is unavailable: %@",error.reason?:error.name]);
+  }
+}
+
 static NSDictionary *cuRecognizeText(NSString *file) {
   if(![file isKindOfClass:NSString.class] || !file.isAbsolutePath)
     return cuOCRUnavailable(@"OCR needs the captured window image");
@@ -41,37 +80,15 @@ static NSDictionary *cuRecognizeText(NSString *file) {
   NSBitmapImageRep *bitmap=[[NSBitmapImageRep alloc] initWithData:bytes];
   CGImageRef image=bitmap.CGImage;
   if(!image) return cuOCRUnavailable(@"The captured window image could not be decoded");
-  size_t width=CGImageGetWidth(image),height=CGImageGetHeight(image);
-  if(!width || !height || width>50000000/height)
-    return cuOCRUnavailable(@"The captured window image exceeds the 50 megapixel OCR limit");
-  @try {
-    VNRecognizeTextRequest *request=[VNRecognizeTextRequest new];
-    request.recognitionLevel=VNRequestTextRecognitionLevelAccurate;
-    // Preserve literal UI strings, including code, instead of correcting words.
-    request.usesLanguageCorrection=NO;
-    if(@available(macOS 13.0,*)) request.automaticallyDetectsLanguage=YES;
-    VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
-    NSError *error=nil;
-    if(![handler performRequests:@[request] error:&error])
-      return cuOCRUnavailable([NSString stringWithFormat:@"Apple Vision could not recognize this image: %@",error.localizedDescription?:@"unknown error"]);
-    NSMutableArray *blocks=[NSMutableArray array];
-    NSUInteger characters=0;
-    BOOL truncated=NO;
-    for(VNRecognizedTextObservation *observation in request.results) {
-      VNRecognizedText *candidate=[observation topCandidates:1].firstObject;
-      if(!candidate.string.length) continue;
-      if(blocks.count>=256 || characters+candidate.string.length>16000) { truncated=YES; break; }
-      CGRect box=observation.boundingBox;
-      if(!isfinite(box.origin.x) || !isfinite(box.origin.y) || !isfinite(box.size.width) || !isfinite(box.size.height)) continue;
-      NSDictionary *bounds=cuOCRPixelBounds(box,width,height);
-      if([bounds[@"w"] doubleValue]<=0 || [bounds[@"h"] doubleValue]<=0) continue;
-      [blocks addObject:@{ @"text":candidate.string, @"confidence":@(candidate.confidence), @"bounds":bounds }];
-      characters+=candidate.string.length;
-    }
-    return @{ @"status":@"ok", @"engine":@"apple_vision", @"coordinate_space":@"raster_pixels",
-              @"pixels":@{ @"w":@(width), @"h":@(height) }, @"blocks":blocks,
-              @"truncated":@(truncated), @"character_count":@(characters) };
-  } @catch(NSException *error) {
-    return cuOCRUnavailable([NSString stringWithFormat:@"Apple Vision is unavailable: %@",error.reason?:error.name]);
-  }
+  return cuRecognizeImage(image);
+}
+
+static NSDictionary *cuPrepareTextRecognition(void) {
+  NSBitmapImageRep *bitmap=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:400 pixelsHigh:120 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+  [NSGraphicsContext saveGraphicsState];
+  NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+  [NSColor.whiteColor setFill]; NSRectFill(NSMakeRect(0,0,400,120));
+  [@"Computer Use 42" drawAtPoint:NSMakePoint(20,40) withAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:32],NSForegroundColorAttributeName:NSColor.blackColor}];
+  [NSGraphicsContext restoreGraphicsState];
+  return cuRecognizeImage(bitmap.CGImage);
 }

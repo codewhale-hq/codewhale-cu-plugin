@@ -526,7 +526,7 @@ export const TOOLS = [
   },
   {
     name: "set_value", description: "Replace an element's full value and report readback `verified`. Element targets only.",
-    inputSchema: { type: "object", required: ["target", "value"], properties: { target: elementTargetSchema, value: { type: "string" }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target", "value"], properties: { target: elementTargetSchema, value: { type: "string" }, direct: { type: "boolean", description: "One accessibility write, even in Demo Mode." }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "focus", description: "Focus an observed element through accessibility.",

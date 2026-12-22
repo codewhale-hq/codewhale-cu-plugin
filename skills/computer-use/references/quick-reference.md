@@ -88,7 +88,7 @@ waiting on explicit UI conditions (`wait_for`/`expect`).
 - `click {target, button?, clicks?, strategy?, post_action_wait?}` — left (1–3 clicks), right, or middle.
 - `type {text, target?, delivery?, press_enter?, post_action_wait?}` — Unicode-safe; verifies by readback where possible (`text_verified` preserved with `press_enter`). On macOS, `delivery:"events"` uses the confirmed window key-event route; never switch delivery mode to replay uncertain input.
 - `key {text, repeat?|duration?, target?, post_action_wait?}` — chords like `cmd+s` (macOS) / `ctrl+s` (Linux/Win); `duration` holds the key (0.05..30 s).
-- `set_value {target, value, post_action_wait?}` — semantic full-field replacement with readback `verified`. Strict mode refuses `value_not_verified` and stops batches; standard mode attaches a `hint` to click/focus and `type` instead when `verified:false`.
+- `set_value {target, value, direct?, post_action_wait?}` — semantic full-field replacement with readback `verified`; `direct:true` skips Demo Mode typing. Strict mode refuses `value_not_verified` and stops batches; standard mode attaches a `hint` to click/focus and `type` instead when `verified:false`.
 - `run_actions {steps, app_ref?, window_id?, delay_ms?, observe?}` — 1–64 steps with scope inheritance, shorthand actions, polling `find`, `wait_for`/`expect`, and optional final `observe`.
 - `run_script {code, timeout_ms?, max_calls?}` — sandboxed async JS with `cu.*` / `cu.app(...)` and per-call timing `trace`.
 - `select_text {target, text_range, post_action_wait?}` · `focus {target, post_action_wait?}`

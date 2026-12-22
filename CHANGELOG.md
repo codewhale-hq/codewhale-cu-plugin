@@ -1,9 +1,18 @@
 # Release notes
 
-## Unreleased
+## 0.17.6 — 2026-12-21
 
 - **macOS `browser` launch handoff (`src/browser-cdp.mjs`):** Treat a clean exit (`code 0`, no signal) from macOS `open -g -n -a ...` as a LaunchServices handoff rather than an immediate browser crash while continuing to fail fast on non-zero exits, signals, or spawn errors, so `browser { action: "start" }` connects on the first call once Chromium writes `DevToolsActivePort`.
 - **macOS `open_application` with absolute `.app` paths (`src/backends/darwin.mjs`, `src/app-handler.mjs`, `src/consent.mjs`, `mcp/server.mjs`):** Keep passing the full bundle path to `open -a` while normalizing `.app` paths (with or without trailing slashes) to the app basename for `app_info` polling, `kill_app`, writer locking, and consent/exclusion matching so launching a `.app` by absolute path binds immediately instead of hitting a 10 s `app_not_found` timeout.
+- **Slow first text recognition no longer jams Computer Use on macOS:** macOS prepares its recognition model once for each installed version, which can take a minute. The helper now does that in the background when it starts. A request that arrives too early gives up after 12 seconds, keeps the rest of the observation and says why, and later typing and screenshots work normally.
+- **Looking at the front app works without naming it:** `list_windows` and `get_app_state` with no app no longer fail with "application not found".
+- **Quitting an app reports what happened:** `kill_app` gives an app up to three seconds to quit and no longer says it is still running after it has quit. If the app really is still open, the result says why that can happen.
+- **Named window buttons:** Close, Minimize, Zoom and Full Screen buttons now have names instead of appearing as blank buttons.
+- **Shorter access message:** `request_access` says Computer Use is ready, or which access is needed, instead of describing permissions that are already on.
+- **Direct text replacement:** `set_value` accepts `direct: true` for one accessibility write while Demo Mode is on. Demo Mode typing remains the default.
+- **Clearer pointer errors on macOS:** A foreground pointer request with malformed steps now reports the bad step even when Accessibility access is off, instead of only reporting the missing permission.
+- **Removed the retired turn-hold command:** `codewhale-cu-turn-hold` served a runtime Codewhale no longer uses.
+- **Build dependency update:** Updated the build-only `semver` package for GHSA-rfgr-cjwv-66j6. The helper and plugin do not include it.
 
 ## 0.17.5 — 2026-12-07
 

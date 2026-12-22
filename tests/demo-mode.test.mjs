@@ -410,6 +410,12 @@ test("darwin backend keeps Demo Mode in background with a second neutral cursor,
   assert.equal(fieldClick.args.agent_pointer.x, 300);
   assert.equal(fieldClick.args.agent_pointer.y, 165);
   assert.equal(fieldClick.args.agent_pointer.demo_mode, true);
+  const typedBefore = calls.filter((c) => c.tool === "type").length;
+  const direct = await darwin.set_value({ target: textTarget, value: "Direct title", direct: true });
+  assert.equal(direct.strategy, "a11y");
+  assert.equal(direct.verified, true);
+  assert.equal(calls.at(-1).tool, "set_value");
+  assert.equal(calls.filter((c) => c.tool === "type").length, typedBefore);
   assert.ok(calls.some((c) => c.tool === "select_text"));
   const replaceTypeCall = calls.filter((c) => c.tool === "type").at(-1);
   assert.equal(replaceTypeCall.args.text, "Fresh title");

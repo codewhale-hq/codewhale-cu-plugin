@@ -123,6 +123,25 @@ function readMacGrants() {
   return pendingGrants;
 }
 
+let textPreparation = null;
+function prepareTextRecognition(attempts = 3) {
+  if (shuttingDown || process.platform !== "darwin" || !bundle || process.env.CODEWHALE_CU_APP_WARM === "off") return;
+  const helper = path.join(bundle, "Contents", "MacOS", "accessibility");
+  if (!fs.existsSync(helper)) return;
+  const child = textPreparation = execFile(helper, [JSON.stringify({ tool: "prepare_text_recognition" })], { timeout: 300_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 }, (error, stdout) => {
+    textPreparation = null;
+    if (shuttingDown) return;
+    let ready = false;
+    try { ready = !error && JSON.parse(stdout).status === "ok"; } catch {}
+    if (ready) return;
+    if (attempts > 1) return prepareTextRecognition(attempts - 1);
+    log("text recognition was not prepared; the first request may be slow");
+  });
+  child.unref();
+  child.stdout?.unref?.();
+  child.stderr?.unref?.();
+}
+
 function appInfo() {
   return { id: APP_ID, name: APP_NAME, version: APP_VERSION, build, pluginRoot: PLUGIN_ROOT, sessionProtocol: 2, backgroundProtocol: 1, controlProtocol: 2, consentProtocol: consentController.helperConsent ? 1 : 0, hostTrustProtocol: hostTrustEnabled || managed ? 1 : 0, managedUpdateProtocol: managed ? 1 : 0, managed: managedStatus(), approval: approvalMode(), unbranded: effectiveUnbranded(), demoMode: effectiveDemoMode(), controlOwner, pid: process.pid, platform: process.platform, node: process.version, bundle, startedAt, socket: socketPath() };
 }
@@ -718,12 +737,14 @@ if (!shuttingDown) server.listen(sock, () => {
       else writeRegistration({ id: APP_ID, path: bundle, launch });
     } catch (err) { log(`could not record launch command: ${err.message}`); if (managed) shutdown("managed registration unavailable"); }
   }
+  prepareTextRecognition();
   log(`v${APP_VERSION} listening on ${sock}${bundle ? ` (bundle ${bundle})` : " (bare, no bundle identity)"}`);
 });
 
 async function shutdown(signal, replyTo, reply) {
   if (shuttingDown) return;
   shuttingDown = true;
+  textPreparation?.kill("SIGKILL");
   log(`${signal}; shutting down`);
   server.close();
   // Windows keeps a named-pipe instance bound while accepted connections

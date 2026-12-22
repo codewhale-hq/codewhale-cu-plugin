@@ -1004,6 +1004,19 @@ test('set_window_frame validates geometry and the window index, then passes the 
   assert.equal(sent.args.window_id, 0);
 });
 
+test('an unbound observation omits the input app instead of sending null', async (t) => {
+  const { backend, calls } = stubBackend(t, (r) => (r.tool === 'list_windows' ? { windows: [] } : null));
+  await backend.list_windows({});
+  assert.equal('input_app_ref' in calls.find((c) => c.tool === 'list_windows').args, false);
+});
+
+test('kill_app explains an app that stayed open', async (t) => {
+  const { backend } = stubBackend(t, (r) => (r.tool === 'kill_app' ? { killed: false, pid: 321, name: 'TextEdit', force_used: false } : null));
+  const result = await backend.kill_app({ pid: 321 });
+  assert.equal(result.killed, false);
+  assert.match(result.note, /still open/);
+});
+
 test('kill_app validates its identity client-side and passes the native receipt through', async (t) => {
   const receipt = { killed: true, pid: 321, name: 'TextEdit', force_used: false };
   const { backend, calls } = stubBackend(t, (r) => (r.tool === 'kill_app' ? receipt : null));

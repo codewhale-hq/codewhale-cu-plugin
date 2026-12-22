@@ -104,6 +104,15 @@ test("native macOS AX engine compiles cleanly and enforces 12-attr batch, AXIden
     ],
   };
 
+  const controls = runTool("inspect_observation", {
+    app: { pid: 200 },
+    windows: [{ ...passiveWin, AXChildren: ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"].map((AXSubrole, i) => ({
+      AXRole: "AXButton", AXSubrole, AXPosition: { x: 10 + i * 20, y: 10 }, AXSize: { w: 14, h: 14 }, AXActions: ["AXPress"],
+    })) }],
+    interactive: true,
+  });
+  assert.deepEqual(controls.elements.filter((e) => e.role === "AXButton").map((e) => e.label), ["Close", "Minimize", "Zoom", "Full Screen"]);
+
   const passiveRes = runTool("inspect_observation", {
     app: { pid: 200 },
     windows: [passiveWin],
@@ -423,4 +432,26 @@ test("native macOS AX engine compiles cleanly and enforces 12-attr batch, AXIden
   assert.ok(typeof settleRes.foreground_changed === "boolean" || typeof settleRes.foreground_changed === "number");
   assert.equal(typeof settleRes.key_focus_released, "number");
   assert.ok(elapsed < 250, `expected 0ms deferred settle to return promptly, took ${elapsed}ms`);
+
+  const slow = path.join(dir, "slow-quit");
+  fs.writeFileSync(`${slow}.m`, `#import <Cocoa/Cocoa.h>
+@interface D : NSObject <NSApplicationDelegate> @end
+@implementation D
+- (void)applicationDidFinishLaunching:(NSNotification *)n { puts("ready"); fflush(stdout); }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { usleep(600000); return NSTerminateNow; }
+@end
+int main(void) { @autoreleasepool { NSApplication *a=NSApplication.sharedApplication; [a setActivationPolicy:NSApplicationActivationPolicyAccessory]; D *d=[D new]; a.delegate=d; [a run]; } return 0; }`);
+  const built = spawnSync("clang", ["-fobjc-arc", "-framework", "Cocoa", `${slow}.m`, "-o", slow], { encoding: "utf8" });
+  assert.equal(built.status, 0, built.stderr);
+  const app = spawn(slow, [], { stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => { try { app.kill("SIGKILL"); } catch {} });
+  await new Promise((resolve) => app.stdout.once("data", resolve));
+  const quit = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("kill_app did not reply")), 8_000);
+    replies.set(9001, (msg) => { clearTimeout(timer); resolve(msg); });
+    agent.stdin.write(`${JSON.stringify({ id: 9001, cmd: "execute", tool: "kill_app", args: { pid: app.pid } })}\n`);
+  });
+  assert.equal(quit.ok, true, JSON.stringify(quit));
+  assert.equal(quit.data.killed, true);
+  assert.equal(quit.data.force_used, false);
 });

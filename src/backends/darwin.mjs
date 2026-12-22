@@ -1171,7 +1171,7 @@ export function create({ exec }) {
         ...safeArgs,
         ...currentYieldArgs(wantsYield),
         ...(agentPointer ? { agent_pointer: agentPointer } : {}),
-        input_app_ref: state.inputApp,
+        ...(state.inputApp ? { input_app_ref: state.inputApp } : {}),
         foreground_input: effectiveForeground,
         ...(opts.activate_if_needed ? { activate_if_needed: true } : {}),
         ...(opts.allow_frontmost ? { allow_frontmost: true } : {}),
@@ -1184,8 +1184,8 @@ export function create({ exec }) {
         ? Math.min(120_000, Math.max(25_000, String(safeArgs?.text ?? "").length * 140 + 10_000))
         : opts.demo_mode && (tool === "bg_pointer" || tool === "hid_pointer")
           ? 45_000
-          : 20_000;
-      if (link?.nativeRpc) {
+          : tool === "recognize_text" ? 12_000 : 20_000;
+      if (link?.nativeRpc && tool !== "recognize_text") {
         const reply = await link.request("execute", { tool, args: input }, rpcTimeoutMs, { signal: currentSignal() });
         r = { code: reply?.ok ? 0 : 1, stdout: reply?.ok ? JSON.stringify(reply.data) : "", stderr: reply?.error ?? "native command owner disconnected",
           aborted: reply?.aborted === true, timedOut: !reply || reply.timed_out === true, spawned: reply?.request_dispatched !== false };
@@ -1203,7 +1203,7 @@ export function create({ exec }) {
       } else if (guarded && link) changes?.push({ observed: false });
     }
     if (r.aborted || r.timedOut || r.code !== 0) {
-      const error = new ExecError(r.aborted ? "computer request cancelled" : r.timedOut ? "native accessibility helper timed out" : r.stderr.trim() || "native accessibility helper failed", r);
+      const error = new ExecError(r.aborted ? "computer request cancelled" : r.timedOut ? (tool === "recognize_text" ? "Text recognition took too long. macOS prepares it once after Computer Use is installed or updated; try again in a minute" : "native accessibility helper timed out") : r.stderr.trim() || "native accessibility helper failed", r);
       if (r.aborted) error.code = "cancelled";
       else error.code = nativeErrorCode(error.message) ?? undefined;
       if (error.code === "sharing_stopped") {
@@ -1267,7 +1267,7 @@ export function create({ exec }) {
       const input = {
         ...safeArgs,
         ...currentYieldArgs(wantsYield),
-        input_app_ref: state.inputApp,
+        ...(state.inputApp ? { input_app_ref: state.inputApp } : {}),
         foreground_input: effectiveForeground,
         ...(opts.activate_if_needed ? { activate_if_needed: true } : {}),
         ...(opts.allow_frontmost ? { allow_frontmost: true } : {}),
@@ -2228,7 +2228,7 @@ export function create({ exec }) {
     const bundles = perms.screen_capture === "ok" ? [] : process.execPath.split(path.sep).filter((part) => part.endsWith(".app"));
     const screenRecordingApp = bundles[0]?.slice(0, -4);
     const setup = screenRecordingApp ? { screen_recording_app: screenRecordingApp, setup_hint: `Ask the person to turn on ${screenRecordingApp} in System Settings > Privacy & Security > Screen & System Audio Recording${bundles.length > 1 ? `. macOS grants screen capture to ${screenRecordingApp} because Computer Use runs inside it` : ""}, then quit and reopen it.` } : {};
-    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: "macOS does not expose Screen-Recording TCC state to CLI; a black/empty screenshot means Screen Recording permission is missing. Background window container mode is the default (window-scoped ScreenCaptureKit sharing + background accessibility and window-routed input without display reconfiguration or taking over the user's pointer or foreground; set CODEWHALE_CU_CONTAINER=virtual to opt into virtual display parking); foreground takeover requires explicit foreground consent or activate:true." };
+    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: perms.accessibility === "granted" && perms.screen_capture === "ok" ? "Ready. Apps are read and controlled in the background; the person keeps their pointer and front app unless you pass activate:true." : "Computer Use needs Accessibility and Screen & System Audio Recording access. The person grants both in System Settings > Privacy & Security." };
   }
 
   const api = {
@@ -2662,7 +2662,7 @@ export function create({ exec }) {
       return { action_sent: true, key, keyboard_delivery: opts.foreground_input ? "foreground-fallback" : state.foregroundInput ? "foreground-guarded" : "process", heldSec: d,
         ...(Number.isFinite(press?.yield_ms) && press.yield_ms > 0 ? { yield_ms: press.yield_ms } : {}) };
     },
-    set_value: async ({ target, value } = {}) => {
+    set_value: async ({ target, value, direct } = {}) => {
       if (target?.type !== "element") throw new ExecError("set_value needs an element target — {type:'element',index} from get_app_state");
       const autoBound = !state.inputApp ? await autoBindElement(target) : null;
       try {
@@ -2672,7 +2672,7 @@ export function create({ exec }) {
           const pt = await demoPointForElement(target);
           if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
         }
-        if (demoHumanize() && shouldPaceDemo() && typeof value === "string" && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea"].includes(target.role)) {
+        if (direct !== true && demoHumanize() && shouldPaceDemo() && typeof value === "string" && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea"].includes(target.role)) {
           try {
             await demoBeat();
             await requireBackgroundActions();
@@ -2798,7 +2798,7 @@ export function create({ exec }) {
       if (name !== undefined && !normalizedName) throw Object.assign(new ExecError("kill_app needs a non-empty name"), { code: "bad_args" });
       if (!normalizedName && !bundle_id && pid == null) throw Object.assign(new ExecError("kill_app needs name, bundle_id or pid"), { code: "bad_args" });
       const res = await native("kill_app", { ...(normalizedName ? { name: normalizedName } : {}), bundle_id, pid, force: force === true });
-      if (res?.killed !== true) return res;
+      if (res?.killed !== true) return { ...res, note: res?.force_used ? "The app has not exited yet. Check again before retrying." : "The app is still open. It may be asking the person to save changes; force: true discards unsaved work." };
       syncContainerGeneration();
       const killedPid = Number.isInteger(res?.pid) ? res.pid : (Number.isInteger(pid) ? pid : null);
       const killedBundle = typeof (res?.bundle_id ?? bundle_id) === "string" ? String(res?.bundle_id ?? bundle_id).trim().toLowerCase() : null;

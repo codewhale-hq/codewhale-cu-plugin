@@ -1151,6 +1151,10 @@ static NSMutableDictionary *cuInfoEx(AXUIElementRef el, NSInteger index, NSInteg
     if(cuIsBlankString(d[@"label"]) && !cuIsBlankString(d[@"help"])) {
       d[@"label"] = d[@"help"];
     }
+    if(cuIsBlankString(d[@"label"])) {
+      NSString *windowControl = @{@"AXCloseButton":@"Close", @"AXMinimizeButton":@"Minimize", @"AXZoomButton":@"Zoom", @"AXFullScreenButton":@"Full Screen"}[d[@"subrole"] ?: @""];
+      if(windowControl) d[@"label"] = windowControl;
+    }
   }
   BOOL earlyPassive = lazyActions && cuIsPassiveWrapperMeta(d) && (kids.count > 0 || [d[@"subrole"] isEqual:@"AXEmptyGroup"]);
   BOOL earlyCollapsed = skipCollapsed && cuIsCollapsedNode(d);
@@ -1894,11 +1898,13 @@ static BOOL axActivate(pid_t pid) {
   return e==kAXErrorSuccess;
 }
 static NSRunningApplication *cuFrontmostApplication(void) {
+#ifndef CU_TEST_WORKSPACE
   pid_t pid = cuAgentFrontPid();
   if(pid > 0) {
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if(app && !app.terminated) return app;
   }
+#endif
   return NSWorkspace.sharedWorkspace.frontmostApplication;
 }
 static void cuActivateForForeground(NSRunningApplication *app) {
@@ -1910,10 +1916,13 @@ static void cuActivateForForeground(NSRunningApplication *app) {
     for(int i=0; i<8 && !cuFrontmostIsPid(app.processIdentifier); i++) { cuCheckCancelled(); usleep(25000); }
   }
 }
+static BOOL cuHasExited(NSRunningApplication *app, pid_t pid) {
+  return app.isTerminated || (kill(pid,0)!=0 && errno==ESRCH);
+}
 static NSRunningApplication *resolve(NSDictionary *ref) {
   // Only omission selects the frontmost app. An explicit but malformed
   // identity must never redirect observation or input to the user's app.
-  if(!ref) return NSWorkspace.sharedWorkspace.frontmostApplication;
+  if(!ref) return cuFrontmostApplication();
   if(![ref isKindOfClass:NSDictionary.class] || !ref.count) return nil;
   for(id key in ref) {
     id value=ref[key];
@@ -2674,8 +2683,7 @@ static NSDictionary *windowAtPoint(NSArray *windows, CGPoint p) {
     }
     return @{@"found":@NO,@"skipped":skipped};
 }
-static NSDictionary *cuHidPointer(NSRunningApplication *inputApp, NSDictionary *args) {
-  cuRequireLease(args);
+static NSArray *cuHidPointerSteps(NSDictionary *args) {
   NSArray *steps=args[@"steps"];
   if(![steps isKindOfClass:NSArray.class] || !steps.count || steps.count>400)
     @throw [NSException exceptionWithName:@"args" reason:@"hid_pointer needs 1..400 steps" userInfo:nil];
@@ -2692,6 +2700,11 @@ static NSDictionary *cuHidPointer(NSRunningApplication *inputApp, NSDictionary *
         @throw [NSException exceptionWithName:@"args" reason:@"hid_pointer scroll must be [dx, dy]" userInfo:nil];
     }
   }
+  return steps;
+}
+static NSDictionary *cuHidPointer(NSRunningApplication *inputApp, NSDictionary *args) {
+  cuRequireLease(args);
+  NSArray *steps=cuHidPointerSteps(args);
   double yieldMs=cuYieldToUser(args);
   if(inputApp && [args[@"activate"] boolValue]) cuActivateForForeground(inputApp);
   NSArray *onScreen=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
@@ -2884,6 +2897,7 @@ static id execute(NSDictionary *p) {
   if([@[@"pointer_sequence",@"release_input"] containsObject:tool])
     @throw [NSException exceptionWithName:@"real_pointer_refused" reason:@"real_pointer_refused: legacy pointer_sequence is unsupported; use bg_pointer or hid_pointer" userInfo:nil];
   if([@[@"bg_key",@"bg_pointer",@"hid_pointer"] containsObject:tool]) cuRequireLease(args);
+  if([tool isEqual:@"hid_pointer"]) cuHidPointerSteps(args);
   cuOwnerPipe=[args[@"owner_pipe"] boolValue];
   if([tool isEqual:@"agent_cursor"]) {
     if(![args[@"hide"] boolValue] && [args[@"x"] isKindOfClass:NSNumber.class] && [args[@"y"] isKindOfClass:NSNumber.class]) {
@@ -2913,6 +2927,7 @@ static id execute(NSDictionary *p) {
   }
   if([tool isEqual:@"record"]) return cuRecord(args);
   if([tool isEqual:@"recognize_text"]) return cuRecognizeText(args[@"file"]);
+  if([tool isEqual:@"prepare_text_recognition"]) return cuPrepareTextRecognition();
 #ifdef CU_TEST
   if([tool isEqual:@"inspect_focus_control"]) { cuRequireLease(args); return @{@"allowed":@YES}; }
   if([tool isEqual:@"inspect_user_yield"]) {
@@ -3285,7 +3300,7 @@ static id execute(NSDictionary *p) {
     if([args[@"activate"] boolValue]) for(int i=0;i<120;i++) {
       cuCheckCancelled();
       if(cuFrontmostIsPid(a.processIdentifier)) break;
-      [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.025]];
+      usleep(25000);
     }
     NSInteger hiddenApps = 0;
     if([args[@"activate"] boolValue] && [args[@"demo_clean_stage"] boolValue]) {
@@ -3322,13 +3337,13 @@ static id execute(NSDictionary *p) {
     if([(target.bundleIdentifier?:@"") isEqual:@"net.codewhale.computer-use"] || tp==getpid() || tp==getppid())
       @throw [NSException exceptionWithName:@"protected" reason:@"the Computer Use helper and its host cannot be terminated by this plugin" userInfo:nil];
     [target terminate];
-    for(int i=0;i<60 && !target.isTerminated;i++) { cuCheckCancelled(); [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]]; }
+    for(int i=0;i<60 && !cuHasExited(target,tp);i++) { cuCheckCancelled(); usleep(50000); }
     BOOL forced=NO;
-    if(!target.isTerminated && [args[@"force"] boolValue]) {
+    if(!cuHasExited(target,tp) && [args[@"force"] boolValue]) {
       [target forceTerminate]; forced=YES;
-      for(int i=0;i<40 && !target.isTerminated;i++) { cuCheckCancelled(); [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]]; }
+      for(int i=0;i<40 && !cuHasExited(target,tp);i++) { cuCheckCancelled(); usleep(50000); }
     }
-    return @{@"killed":@(target.isTerminated),@"pid":@(tp),@"name":target.localizedName?:@"",@"force_used":@(forced)};
+    return @{@"killed":@(cuHasExited(target,tp)),@"pid":@(tp),@"name":target.localizedName?:@"",@"force_used":@(forced)};
   }
   if([tool isEqual:@"installed_apps"]) {
     // Installed catalog: the apps a person could open, running or not. Root +

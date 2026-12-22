@@ -44,11 +44,12 @@ test('app-handler forwards public list_windows arguments through the real Darwin
   const reply=await call('list_windows',{app_ref:ref});
   assert.equal(reply.ok,true,JSON.stringify(reply));
   assert.deepEqual(calls().at(-1).args.app_ref,ref);
+  const checked=process.platform==='darwin'?{pid:999}:undefined;
   await call('list_windows',{});
-  assert.equal(Object.hasOwn(calls().at(-1).args,'app_ref'),false,'omission must reach the resolver as omission');
+  assert.deepEqual(calls().at(-1).args.app_ref,checked,'an unnamed call must stay on the app that was checked');
   for(const tool of ['get_app_state','resolve_element']) {
     await call(tool,{});
-    assert.equal(Object.hasOwn(calls().at(-1).args,'app_ref'),false,`${tool} must not synthesize an empty reference`);
+    assert.deepEqual(calls().at(-1).args.app_ref,checked,`${tool} must stay on the app that was checked`);
   }
 });
 
