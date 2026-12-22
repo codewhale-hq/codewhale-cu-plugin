@@ -12,6 +12,19 @@ Release status is recorded in [CHANGELOG.md](../CHANGELOG.md). Records below
 come from one maintainer Mac (arm64, Retina) and are evidence, not a
 publication verdict.
 
+### 0.17.7 — candidate, 2026-12-22
+
+Not signed, tagged or published. Contents: the Windows work in pull request
+26, plus this version change.
+
+Open: a blocked app can become available again on macOS (see
+[limitations](LIMITATIONS.md); 0.17.6 behaves the same). The macOS app has not
+been built, signed, notarized or run for this version. Windows was used on one
+display at 100% scaling; other scaling, a second display, Office apps and the
+notification-area Pause and Stop were not tried. The last fixes to app blocks
+passed the automated and controlled desktop tests, but the pass through real
+Windows apps and the parity suite were not repeated after them.
+
 ### 0.17.6 — published 2026-12-21 (PST)
 
 Frozen release source `4502243d833301dd128d3380f906c244c20e133a`, runtime

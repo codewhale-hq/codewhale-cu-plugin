@@ -56,6 +56,14 @@ If the program behind a title cannot be checked, for example while Computer Use 
 stopped, only the title is blocked, and the
 reply says so.
 
+**Known gap on macOS (0.17.7 and earlier):** the macOS helper does not receive
+blocks that were made before it started. A block made while it runs is also
+lost when it restarts, unless the connection is saved as trusted in the
+Computer Use app. The blocked app can then be read and captured again, and
+nothing says so. Block the app while Computer Use is running, and block it
+again after a restart. The Windows helper is sent the session's blocks again
+and does not have this gap.
+
 If Windows cannot list the Start menu, input is refused while an app is blocked,
 because the blocked app could not be recognized under its other names.
 

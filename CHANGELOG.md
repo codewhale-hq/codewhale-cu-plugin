@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.17.7 — 2026-12-22
 
 Windows, checked in Calculator, Notepad, File Explorer, Settings, Paint, Chrome, Edge, VS Code and WinForms and Tk test apps on Windows 11 (one display at 100% scaling):
 
@@ -20,6 +20,10 @@ Windows, checked in Calculator, Notepad, File Explorer, Settings, Paint, Chrome,
 - **More controls in each reply, on every platform:** A window with many controls returns as many as fit instead of dropping half of them.
 - **A paused or stopped session says so:** Clicking a control while paused reported that the control was out of date. It now reports `control_paused` or `control_stopped`. On Windows the message points to the notification area.
 - **Tests no longer touch the person's computer:** `npm test` could delete old captures from the real Computer Use folder and, on Windows, sent one real click near the top left of the screen. It now uses its own temporary folder and a stand-in desktop.
+
+Known gap on macOS, not fixed in this release (0.17.6 has it too):
+
+- **A blocked app can become available again on a Mac.** This happens when the app was blocked before the Computer Use app was running, or when the Computer Use app restarts and this connection is not saved as trusted in it. The blocked app can then be read and captured again, with no warning. Until this is fixed, block the app while Computer Use is running, and block it again after a restart. If the connection is saved as trusted in the Computer Use app, blocks made while it runs are kept after a restart. See [limitations](docs/LIMITATIONS.md).
 
 ## 0.17.6 — 2026-12-21
 
