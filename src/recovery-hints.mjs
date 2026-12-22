@@ -184,6 +184,49 @@ export function recoveryHint(code, context = {}) {
         next_call: { tool: "computer", arguments: { action: "list" } },
       };
       break;
+    case "not_a_text_field":
+      entry = {
+        hint: "Click a text field or pass its element as target, then type again. To press the focused control, click it instead.",
+        next_call: observeCall(appRef),
+      };
+      break;
+    case "point_covered":
+      entry = {
+        hint: "Another window stays on top of this point: act on the control by element ref instead of by coordinate.",
+        next_call: observeCall(appRef),
+      };
+      break;
+    case "point_off_window":
+      entry = {
+        hint: "The window moved or changed size: take a fresh screenshot and use its pixels.",
+        next_call: { tool: "screenshot", arguments: appRef ? { app_ref: appRef } : {} },
+      };
+      break;
+    case "app_not_responding":
+      entry = {
+        hint: "This app is frozen. Other apps still work; observe it again after it recovers.",
+        next_call: observeCall(appRef),
+      };
+      break;
+    case "option_not_found":
+    case "dialog_open":
+      entry = {
+        hint: "Observe the app to see the choices or the dialog that is open now.",
+        next_call: observeCall(appRef),
+      };
+      break;
+    case "elevated_window":
+      entry = { hint: "Windows blocks input to apps running as administrator. Ask the person to do this step." };
+      break;
+    case "input_interrupted":
+      entry = { hint: "Another window came to the front partway. Read the field to see what arrived; do not send it all again." };
+      break;
+    case "foreground_refused":
+      entry = {
+        hint: "Windows kept this app in the background and nothing was sent: use element refs, or try again when the person is not typing.",
+        next_call: observeCall(appRef),
+      };
+      break;
     case "observation_required":
       entry = {
         hint: "Observe the target application before sending input.",

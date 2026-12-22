@@ -1,5 +1,26 @@
 # Release notes
 
+## Unreleased
+
+Windows, checked in Calculator, Notepad, File Explorer, Settings, Paint, Chrome, Edge, VS Code and WinForms and Tk test apps on Windows 11 (one display at 100% scaling):
+
+- **Reading apps on Windows:** The first look at Chrome, Edge and VS Code includes the page, not only the toolbar. Icon buttons and list rows have names, selected and expanded items say so, and a list that was cut short says so.
+- **Work stays in the background where Windows allows it:** Buttons, text fields, drop-downs, menus and scroll areas are used through accessibility first, without moving the cursor or taking focus. When an app accepts only real input, the result says so, and your window and cursor are put back afterwards, also when an action runs out of time.
+- **Results say what happened:** A click, key or menu command that could not be confirmed is reported as unverified, with the reason. Input that may already have been sent is never repeated.
+- **Clicks stay in the chosen app:** A click on a point covered by another app's window is refused with `point_covered` when the app cannot be brought forward, instead of landing in the other app.
+- **Scrolling on Windows reports whether anything moved.** Where an app gives no scroll position, the picture under the pointer is compared, after highlights caused by the pointer have settled.
+- **Menus on Windows:** `invoke_menu` works in classic menus, WinUI menus such as Notepad's, and VS Code. Titles ignore A–Z case and a final "...".
+- **Typing on Windows:** Accents, emoji and other scripts arrive intact, in the control that was asked for. The text is read back where the app allows it.
+- **Minimized windows on Windows** are listed as minimized and are not restored to look at them. Coordinates on them are refused with `window_minimized`.
+- **One app that hangs no longer holds up the others,** and every wait has a limit and obeys Stop. An action stopped while an app hangs lets go of the keyboard, the mouse and the front window in under a second instead of at its time limit.
+- **App blocks on Windows cover every name of an app:** Blocking an app also blocks its program name, its Start menu name, its window title, its process number and its windows' numbers. It is not read or captured by asking for the front window, or by pairing its window with another app's name. Store apps are blocked by their own name rather than the name of the process that hosts them. Blocking a window title blocks the whole program that shows it, also after the title changes. A block also holds when it is made while Computer Use is stopped and when the desktop helper restarts. A window title blocked while Computer Use is stopped blocks only that title, and the reply says so. A window number that belongs to no open window is refused while an app is blocked.
+- **Purchase confirmation on Windows** recognizes Windows control types, so "Buy now" asks first whether it is clicked by name, by position, through `invoke_menu` or with Return or Space. Text that could press a button, including Return on its own, is not typed while that button has keyboard focus (`not_a_text_field`), and typing stops if Tab, Return or a new dialog has moved the focus to such a button.
+- **Blocks, settings and Pause are saved reliably on Windows:** Saving no longer fails when another program is reading the same file at that moment. If the list of blocked apps cannot be read, the action is refused instead of going ahead without it.
+- **Text typed into Calculator and similar Windows apps arrives:** Apps without a readable text field lost the text when they were not in front, because focus was given back too early.
+- **More controls in each reply, on every platform:** A window with many controls returns as many as fit instead of dropping half of them.
+- **A paused or stopped session says so:** Clicking a control while paused reported that the control was out of date. It now reports `control_paused` or `control_stopped`. On Windows the message points to the notification area.
+- **Tests no longer touch the person's computer:** `npm test` could delete old captures from the real Computer Use folder and, on Windows, sent one real click near the top left of the screen. It now uses its own temporary folder and a stand-in desktop.
+
 ## 0.17.6 — 2026-12-21
 
 - **macOS `browser` launch handoff (`src/browser-cdp.mjs`):** Treat a clean exit (`code 0`, no signal) from macOS `open -g -n -a ...` as a LaunchServices handoff rather than an immediate browser crash while continuing to fail fast on non-zero exits, signals, or spawn errors, so `browser { action: "start" }` connects on the first call once Chromium writes `DevToolsActivePort`.

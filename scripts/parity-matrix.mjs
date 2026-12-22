@@ -211,7 +211,7 @@ for (const file of summaryFiles) {
   lines.push(`# Parity matrix — ${prior.platform}`);
   lines.push("");
   lines.push(`- commit: \`${prior.commit}\`; date: ${prior.date}`);
-  lines.push(`- rendered from the committed summary \`${path.relative(ROOT, file)}\` (run recorded on another host)`);
+  lines.push(`- rendered from the committed summary \`${path.relative(ROOT, file).split(path.sep).join("/")}\` (run recorded on another host)`);
   lines.push("");
   lines.push("| task | issue | Codewhale | status | median elapsed | median tool calls | pointer displacement | foreground | notes |");
   lines.push("|---|---|---|---|---|---|---|---|---|");

@@ -22,7 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { stateDir } from "./registry.mjs";
+import { isBusyFile, stateDir, whileBusy } from "./registry.mjs";
 import { approvalMode } from "./approval-mode.mjs";
 
 // Persisted allows are signed. consent.json is a file any process of this
@@ -64,6 +64,9 @@ export function setHostAccess(sessionId, grant) {
 }
 const hostGrant = (computerId) => computerId === "local" ? hostAccess.get(currentSession()) : null;
 export const hostExclusions = (computerId) => [...(hostGrant(computerId)?.exclusions ?? [])];
+export function sessionDenials(computerId) {
+  return [...(session.get(sessionKey(computerId)) ?? [])].filter(([, entry]) => entry.decision === "deny").map(([key]) => key);
+}
 export function clearSessionDenials(computerId) {
   const entries = session.get(sessionKey(computerId));
   for (const [key, entry] of entries ?? []) if (entry.decision === "deny") entries.delete(key);
@@ -78,10 +81,13 @@ function sessionMap(computerId) {
 
 function load() {
   try {
-    const raw = JSON.parse(fs.readFileSync(consentPath(), "utf8"));
+    const raw = JSON.parse(whileBusy(() => fs.readFileSync(consentPath(), "utf8")));
     if (!raw || typeof raw !== "object" || !raw.computers) throw new Error("bad shape");
     return raw;
-  } catch {
+  } catch (error) {
+    if (isBusyFile(error)) {
+      throw Object.assign(new Error("The list of blocked apps could not be read, so Computer Use stopped here. Try again; if it keeps failing, check the permissions of the Computer Use state folder."), { code: "consent_unreadable" });
+    }
     return { version: 1, computers: {} };
   }
 }
@@ -90,7 +96,7 @@ function save(data) {
   fs.mkdirSync(stateDir(), { recursive: true });
   const tmp = consentPath() + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n");
-  fs.renameSync(tmp, consentPath());
+  whileBusy(() => fs.renameSync(tmp, consentPath()));
 }
 
 export function normalizeAppName(name) {
@@ -119,6 +125,36 @@ export function appKeys(ref) {
   if (typeof ref.name === "string" && ref.name.trim()) keys.push(`name:${normalizeAppName(ref.name).toLowerCase()}`);
   if (Number.isInteger(ref.pid) && ref.pid > 0) keys.push(`pid:${ref.pid}`);
   return keys;
+}
+
+export function identityKeys(app) {
+  const others = Array.isArray(app?.aliases) ? app.aliases.flatMap((name) => appKeys({ name })) : [];
+  return [...new Set([...appKeys(app), ...others])];
+}
+
+export async function blockedIdentity(computerId, ref, backend) {
+  if (!anyDenied(computerId) || typeof backend?.identify_app !== "function") return null;
+  const app = await backend.identify_app(ref);
+  return app && (decisionFor(computerId, identityKeys(app)).state === "denied" || titleDenied(computerId, app)) ? { name: app.name ?? null, pid: app.pid ?? null, bundle_id: app.bundle_id ?? null } : null;
+}
+
+export function titleDenied(computerId, app) {
+  return (Array.isArray(app?.titles) ? app.titles : []).some((title) => decisionFor(computerId, appKeys({ name: title, bundle_id: title })).state === "denied");
+}
+
+export async function programBehindTitle(ref, backend) {
+  if (ref?.pid != null || typeof backend?.identify_app !== "function") return null;
+  const app = await backend.identify_app(ref, { titled: true });
+  return app?.only_a_title === true && typeof app.program === "string" && app.program ? app.program : null;
+}
+
+export async function windowOwner(computerId, windowId, backend, platform = process.platform) {
+  if (platform !== "win32" || !backend || (approvalMode() !== "strict" && !anyDenied(computerId))) return undefined;
+  if (typeof backend.identify_window !== "function") {
+    throw Object.assign(new Error("the app that owns this window could not be identified, so it cannot be checked against blocked apps"), { code: "consent_identity_ambiguous" });
+  }
+  const owner = await backend.identify_window(windowId == null ? { front: true } : { window_id: windowId });
+  return owner ? { name: owner.name ?? null, pid: owner.pid ?? null, bundle_id: owner.bundle_id ?? null, ...(owner.window_id != null ? { window_id: owner.window_id } : {}) } : null;
 }
 
 /** Split a caller-supplied app string into identity keys. */
@@ -195,6 +231,10 @@ export function record(computerId, keys, decision, { remember = false, name = nu
   // can be signed.
   const persistable = keys.filter((k) => !k.startsWith("pid:"));
   const persist = remember && persistable.length > 0 && (decision === "deny" || ledgerKey != null);
+  if (persist && decision === "deny") {
+    const now = sessionMap(computerId);
+    for (const key of keys) now.set(key, { ...entry });
+  }
   if (persist) {
     const data = load();
     const apps = (data.computers[computerId] ??= { apps: {} }).apps ??= {};
@@ -237,8 +277,8 @@ export function alias(computerId, keys, { persisted = false, name = null } = {})
 export function revoke(computerId, keys) {
   const sm = session.get(sessionKey(computerId));
   let removed = 0;
-  for (const key of keys) if (sm?.delete(key)) removed++;
   const data = load();
+  for (const key of keys) if (sm?.delete(key)) removed++;
   const apps = data.computers[computerId]?.apps;
   if (apps) {
     for (const key of keys) if (delete apps[key]) removed++;
@@ -305,8 +345,8 @@ export function recordForeground(computerId, decision, { remember = false } = {}
 
 export function revokeForeground(computerId) {
   const sm = session.get(sessionKey(computerId));
-  let removed = sm?.delete("scope:foreground") ? 1 : 0;
   const data = load();
+  let removed = sm?.delete("scope:foreground") ? 1 : 0;
   if (data.computers[computerId]?.foreground) { delete data.computers[computerId].foreground; removed++; save(data); }
   return { removed };
 }
@@ -325,8 +365,10 @@ export function status(computerId) {
 }
 
 /** Drop this session's grants for a computer whose route went away. */
-export function dropSession(computerId) {
+export function dropSession(computerId, { keepDenials = false } = {}) {
+  const denied = keepDenials ? [...(session.get(sessionKey(computerId)) ?? [])].filter(([, entry]) => entry.decision === "deny") : [];
   session.delete(sessionKey(computerId));
+  if (denied.length) session.set(sessionKey(computerId), new Map(denied));
   launched.delete(sessionKey(computerId));
   if (computerId === "local") hostAccess.delete(currentSession());
 }

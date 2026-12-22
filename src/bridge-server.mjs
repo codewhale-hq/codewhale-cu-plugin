@@ -368,7 +368,7 @@ export function createBridgeServer({
     lease.stopReason = typeof reason === "string" && reason.length ? reason.slice(0, 80) : null;
     lease.controller.abort();
     consentController.cancel(sessionId);
-    await closeSession(sessionId).catch(() => {});
+    await closeSession(sessionId, "local", { keepDenials: true }).catch(() => {});
     const next = snapshot();
     onStateChange(next);
     return next;

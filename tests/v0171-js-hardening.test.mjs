@@ -1638,7 +1638,7 @@ export function create() {
     platform: "darwin",
     async probe() { return { platform: "darwin", capabilities: { screenshot: true } }; },
     async list_apps() { return { apps: [{ name: "Notes", pid: 4110, bundle_id: "com.apple.Notes" }] }; },
-    async get_app_state() { return { found: true, pid: 4110, name: "Notes", bundle_id: "com.apple.Notes", elements: [] }; },
+    async get_app_state() { return { found: true, pid: 4110, name: "Notes", bundle_id: "com.apple.Notes", elements: [{ index: 0, path: [0], windowIndex: 0, role: "AXButton", label: "OK", position: { x: 1, y: 1 }, size: { w: 20, h: 20 } }] }; },
     async open_application(args) {
       parked = args?.name !== "WindowModeApp";
       return {
@@ -1801,7 +1801,11 @@ export function create() {
   const afterFd3Park = await sendCtrl({ command: "park_session", sessionId: liveSid });
   assert.equal(afterFd3Park.sessions.find((s) => s.sessionId === liveSid)?.mode, "background");
 
+  const seen = JSON.parse((await rpc("tools/call", { name: "get_app_state", arguments: { app_ref: { name: "Notes" } } })).result.content[0].text);
+  assert.equal(seen.ok, true, JSON.stringify(seen));
   await sendCtrl({ command: "pause" });
+  const elementWhilePaused = JSON.parse((await rpc("tools/call", { name: "left_click", arguments: { target: { type: "element", index: 0, state_id: seen.state_id } } })).result.content[0].text);
+  assert.equal(elementWhilePaused.error.code, "control_paused", JSON.stringify(elementWhilePaused));
   const blockedFocusWhilePaused = await rpc("tools/call", { name: "ui_control", arguments: { action: "focus" } });
   assert.equal(blockedFocusWhilePaused.result.isError, true);
   assert.equal(blockedFocusWhilePaused.result.structuredContent?.error?.code, "control_paused");

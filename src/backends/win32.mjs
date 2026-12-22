@@ -272,13 +272,14 @@ function spawnNativeAgent() {
       clearTimeout(entry.timer);
       entry.signal?.removeEventListener("abort", entry.onAbort);
       if (pending.size === 0) setStreamsRef(false);
-      if (msg.ok) {
+      if (entry.stopped) {
+        entry.reject(entry.stopped(entry.input === true && (msg.ok === true || msg.input_started !== false)));
+      } else if (msg.ok) {
         entry.resolve(msg.result);
       } else {
         const err = Object.assign(new ExecError(msg.error || "win32-agent error"), {
           code: msg.code || inputCode(String(msg.error || "")),
-          ...(entry.input === true && !/\b(element_stale|element_disabled|element_read_only)\b|cursor_move_failed(?!: Windows refused the pointer move after)/.test(String(msg.error || ""))
-            ? { inputMayHaveBeenSent: true } : {}),
+          ...(entry.input === true && msg.input_started !== false ? { inputMayHaveBeenSent: true } : {}),
         });
         entry.reject(err);
       }
@@ -297,26 +298,29 @@ function spawnNativeAgent() {
       const id = ++seq;
       const effectiveTimeoutMs = warmed ? timeoutMs : Math.max(timeoutMs, 15_000);
       return new Promise((resolve, reject) => {
-        const onAbort = () => {
-          pending.delete(id);
-          clearTimeout(timer);
-          if (pending.size === 0) setStreamsRef(false);
-          reject(Object.assign(new ExecError("computer request cancelled"), { code: "cancelled", ...(input ? { inputMayHaveBeenSent: true } : {}) }));
-        };
-        const timer = setTimeout(() => {
-          pending.delete(id);
+        const entry = { resolve, reject, signal, input };
+        const stop = (failure) => {
           signal?.removeEventListener("abort", onAbort);
-          if (pending.size === 0) setStreamsRef(false);
-          reject(Object.assign(new ExecError(`win32-agent "${tool}" timed out after ${effectiveTimeoutMs}ms`), { code: "agent_timeout", ...(input ? { inputMayHaveBeenSent: true } : {}) }));
-        }, effectiveTimeoutMs);
+          clearTimeout(entry.timer);
+          entry.stopped = failure;
+          try { child.stdin.write(JSON.stringify({ id: ++seq, tool: "cancel", args: { id: String(id) } }) + "\n"); } catch {}
+          entry.timer = setTimeout(() => {
+            pending.delete(id);
+            if (pending.size === 0) setStreamsRef(false);
+            reject(failure(input === true));
+          }, 700);
+        };
+        const onAbort = () => stop((sent) => Object.assign(new ExecError("computer request cancelled"), { code: "cancelled", ...(sent ? { inputMayHaveBeenSent: true } : {}) }));
+        entry.onAbort = onAbort;
+        entry.timer = setTimeout(() => stop((sent) => Object.assign(new ExecError(`win32-agent "${tool}" timed out after ${effectiveTimeoutMs}ms`), { code: "agent_timeout", ...(sent ? { inputMayHaveBeenSent: true } : {}) })), effectiveTimeoutMs);
         signal?.addEventListener("abort", onAbort, { once: true });
-        pending.set(id, { resolve, reject, timer, signal, onAbort, input });
+        pending.set(id, entry);
         setStreamsRef(true);
         try {
-          child.stdin.write(JSON.stringify({ id, tool, args }) + "\n");
+          child.stdin.write(JSON.stringify({ id, tool, args, timeout_ms: Math.max(1_000, timeoutMs - 500) }) + "\n");
         } catch (err) {
           pending.delete(id);
-          clearTimeout(timer);
+          clearTimeout(entry.timer);
           signal?.removeEventListener("abort", onAbort);
           if (pending.size === 0) setStreamsRef(false);
           reject(Object.assign(new ExecError(`win32-agent write failed: ${err.message}`), { code: "agent_exited" }));
@@ -492,6 +496,10 @@ Write-Output ('{"x": ' + $p.X + ', "y": ' + $p.Y + '}');`);
   }
 
   async function releaseAfter(failure, options) {
+    if (useNativeAgent && failure && failure.inputMayHaveBeenSent !== true) {
+      for (const button of options.buttons ?? []) heldButtons.delete(button);
+      return;
+    }
     try { await releaseInput(options); }
     catch (cleanup) {
       if (!failure) throw cleanup;
@@ -507,6 +515,10 @@ Write-Output ('{"x": ' + $p.X + ', "y": ' + $p.Y + '}');`);
       for (const code of keys) heldKeys.delete(code);
       return result;
     } catch (failure) {
+      if (useNativeAgent && failure?.inputMayHaveBeenSent !== true) {
+        for (const code of keys) heldKeys.delete(code);
+        throw failure;
+      }
       try { await releaseInput({ buttons: [], keys }); }
       catch (cleanup) {
         throw Object.assign(new ExecError(`Keyboard input failed: ${failure.message}; release failed: ${cleanup.message}`, failure.result), {
@@ -517,10 +529,35 @@ Write-Output ('{"x": ' + $p.X + ', "y": ' + $p.Y + '}');`);
     }
   }
 
+  function receiver(target) {
+    const window = target?.window_runtime_id;
+    if (Array.isArray(window) && window.length === 2 && window[0] === 42) {
+      return { ...(target.app_ref ? { app_ref: target.app_ref } : {}), window_id: window[1], restore_focus: !foregroundInput };
+    }
+    if (!boundApp) return {};
+    return { app_ref: boundApp, ...(container?.window_id > 0 ? { window_id: container.window_id } : {}), restore_focus: !foregroundInput };
+  }
+
+  function restoring() {
+    return { restore_focus: !foregroundInput };
+  }
+
+  function receipt(result, extra = {}) {
+    const { ok: _ok, x: _x, y: _y, ...rest } = result ?? {};
+    return { action_sent: true, ...rest, ...extra };
+  }
+
   function keyChord(text) {
-    const parts = String(text).split("+").map((part) => part.trim().toLowerCase());
-    const key = parts.pop();
+    const chord = String(text);
+    const literalPlus = useNativeAgent && (chord === "+" || /\+\s*\+$/.test(chord));
+    const parts = (literalPlus ? chord.replace(/\+\s*$/, "") : chord).split("+").map((part) => part.trim().toLowerCase());
+    const last = parts.pop();
+    const key = literalPlus ? "+" : last;
+    if (literalPlus && last) parts.push(last);
     const mods = parts.map((part) => MODVK[part]);
+    if (useNativeAgent && VK[key] == null && MODVK[key] == null && [...key].length === 1 && (!/^[a-z0-9]$/.test(key) || (!mods.length && /[0-9]/.test(key))) && !mods.some((mod) => mod == null)) {
+      return { key, vk: 0, char: key, mods: [...new Set(mods)] };
+    }
     const vk = VK[key] ?? MODVK[key] ?? (/^[a-z0-9]$/.test(key) ? key.toUpperCase().charCodeAt(0) : null);
     if (vk == null || mods.some((mod) => mod == null)) throw new ExecError(`unknown key combination "${text}"`);
     return { key, vk, mods: [...new Set(mods)] };
@@ -648,8 +685,9 @@ Write-Output ('{"x": ' + $p.X + ', "y": ' + $p.Y + '}');`);
     };
   }
 
-  return {
+  const api = {
     platform: "win32",
+    lineInput: true,
     releaseInput,
     focusBoundApp,
     parkContainer,
@@ -689,6 +727,8 @@ Write-Output ('{"x": ' + $p.X + ', "y": ' + $p.Y + '}');`);
             accessibility_tree: ok,
             clipboard: ok,
             recording: false,
+            invoke_menu: ok && cap.invoke_menu === 1,
+            select_text: ok && cap.select_text === 1,
             raw_input: ok,
             held_input: ok && opts.exec?.persistentInputOwner === true,
             background_capture: ok && cap.background_capture === 1,
@@ -729,10 +769,17 @@ $arr = @([System.Windows.Forms.Screen]::AllScreens | ForEach-Object { [pscustomo
       activeDisplay = index;
       return { activeDisplay };
     },
+    async identify_window(query) {
+      if (!useNativeAgent) throw Object.assign(new ExecError("the app that owns this window could not be identified, so it cannot be checked against blocked apps"), { code: "consent_identity_ambiguous" });
+      const owner = await agentCall("identify_app", query, { timeoutMs: 10_000 });
+      return owner?.found === true ? owner : null;
+    },
+    identify_app: async (app_ref, { titled = false } = {}) => useNativeAgent ? agentCall("identify_app", { app_ref, ...(titled ? { titled } : {}) }, { timeoutMs: 10_000 }) : null,
     list_apps: async (args = {}) => {
       if (useNativeAgent) {
-        const j = await agentCall("list_apps", { all: args.all === true }, { timeoutMs: 10_000 });
-        return { apps: Array.isArray(j.apps) ? j.apps : [] };
+        const installed = args.installed === true;
+        const j = await agentCall("list_apps", { all: args.all === true, ...(installed ? { installed } : {}) }, { timeoutMs: installed ? 20_000 : 10_000 });
+        return { apps: Array.isArray(j.apps) ? j.apps : [], ...(installed ? { installed } : {}) };
       }
       const j = await psJson(`Add-Type -AssemblyName System.Windows.Forms;
 $out = Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { [pscustomobject]@{ name = $_.ProcessName; pid2 = $_.Id; title = $_.MainWindowTitle } } | ConvertTo-Json -Compress;
@@ -810,7 +857,7 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
           ...(Number.isInteger(pid) && pid > 0 ? { pid } : {}),
           ...(urlArg != null ? { url: urlArg } : {}),
           activate: activate === true,
-        }, { timeoutMs: 20_000 });
+        }, { timeoutMs: 20_000, input: true });
         if (Number.isInteger(res?.prior_hwnd) && res.prior_hwnd > 0) priorHwnd = res.prior_hwnd;
         const resolved = res?.resolved ?? null;
         const firstWindow = res?.first_window ?? null;
@@ -832,6 +879,7 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
           resolved,
           ...(firstWindow ? { first_window: firstWindow } : {}),
           ...(container ? { container: { ...container } } : {}),
+          ...(firstWindow?.minimized ? { minimized: true, note: "This window is minimized and was left that way. Its controls can be read and pressed by ref; to see it or point at it, open it with activate: true or ask the person to restore it." } : {}),
           keyboard_delivery: activate === true ? "foreground-guarded" : "window",
           input_scope: activate === true ? "shared-desktop" : "application",
           shared_pointer: false,
@@ -855,7 +903,7 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
         throw Object.assign(new ExecError("set_window_frame needs frame {x,y,w,h} with positive w/h"), { code: "bad_args" });
       }
       if (!Number.isSafeInteger(window_id) || window_id < 0) {
-        throw Object.assign(new ExecError("set_window_frame needs window_id (a non-negative window handle or index from list_windows)"), { code: "bad_args" });
+        throw Object.assign(new ExecError("set_window_frame needs window_id (a window handle from list_windows)"), { code: "bad_args" });
       }
       const targetAppRef = app_ref === undefined ? boundApp ?? undefined : app_ref;
       const r = await agentCall("set_window_frame", {
@@ -899,9 +947,10 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
           ...(targetWindowId !== undefined ? { window_id: targetWindowId } : {}),
           ...(args.detail === "full" || args.query || args.role ? { detail: "full" } : args.detail ? { detail: args.detail } : {}),
           ...(args.interactive === true ? { interactive: true } : {}),
-          ...(Array.isArray(args.root_path) && args.root_path.length ? { root_path: args.root_path } : {}),
-        }, { timeoutMs: 45_000 });
-        if (!j?.found) throw new ExecError("application window not found in UIA tree — pass app_ref from list_windows or list_apps");
+          ...(Array.isArray(args.root_path) && args.root_path.length ? { root_path: args.root_path, ...(Array.isArray(args.root_window_runtime_id) ? { root_window_runtime_id: args.root_window_runtime_id } : {}) } : {}),
+          ...(Number.isInteger(args.max_elements) ? { max_elements: args.max_elements } : args.query || args.role ? { max_elements: 4000 } : {}),
+        }, { timeoutMs: 20_000 });
+        if (!j?.found) throw Object.assign(new ExecError("application window not found in UIA tree — pass app_ref from list_windows or list_apps"), { code: "app_not_found" });
         return j;
       }
       if (Object.hasOwn(args, "window_id")) throw unsupportedSelector("Windows get_app_state does not support window_id");
@@ -973,7 +1022,7 @@ Write-Output ($result | ConvertTo-Json -Depth 6 -Compress);`, { timeoutMs: 60_00
         ...(role !== undefined ? { role } : {}),
         ...(label !== undefined ? { label } : {}),
       }, { timeoutMs: 15_000 });
-      return { found: !!r?.found, element: r?.element ?? null, reason: r?.reason ?? null };
+      return { found: !!r?.found, element: r?.element ?? null, reason: r?.reason ?? null, ...(r?.message ? { message: r.message } : {}) };
     },
     screenshot: async (args = {}) => {
       if (!useNativeAgent && (Object.hasOwn(args, "app_ref") || Object.hasOwn(args, "window_id"))) {
@@ -995,7 +1044,7 @@ Write-Output ($result | ConvertTo-Json -Depth 6 -Compress);`, { timeoutMs: 60_00
         const meta = useWindowCapture
           ? await agentCall("capture_window", {
               ...(app_ref !== undefined ? { app_ref } : boundApp ? { app_ref: boundApp } : {}),
-              ...(window_id !== undefined ? { window_id } : container?.window_id ? { window_id: container.window_id } : {}),
+              ...(window_id !== undefined ? { window_id } : app_ref === undefined && container?.window_id ? { window_id: container.window_id } : {}),
               path: file,
               max_dimension: limit,
             }, { timeoutMs: 20_000 })
@@ -1106,13 +1155,13 @@ Write-Output '{"ok": true}';`;
       if (useNativeAgent && target?.type === "element" && strategy !== "event") {
         return (async () => {
           try {
-            const r = await agentCall("perform_action", { target, action: "Invoke" }, { timeoutMs: 20_000, input: true });
+            const r = await agentCall("perform_action", { target, action: "Invoke", click: true, ...restoring() }, { timeoutMs: 20_000, input: true });
             if (Number.isFinite(r?.x) && Number.isFinite(r?.y)) emitCursor(r.x, r.y, { kind: "click", click: true, clicks: 1 });
-            return { action_sent: true, strategy: "a11y", action: "Invoke", pointer_moved: false };
+            return receipt(r, { strategy: "a11y", action: r?.pattern ?? "Invoke", pointer_moved: false });
           } catch (err) {
             if (!isStrict() && (strategy == null || strategy === "auto") && Number.isFinite(target?.x) && Number.isFinite(target?.y)
                 && err?.code === "unsupported_action") {
-              const fb = await clickAt(0, target.x, target.y, 1);
+              const fb = await clickAt(0, target.x, target.y, 1, target);
               return { ...fb, fallback_from: err?.code ?? "a11y_failed" };
             }
             throw err;
@@ -1120,17 +1169,17 @@ Write-Output '{"ok": true}';`;
         })();
       }
       assertEventStrategy(strategy);
-      return clickAt(0, target.x, target.y, 1);
+      return clickAt(0, target.x, target.y, 1, target, strategy !== "event");
     },
-    double_click: ({ target }) => clickAt(0, target.x, target.y, 2),
-    triple_click: ({ target }) => clickAt(0, target.x, target.y, 3),
-    right_click: ({ target }) => clickAt(1, target.x, target.y, 1),
-    middle_click: ({ target }) => clickAt(2, target.x, target.y, 1),
+    double_click: ({ target }) => clickAt(0, target.x, target.y, 2, target),
+    triple_click: ({ target }) => clickAt(0, target.x, target.y, 3, target),
+    right_click: ({ target }) => clickAt(1, target.x, target.y, 1, target),
+    middle_click: ({ target }) => clickAt(2, target.x, target.y, 1, target),
     mouse_move: async ({ target }) => {
       if (useNativeAgent) {
         emitCursor(target.x, target.y, { kind: "move", click: false });
-        await agentCall("mouse_move", { x: Math.round(target.x), y: Math.round(target.y) }, { timeoutMs: 10_000, input: true });
-        return { action_sent: true, at: { x: target.x, y: target.y } };
+        const moved = await agentCall("mouse_move", { x: Math.round(target.x), y: Math.round(target.y) }, { timeoutMs: 10_000, input: true });
+        return receipt(moved, { at: { x: target.x, y: target.y } });
       }
       await withUser32(`if (-not [User32]::SetCursorPos(${Math.round(target.x)}, ${Math.round(target.y)})) { throw 'cursor_move_failed: Windows refused the pointer move' }; Write-Output '{"ok": true}'`);
       return { action_sent: true, at: { x: target.x, y: target.y } };
@@ -1140,10 +1189,11 @@ Write-Output '{"ok": true}';`;
       throwIfAborted();
       heldButtons.add("LEFT");
       let failure;
+      let sent = null;
       try {
         if (useNativeAgent) {
           emitCursor(to.x, to.y, { kind: "drag", click: true, clicks: 1, from_x: from.x, from_y: from.y });
-          await agentCall("drag", { from_x: Math.round(from.x), from_y: Math.round(from.y), to_x: Math.round(to.x), to_y: Math.round(to.y) }, { timeoutMs: 20_000, input: true });
+          sent = await agentCall("drag", { from_x: Math.round(from.x), from_y: Math.round(from.y), to_x: Math.round(to.x), to_y: Math.round(to.y), ...receiver(from) }, { timeoutMs: 20_000, input: true });
         } else {
           await withUser32(`if (-not [User32]::SetCursorPos(${Math.round(to.x)}, ${Math.round(to.y)})) { throw 'cursor_move_failed: Windows refused the pointer move before the button press' };
 if (-not [User32]::SetCursorPos(${Math.round(from.x)}, ${Math.round(from.y)})) { throw 'cursor_move_failed: Windows refused the pointer move before the button press' };
@@ -1156,7 +1206,7 @@ Start-Sleep -Milliseconds 80;
 Write-Output '{"ok": true}';`, { timeoutMs: 20_000 });
         }
         heldButtons.delete("LEFT");
-        return { action_sent: true, from, to };
+        return receipt(sent, { from, to });
       } catch (error) {
         failure = error;
         if (/after the button press/.test(error.message)) error.inputMayHaveBeenSent = true;
@@ -1170,7 +1220,7 @@ Write-Output '{"ok": true}';`, { timeoutMs: 20_000 });
       try {
         if (useNativeAgent) {
           if (target) emitCursor(target.x, target.y, { kind: "click", click: true, clicks: 1 });
-          await agentCall("mouse_down", target ? { x: Math.round(target.x), y: Math.round(target.y) } : {}, { timeoutMs: 10_000, input: true });
+          await agentCall("mouse_down", { ...(target ? { x: Math.round(target.x), y: Math.round(target.y) } : {}), ...receiver(target) }, { timeoutMs: 10_000, input: true });
         } else {
           const move = target ? `if (-not [User32]::SetCursorPos(${Math.round(target.x)}, ${Math.round(target.y)})) { throw 'cursor_move_failed: Windows refused the pointer move' };\n` : "";
           await withUser32(`${move}[User32]::mouse_event([User32]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero); Write-Output '{"ok": true}'`);
@@ -1189,8 +1239,9 @@ Write-Output '{"ok": true}';`, { timeoutMs: 20_000 });
       const hdata = (direction === "right" ? 1 : direction === "left" ? -1 : 0) * notches * 120;
       if (useNativeAgent) {
         emitCursor(target.x, target.y, { kind: "scroll", click: false, scroll_dir: direction });
-        await agentCall("scroll", { x: Math.round(target.x), y: Math.round(target.y), v_data: data >>> 0, h_data: hdata >>> 0, restore_cursor: !foregroundInput }, { timeoutMs: 10_000, input: true });
-        return { action_sent: true, direction, amount };
+        const semantic = target.type === "element" && Array.isArray(target.runtime_id) ? { target } : {};
+        const r = await agentCall("scroll", { x: Math.round(target.x), y: Math.round(target.y), direction, amount: Math.max(1, Math.min(100, Math.round(amount))), v_data: data >>> 0, h_data: hdata >>> 0, ...semantic, ...receiver(target) }, { timeoutMs: 20_000, input: true });
+        return receipt(r, { direction, amount });
       }
       await withUser32(`if (-not [User32]::SetCursorPos(${Math.round(target.x)}, ${Math.round(target.y)})) { throw 'cursor_move_failed: Windows refused the pointer move' };
 Start-Sleep -Milliseconds 60;
@@ -1199,11 +1250,20 @@ Start-Sleep -Milliseconds 60;
 Write-Output '{"ok": true}';`);
       return { action_sent: true, direction, amount };
     },
-    type: async ({ text }) => {
-      if (!text) return { action_sent: false, note: "empty text" };
+    type: async ({ text, target, press_enter }) => {
+      if (!text && press_enter !== true) return { action_sent: false, note: "empty text" };
       if (useNativeAgent) {
-        await agentCall("type", { text: String(text) }, { timeoutMs: Math.max(20_000, text.length * 60), input: true });
-        return { action_sent: true, chars: text.length, strategy: "unicode-sendinput" };
+        const typed = String(text ?? "");
+        const r = await agentCall("type", { text: typed, ...(press_enter === true ? { press_enter: true } : {}), ...(target ? { target } : {}), ...receiver(target) }, { timeoutMs: Math.max(20_000, typed.length * 60), input: true });
+        return receipt(r, { chars: typed.length, ...(press_enter === true ? { pressed_enter: true } : {}) });
+      }
+      const parts = String(text ?? "").split(/\r\n|\n|\r/);
+      if (parts.length > 1 || press_enter === true) {
+        for (const [i, part] of parts.entries()) {
+          if (part) await api.type({ text: part });
+          if (i < parts.length - 1 || press_enter === true) await api.key({ text: "return" });
+        }
+        return { action_sent: true, chars: String(text ?? "").length, strategy: "unicode-sendinput", newlines_as_return: true };
       }
       const b64 = Buffer.from(String(text), "utf16le").toString("base64");
       const script = `$text = [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${b64}'));
@@ -1212,12 +1272,13 @@ Write-Output ('{"ok": true, "chars": ' + $text.Length + '}');`;
       await withUser32(script, { timeoutMs: Math.max(20_000, text.length * 60) });
       return { action_sent: true, chars: text.length, strategy: "unicode-sendinput" };
     },
-    key: async ({ text, repeat = 1 }) => {
-      const { key, vk, mods } = keyChord(text);
-      return withKeys([...mods, vk], async () => {
+    key: async ({ text, repeat = 1, target }) => {
+      const { key, vk, mods, char } = keyChord(text);
+      return withKeys(vk ? [...mods, vk] : mods, async () => {
         const n = Math.max(1, Math.min(100, repeat));
         if (useNativeAgent) {
-          await agentCall("key", { vk, mods, repeat: n }, { timeoutMs: 15_000, input: true });
+          const r = await agentCall("key", { vk, mods, repeat: n, ...(char ? { char } : {}), ...(target ? { target } : {}), ...receiver(target) }, { timeoutMs: 15_000, input: true });
+          return receipt(r, { key, repeat: n });
         } else {
           await withUser32(`$seq = @();
 ${mods.map((m) => `$seq += [User32]::KeyInput(${m}, 0, 0);`).join("\n")}
@@ -1232,12 +1293,14 @@ Write-Output '{"ok": true}';`);
     hold_key: async ({ text, duration }) => {
       requireInputOwner();
       const { key, vk, mods } = keyChord(text);
+      if (!vk) throw new ExecError(`hold_key does not support "${text}"`);
       const d = Math.max(0.05, Math.min(30, Number(duration) || 1));
       const keys = [...mods, vk];
       const event = (code, flags) => `[User32]::SendKey(${code}, ${flags});`;
       return withKeys(keys, async () => {
         if (useNativeAgent) {
-          await agentCall("hold_key", { keys, duration_ms: Math.round(d * 1000) }, { timeoutMs: Math.max(10_000, d * 1000 + 8000), input: true });
+          const r = await agentCall("hold_key", { keys, duration_ms: Math.round(d * 1000), ...receiver() }, { timeoutMs: Math.max(10_000, d * 1000 + 8000), input: true });
+          return receipt(r, { key, heldSec: d });
         } else {
           await withUser32(`${keys.map((code) => event(code, 0)).join("\n")}
 Start-Sleep -Milliseconds ${Math.round(d * 1000)};
@@ -1249,10 +1312,10 @@ Write-Output '{"ok": true}';`, { timeoutMs: Math.max(10_000, d * 1000 + 8000) })
     },
     set_value: async ({ target, value }) => {
       if (useNativeAgent) {
-        const j = await agentCall("set_value", { target, value: String(value ?? "") }, { timeoutMs: 30_000, input: true });
+        const j = await agentCall("set_value", { target, value: String(value ?? ""), ...restoring() }, { timeoutMs: 30_000, input: true });
         if (!j?.ok) throw new ExecError("set_value failed");
         if (Number.isFinite(j.x) && Number.isFinite(j.y)) emitCursor(j.x, j.y, { kind: "move", click: false });
-        return { action_sent: true, strategy: "a11y", verified: j.verified === true };
+        return receipt(j, { strategy: j.strategy ?? "a11y", verified: j.verified === true });
       }
       const resolve = elementScript(target);
       const b64 = Buffer.from(String(value ?? ""), "utf16le").toString("base64");
@@ -1267,20 +1330,31 @@ $vp.SetValue($val);
     },
     focus: async ({ target } = {}) => {
       if (!useNativeAgent) throw Object.assign(new ExecError("focus requires the native Windows agent"), { code: "unsupported_on_platform" });
-      const r = await agentCall("focus_element", { target }, { timeoutMs: 20_000, input: true });
+      const r = await agentCall("focus_element", { target, ...restoring() }, { timeoutMs: 20_000, input: true });
       if (Number.isFinite(r?.x) && Number.isFinite(r?.y)) emitCursor(r.x, r.y, { kind: "move", click: false });
-      return { action_sent: true, strategy: "a11y", focused: r?.focused === true };
+      return receipt(r, { strategy: "a11y", focused: r?.focused === true });
     },
     get_value: async ({ target } = {}) => {
       if (!useNativeAgent) throw Object.assign(new ExecError("get_value requires the native Windows agent"), { code: "unsupported_on_platform" });
       return agentCall("get_value", { target }, { timeoutMs: 20_000 });
     },
-    select_text: async () => { throw new ExecError("select_text is not implemented on the win32 backend yet — fail-closed"); },
+    select_text: async ({ target, text_range } = {}) => {
+      if (!useNativeAgent) throw new ExecError("select_text is not implemented on the win32 backend yet — fail-closed");
+      const r = await agentCall("select_text", { target, text_range, ...restoring() }, { timeoutMs: 20_000, input: true });
+      if (Number.isFinite(r?.x) && Number.isFinite(r?.y)) emitCursor(r.x, r.y, { kind: "move", click: false });
+      return receipt(r, { strategy: "a11y" });
+    },
+    invoke_menu: async ({ path: titles } = {}) => {
+      if (!useNativeAgent) throw Object.assign(new ExecError("invoke_menu requires the native Windows agent"), { code: "unsupported_on_platform" });
+      if (!boundApp) throw new ExecError("open_application first — invoke_menu acts on the bound application");
+      if (!Array.isArray(titles) || !titles.length || titles.some((title) => typeof title !== "string" || !title.trim())) throw Object.assign(new ExecError('invoke_menu needs a non-empty path of menu titles, e.g. ["File","New"]'), { code: "bad_args" });
+      return receipt(await agentCall("invoke_menu", { path: titles.map((title) => title.trim()), ...receiver() }, { timeoutMs: 25_000, input: true }));
+    },
     perform_action: async ({ target, action = "Invoke" }) => {
       if (useNativeAgent) {
-        const j = await agentCall("perform_action", { target, action }, { timeoutMs: 30_000, input: true });
+        const j = await agentCall("perform_action", { target, action, ...restoring() }, { timeoutMs: 30_000, input: true });
         if (Number.isFinite(j?.x) && Number.isFinite(j?.y)) emitCursor(j.x, j.y, { kind: "click", click: true, clicks: 1 });
-        return { action_sent: true, strategy: "a11y", action };
+        return receipt(j, { strategy: "a11y", action });
       }
       const resolve = elementScript(target);
       const actions = { invoke: ["Invoke", "Invoke"], click: ["Invoke", "Invoke"], toggle: ["Toggle", "Toggle"], expand: ["ExpandCollapse", "Expand"], expandcollapse: ["ExpandCollapse", "Expand"], collapse: ["ExpandCollapse", "Collapse"], select: ["SelectionItem", "Select"], selectionitem: ["SelectionItem", "Select"] };
@@ -1315,7 +1389,7 @@ Write-Output '{"ok": true}';`, { timeoutMs: 10_000 });
       const at = kind === "pointer" ? (point ?? await readCursor()) : null;
       if (kind === "pointer" && (!Number.isFinite(Number(at.x)) || !Number.isFinite(Number(at.y)))) throw new ExecError("input_owner needs finite pointer coordinates");
       const j = useNativeAgent
-        ? await agentCall("input_owner", { kind, ...(at ? { point: { x: Math.round(Number(at.x)), y: Math.round(Number(at.y)) } } : {}) }, { timeoutMs: 10_000 })
+        ? await agentCall("input_owner", { kind, ...(boundApp ? { app_ref: boundApp, ...(container?.window_id > 0 ? { window_id: container.window_id } : {}) } : {}), ...(at ? { point: { x: Math.round(Number(at.x)), y: Math.round(Number(at.y)) } } : {}) }, { timeoutMs: 10_000 })
         : await psJson(`${OWNER_TYPE}
 $d = ${kind === "keyboard" ? "[CUOwner]::Foreground()" : `[CUOwner]::At(${Math.round(Number(at.x))}, ${Math.round(Number(at.y))})`};
 if (-not $d) { Write-Output '{"window":null}'; return }
@@ -1330,11 +1404,11 @@ $name = $null; if ($proc) { $name = $proc.ProcessName }
           : "no window has keyboard focus, so the application that would receive these keys cannot be named"), { code: "input_owner_unknown" });
       }
       if (!w.name || !Number.isInteger(w.pid) || w.pid <= 0) throw Object.assign(new ExecError("the process that owns this window could not be identified"), { code: "input_owner_unknown" });
-      return { name: w.name, comm: w.name, pid: w.pid, title: w.title, window: `0x${Number(w.hwnd).toString(16)}`, ...(w.title && /^ApplicationFrameHost$/i.test(w.name) ? { aliases: [w.title] } : {}) };
+      return { name: w.name, comm: w.name, pid: w.pid, title: w.title, window: `0x${Number(w.hwnd).toString(16)}`, titles: Array.isArray(w.titles) ? w.titles : [w.title].filter(Boolean), ...(w.aliases_unreadable === true ? { aliases_unreadable: true } : {}), ...(Array.isArray(w.aliases) && w.aliases.length ? { aliases: w.aliases } : w.title && /^ApplicationFrameHost$/i.test(w.name) ? { aliases: [w.title] } : {}) };
     },
     focused_control: async () => {
       const j = useNativeAgent
-        ? await agentCall("focused_control", {}, { timeoutMs: 10_000 })
+        ? await agentCall("focused_control", boundApp ? { app_ref: boundApp, ...(container?.window_id > 0 ? { window_id: container.window_id } : {}) } : {}, { timeoutMs: 10_000 })
         : await psJson(`${UIA_PRELUDE}
 try { $el = [System.Windows.Automation.AutomationElement]::FocusedElement } catch { throw 'focused_control_unknown: ' + $_.Exception.Message }
 if ($null -eq $el) { Write-Output '{"control":null}'; return }
@@ -1361,18 +1435,20 @@ $c = $el.Current;
       return { dir, recordings: out, running: [] };
     },
   };
+  return api;
 
-  async function clickAt(button, x, y, clicks) {
+  async function clickAt(button, x, y, clicks, target = null, semantic = false) {
     if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) throw new ExecError("coordinates must be finite numbers");
     const held = button === 1 ? "RIGHT" : button === 2 ? "MIDDLE" : "LEFT";
     const kind = button === 1 ? "right_click" : clicks >= 2 ? "double_click" : "click";
     throwIfAborted();
     heldButtons.add(held);
     let failure;
+    let sent = null;
     try {
       if (useNativeAgent) {
         emitCursor(Number(x), Number(y), { kind, click: true, clicks });
-        await agentCall("click", { button, x: Math.round(Number(x)), y: Math.round(Number(y)), clicks, restore_cursor: !foregroundInput }, { timeoutMs: 15_000, input: true });
+        sent = await agentCall("click", { button, x: Math.round(Number(x)), y: Math.round(Number(y)), clicks, ...(semantic && !isStrict() ? { semantic: true } : {}), ...receiver(target) }, { timeoutMs: 20_000, input: true });
       } else {
         const flags = button === 1 ? "RIGHTDOWN, RIGHTUP" : button === 2 ? "MIDDLEDOWN, MIDDLEUP" : "LEFTDOWN, LEFTUP";
         const seq = [];
@@ -1383,7 +1459,7 @@ ${seq.join("\n")}
 Write-Output '{"ok": true}';`, { timeoutMs: 20_000 });
       }
       heldButtons.delete(held);
-      return { action_sent: true, at: { x: Number(x), y: Number(y) }, button, clicks };
+      return receipt(sent, { at: { x: Number(x), y: Number(y) }, button, clicks });
     } catch (error) { failure = error; throw error; }
     finally { await releaseAfter(failure, { buttons: [held], keys: [] }); }
   }

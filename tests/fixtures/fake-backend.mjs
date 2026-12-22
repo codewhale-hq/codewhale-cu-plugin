@@ -99,8 +99,8 @@ export function create() {
       record("zoom", args);
       return { file: tmpPng("cu-fake-zoom-"), region };
     },
-    async get_app_state({ app_ref, detail, include_ocr, timeout_ms } = {}) {
-      record("get_app_state", { app_ref, detail, include_ocr, timeout_ms });
+    async get_app_state({ app_ref, detail, include_ocr, timeout_ms, root_path, root_window_runtime_id } = {}) {
+      record("get_app_state", { app_ref, detail, include_ocr, timeout_ms, root_path, root_window_runtime_id });
       let control;
       try { control = JSON.parse(fs.readFileSync(controlFile, "utf8")); } catch {}
       const signature = JSON.stringify(control);

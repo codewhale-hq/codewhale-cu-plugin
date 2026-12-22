@@ -189,7 +189,7 @@ def keys(e):
     mods = []
     if e.state & 0x4:
         mods.append("ctrl")
-    if e.state & 0x8 or e.state & 0x80:
+    if e.state & (0x20000 if sys.platform == "win32" else 0x88):
         mods.append("alt")
     if e.state & 0x1:
         mods.append("shift")
@@ -200,7 +200,8 @@ def keys(e):
 entry.bind("<KeyPress>", keys, add="+")
 # Tk's own modifier map differs per platform; let it name the macOS Command
 # chord rather than decoding raw state bits here.
-entry.bind("<Command-b>", lambda e: (state.__setitem__("keys", (state["keys"] + ["cmd+b"])[-8:]), oracle()), add="+")
+if sys.platform != "win32":
+    entry.bind("<Command-b>", lambda e: (state.__setitem__("keys", (state["keys"] + ["cmd+b"])[-8:]), oracle()), add="+")
 
 # Windows maps the window only once the event loop is running, so the
 # pre-mainloop report reads winfo_rootx/y as 0 and the runner then computes

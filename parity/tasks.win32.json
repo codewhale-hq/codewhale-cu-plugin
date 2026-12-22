@@ -85,7 +85,7 @@
       "known_limitations": {
         "linux-xvfb": "no Linux desktop helper exists; the local route has no input owner and left_click_drag is refused input_owner_required. The 2026-09-07 receipt predates the input-owner guard — its 5/5 for this row is stale.",
         "linux-x11": "no Linux desktop helper exists; the local route refuses left_click_drag (input_owner_required). Held input is possible through the ssh agent --serve route, which is a separate surface this suite does not run.",
-        "win32-desktop": "no Windows desktop helper exists; the local route has no input owner and held-input gestures are refused input_owner_required, by the same design as the Linux direct route."
+        "win32-desktop": "the direct route has no input owner and refuses held-input gestures (input_owner_required) by design, as on Linux; the desktop helper supports them, but this suite has no Windows helper route yet."
       }
     },
     {
@@ -230,7 +230,7 @@
       "known_limitations": {
         "linux-xvfb": "no Linux desktop helper exists; the local route has no input owner and left_click_drag is refused input_owner_required. The 2026-09-07 receipt predates the input-owner guard — its 5/5 for this row is stale.",
         "linux-x11": "no Linux desktop helper exists; the local route refuses left_click_drag (input_owner_required). Held input is possible through the ssh agent --serve route, which is a separate surface this suite does not run.",
-        "win32-desktop": "no Windows desktop helper exists; the local route has no input owner and held-input gestures are refused input_owner_required, by the same design as the Linux direct route."
+        "win32-desktop": "the direct route has no input owner and refuses held-input gestures (input_owner_required) by design, as on Linux; the desktop helper supports them, but this suite has no Windows helper route yet."
       }
     },
     {

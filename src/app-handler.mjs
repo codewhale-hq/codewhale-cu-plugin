@@ -346,8 +346,8 @@ export async function liveFrameSession(sessionId, { max_dimension = 960, if_none
   return { ok: true, data_url: null, target: session?.target ?? null, mode: session?.mode ?? "background", unbranded: effectiveUnbranded(), demo_mode: effectiveDemoMode() };
 }
 
-export function closeSession(sessionId, computerId = "local") {
-  consent.withSession(sessionId, () => consent.dropSession(computerId));
+export function closeSession(sessionId, computerId = "local", { keepDenials = false } = {}) {
+  consent.withSession(sessionId, () => consent.dropSession(computerId, { keepDenials }));
   for (const [token, entry] of appScriptTokens) if (entry.sessionId === sessionId) appScriptTokens.delete(token);
   return releaseSessionInput(sessionId, computerId, { close: true });
 }
@@ -517,7 +517,12 @@ export async function resolveConsentApp(ref, { computerId = "local", listApps } 
   if (ref.pid == null && wanted.length === 1 && running.every((entry) => !entry.keys.has(wanted[0]))) {
     const refusal = launchRefusal(ref, process.platform, { remote: computerId !== "local" });
     if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
-    return { resolved: ref, keys: consent.appKeys(ref), running: false };
+    const instance = listApps ? null : await backend(computerId, "direct", false);
+    if (typeof instance?.identify_app !== "function") return { resolved: ref, keys: consent.appKeys(ref), running: false };
+    try {
+      const program = await consent.programBehindTitle(ref, instance);
+      return { resolved: ref, keys: consent.appKeys(ref), running: false, title_checked: true, ...(program ? { program } : {}) };
+    } catch { return { resolved: ref, keys: consent.appKeys(ref), running: false }; }
   }
   const hits = running.filter((entry) => wanted.every((key) => entry.keys.has(key)));
   if (hits.length !== 1) {
@@ -625,14 +630,15 @@ export function createConsentController({
         return { ok: true, scope: "foreground", decision: "deny" };
       }
       let app = req?.app ?? req;
+      let behind = {};
       let keys = Array.isArray(req?.keys) ? req.keys.filter((k) => typeof k === "string") : consent.appKeys(app);
       if (!keys.length) return { ok: false, error: { code: "bad_args", message: "consent_deny needs an app identity or scope:\"foreground\"" } };
       if (!Array.isArray(req?.keys)) {
-        try { const resolved = await resolveApp(app); app = resolved.resolved; keys = resolved.keys; }
+        try { const resolved = await resolveApp(app); app = resolved.resolved; keys = [...resolved.keys, ...consent.appKeys({ name: resolved.program })]; behind = { ...(resolved.program ? { program: resolved.program } : {}), ...(resolved.title_checked ? { title_checked: true } : {}) }; }
         catch (error) { return { ok: false, error: { code: error.code ?? "consent_identity_ambiguous", message: error.message } }; }
       }
       consent.record("local", keys, "deny", { remember: false, name: app?.name ?? null });
-      return { ok: true, scope: "app", decision: "deny", app, keys };
+      return { ok: true, scope: "app", decision: "deny", app, keys, ...behind };
     },
     revoke(req) {
       if (req?.scope === "foreground") {
@@ -720,7 +726,7 @@ export function createConsentController({
         if (resolved.pid != null) lines.push(cleanLine(`Process id: ${Number(resolved.pid)} (this session only)`, 240));
         if (resolvedApp.running === false) lines.push("App is not running. Access applies only to the name or bundle id shown above.");
         lines.push("Scope: this session only");
-        onDeny = () => consent.record("local", keys, "deny", { remember: false, name: resolved.name ?? null });
+        onDeny = () => consent.record("local", [...keys, ...consent.appKeys({ name: resolvedApp.program })], "deny", { remember: false, name: resolved.name ?? null });
         onAllow = () => {
           consent.record("local", keys, "allow", { remember: false, name: resolved.name ?? null });
           return { ok: true, decision: "allow", app: resolved, keys, persisted: false };
@@ -880,6 +886,8 @@ async function decisionForLocalRef(instance, computerId, ref, cachedApps) {
   if (!isStrict() && !consent.anyDenied(computerId)) return { state: "allowed", ref };
   const keys = consent.appKeys(ref);
   if (!keys.length) return { state: "undecided", unverified: isStrict(), ref };
+  const blocked = await consent.blockedIdentity(computerId, ref, instance);
+  if (blocked) return { state: "denied", ref: blocked };
   const direct = consent.decisionFor(computerId, keys);
   const restricted = isStrict() && consent.hostExclusions(computerId).some(key => key !== "scope:foreground");
   if (direct.state === "denied" || (direct.state === "allowed" && direct.via !== "scope:host" && !restricted && !consent.anyDenied(computerId))) return { state: direct.state, ref };
@@ -988,6 +996,15 @@ async function localConsentRefusal(tool, args, computerId, session, instance, im
     if (refBlocked(verdict)) return blockedRefusal(verdict);
   }
 
+  if (args.window_id != null) {
+    const owner = await consent.windowOwner(computerId, args.window_id, instance, instance?.platform ?? process.platform);
+    if (owner === null && (args.app_ref != null || tool === "set_window_frame")) return { code: "window_not_found", message: `window_id ${args.window_id} is not an open window, so the app that owns it cannot be checked. Call list_windows and use a window_id from it.` };
+    if (owner) {
+      const verdict = await decisionForLocalRef(instance, computerId, { name: owner.name, pid: owner.pid }, cachedApps);
+      if (refBlocked(verdict)) return blockedRefusal(verdict);
+    }
+  }
+
   const wholeScreen = args.app_ref == null && (
     (tool === "screenshot" && (!explicitRefs.length && !(session.targetRef ?? session.target) || args.display != null || args.region != null))
     || (tool === "zoom" && !explicitRefs.length && !(session.targetRef ?? session.target))
@@ -1005,6 +1022,16 @@ async function localConsentRefusal(tool, args, computerId, session, instance, im
       if (verdict.state === "denied") return refRefusal("denied", verdict.ref);
     }
     return null;
+  }
+
+  if ((tool === "screenshot" || (tool === "get_app_state" && args.include_screenshot === true)) && args.app_ref == null && args.window_id == null
+      && (instance?.platform ?? process.platform) === "win32" && effectiveContainerMode() === "off") {
+    const apps = cachedApps.value === undefined ? (cachedApps.value = await listBackendApps(instance)) : cachedApps.value;
+    const front = Array.isArray(apps) ? apps.find((a) => a.frontmost === true && Number.isInteger(a.pid) && a.pid > 0) : null;
+    if (front) {
+      const verdict = await decisionForLocalRef(instance, computerId, front, cachedApps);
+      if (verdict.state === "denied") return refRefusal("denied", verdict.ref);
+    }
   }
 
   if (!explicitRefs.length && BOUND_TARGET_TOOLS.has(tool)) {
@@ -1042,6 +1069,10 @@ async function localConsentRefusal(tool, args, computerId, session, instance, im
           ];
           const verdict = consent.decisionFor(computerId, [...new Set(keys)], { pidName: owner.name ?? null });
           if (stateBlocked(verdict.state)) return refRefusal(verdict.state, owner);
+          if (consent.titleDenied(computerId, owner)) return refRefusal("denied", owner);
+          if (owner.aliases_unreadable === true && consent.anyDenied(computerId)) {
+            return { code: "start_menu_unreadable", message: `The Start menu could not be read, so ${owner.name ?? "this app"} cannot be checked against blocked apps and nothing was sent. Try again.` };
+          }
         }
       }
       if (sawOwner) return null;
@@ -1082,9 +1113,14 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
     return { ok: false, error: { code: "unsupported_on_transport", message: `"${tool}" runs on the local computer only — a remote agent stays a computer-use channel, never a shell` } };
   }
   if (tool === "platform") return { ok: true, platform: process.platform };
-  const refusal = policyRefusal(tool, req.args ?? {}, computerId);
+  let refusal;
+  try { refusal = policyRefusal(tool, req.args ?? {}, computerId); }
+  catch (error) {
+    if (error?.code !== "consent_unreadable") throw error;
+    refusal = { code: error.code, message: error.message };
+  }
   if (refusal) return { ok: false, platform: process.platform, tool, error: refusal };
-  if (controlMode !== "ready") return { ok: false, error: { code: `control_${controlMode}`, message: `Computer Use is ${controlMode} by the user. Wait for them to resume it in the menu bar.` } };
+  if (controlMode !== "ready") return { ok: false, error: { code: `control_${controlMode}`, message: `Computer Use is ${controlMode} by the user. Wait for them to resume it in the ${process.platform === "win32" ? "notification area" : "menu bar"}.` } };
   const generation = controlGeneration;
   const key = `${computerId}:${sessionId}`;
   let session = sessions.get(key);
@@ -1095,7 +1131,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       if (old.requests.size || Date.now() - old.touched <= (old.closed ? 300_000 : 3_600_000)) continue;
       if (backends.has(id)) {
         const colon = id.indexOf(":");
-        try { await closeSession(id.slice(colon + 1), id.slice(0, colon)); }
+        try { await closeSession(id.slice(colon + 1), id.slice(0, colon), { keepDenials: true }); }
         catch (err) {
           process.stderr.write(`abandoned session cleanup failed (${id}): ${err?.message ?? err}\n`);
           backends.delete(id);
@@ -1255,6 +1291,13 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         }
         if (killedPid != null) appWriters.delete(`${computerId}:${killedPid}`);
         if (cleared) onStateChange();
+      }
+      if (tool === "open_application" && data?.resolved && computerId === "local") {
+        const blocked = await consent.blockedIdentity(computerId, data.resolved, instance);
+        if (blocked) {
+          await withSignal(null, () => instance.rollbackBinding?.()).catch(() => {});
+          return { ok: false, error: refRefusal("denied", blocked) };
+        }
       }
       if (tool === "open_application" && data?.resolved) {
         clearObserveTimer(session);

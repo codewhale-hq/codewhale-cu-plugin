@@ -18,6 +18,19 @@ export function stateDir() {
   return process.env.CODEWHALE_CU_STATE_DIR || path.join(os.homedir(), ".codewhale-cu");
 }
 
+const BUSY_FILE = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+export const isBusyFile = (error, platform = process.platform) => platform === "win32" && BUSY_FILE.has(error?.code);
+
+export function whileBusy(work, { platform = process.platform, tries = 25, pauseMs = 20 } = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return work(); } catch (error) {
+      if (!isBusyFile(error, platform) || attempt >= tries) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pauseMs);
+    }
+  }
+}
+
 function registryPath() { return path.join(stateDir(), "computers.json"); }
 
 const PLATFORM = process.platform; // darwin | linux | win32
@@ -42,7 +55,7 @@ function unusableEntry(entry) {
 
 export function load() {
   try {
-    const raw = JSON.parse(fs.readFileSync(registryPath(), "utf8"));
+    const raw = JSON.parse(whileBusy(() => fs.readFileSync(registryPath(), "utf8")));
     if (!raw || typeof raw !== "object" || !raw.computers) throw new Error("bad shape");
     // The file is state, not authority: an entry that registration would
     // refuse (an ssh host or user that reads as an option) is dropped.
@@ -61,7 +74,7 @@ export function save(reg) {
   fs.mkdirSync(stateDir(), { recursive: true });
   const tmp = registryPath() + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(reg, null, 2) + "\n");
-  fs.renameSync(tmp, registryPath());
+  whileBusy(() => fs.renameSync(tmp, registryPath()));
   return reg;
 }
 

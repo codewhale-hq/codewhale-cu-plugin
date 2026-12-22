@@ -1,3 +1,41 @@
+# Parity matrix — win32-desktop
+
+- commit: `7bb9984329bb94548f43b0670da6842bc05fb495`
+- node v26.13.1; win32 10.0.26300; display `win32:console` geometry 2560 1440 @1x (virtual screen; scale unknown to powershell.exe)
+- suite: `parity/tasks.win32.json`; chrome: Google Chrome 159.0.8154.113; python3: py -3 3.12.10; native fixture: Tk (parity/fixtures/native.py)
+- date: 2026-12-22T07:38:26.902Z; repeats: 5
+- Codex baseline: untested (no codex results)
+
+| task | issue | Codewhale | Codex | status | median elapsed | median tool calls | pointer displacement | foreground | notes |
+|---|---|---|---|---|---|---|---|---|---|
+| browser.download | #2 | 5/5 | untested | demonstrated | 4676ms | 2 | 0px | taken 5/5 | - |
+| browser.drag_drop | #2 | 0/5 | untested | untested | 0ms | 0 | 0px | preserved | skipped: held-input gestures require a persistent input owner — the desktop helper or the · known limitation: the direct route has no input owner and refuses held-input gestures (input_owner_required) by design, as on Linux; the desktop helper supports them, but this suite has no Windows helper route yet. |
+| browser.dynamic_content | #2 | 5/5 | untested | demonstrated | 5969ms | 4 | 0px | taken 5/5 | known limitation: no equivalent race: the win32 driver gates fixture readiness on the page's own beacon, so the oracle is live before the first step. |
+| browser.element_click | #2 | 5/5 | untested | demonstrated | 4915ms | 2 | 0px | taken 5/5 | optional_a11y |
+| browser.form_submit | #2 | 5/5 | untested | demonstrated | 5996ms | 9 | 0px | taken 5/5 | - |
+| browser.iframe_click | #2 | 5/5 | untested | demonstrated | 4736ms | 2 | 0px | taken 5/5 | - |
+| browser.modifiers | #3 | 5/5 | untested | demonstrated | 5007ms | 4 | 0px | taken 5/5 | - |
+| browser.outside_raster_fails | #4 | 5/5 | untested | demonstrated | 3949ms | 3 | 0px | preserved | known limitation: SendInput clamps out-of-range absolute coordinates rather than erroring at the OS level; this row verifies the backend refuses before dispatch, not that Windows refuses. |
+| browser.scroll_reveal | #2 | 5/5 | untested | demonstrated | 5562ms | 3 | 0px | taken 5/5 | - |
+| browser.stale_element | #2 | 5/5 | untested | demonstrated | 5949ms | 3 | 0px | taken 5/5 | optional_a11y |
+| browser.tabs | #2 | 5/5 | untested | demonstrated | 5017ms | 4 | 0px | taken 5/5 | - |
+| browser.unicode_type | #3 | 5/5 | untested | demonstrated | 5098ms | 3 | 0px | taken 5/5 | - |
+| browser.upload | #2 | 5/5 | untested | demonstrated | 6663ms | 4 | 0px | taken 5/5 | known limitation: Windows common file dialog: the File name field owns focus when it opens, so a typed absolute path + Return commits. No location-bar gesture is needed. |
+| browser.zoom_click | #4 | 5/5 | untested | demonstrated | 4843ms | 3 | 0px | taken 5/5 | - |
+| control.cancellation | #6 | 5/5 | untested | demonstrated | 5643ms | 2 | 0px | preserved | - |
+| control.permission_denied | #6 | 0/5 | untested | untested | 0ms | 0 | 0px | preserved | skipped: there is no display-session env to blank on Windows; the refusal this task exerc · known limitation: skipped: no display-session concept to deny; UIA + SendInput need no per-session grant on the interactive desktop. |
+| control.reconnect_no_replay | #6 | 5/5 | untested | demonstrated | 4374ms | 4 | 0px | preserved | - |
+| control.stop_blocks_actions | #6 | 5/5 | untested | demonstrated | 4026ms | 3 | 0px | preserved | - |
+| native.drag_square | #3 | 0/5 | untested | untested | 0ms | 0 | 0px | preserved | skipped: held-input gestures require a persistent input owner — the desktop helper or the · known limitation: the direct route has no input owner and refuses held-input gestures (input_owner_required) by design, as on Linux; the desktop helper supports them, but this suite has no Windows helper route yet. |
+| native.entry_apply | #3 | 5/5 | untested | demonstrated | 4929ms | 4 | 0px | taken 5/5 | - |
+| native.list_scroll_select | #3 | 5/5 | untested | demonstrated | 5117ms | 3 | 0px | taken 5/5 | - |
+| native.menu_command | #3 | 5/5 | untested | demonstrated | 5301ms | 4 | 0px | taken 5/5 | - |
+| native.modal_dialog | #3 | 5/5 | untested | demonstrated | 5786ms | 7 | 0px | taken 5/5 | known limitation: Tk maps grab_set to a real OS-level capture on Windows, so the parent click should not steal focus the way X11 stacking WMs allow; if it fails anyway that is a Tk/Windows behavior worth recording, not an engine defect. |
+| native.modifiers | #3 | 5/5 | untested | demonstrated | 4602ms | 3 | 0px | taken 5/5 | - |
+| native.second_window | #3 | 5/5 | untested | demonstrated | 5466ms | 4 | 0px | taken 5/5 | - |
+| native.select_text | #3 | 5/5 | untested | demonstrated | 4656ms | 2 | 0px | taken 5/5 | - |
+| native.unicode_type | #3 | 5/5 | untested | demonstrated | 4899ms | 4 | 0px | taken 5/5 | - |
+
 # Parity matrix — linux-xvfb (isolated)
 
 - commit: `4f597edf8bf6f4ce63a2f179aeea1da8b1aea6e1`; date: 2026-10-11T20:36:21.144Z
@@ -357,7 +395,7 @@
 | macOS mixed | untested — see docs/LIMITATIONS.md |
 | Linux X11 | 24/27 tasks demonstrated at 5 repeats (linux-xvfb (isolated), 2026-10-11); separate run: 25/27 tasks demonstrated at 5 repeats (linux-xvfb (isolated, desktop helper), 2026-10-11); separate run: 23/27 tasks demonstrated at 5 repeats (linux-x11, 2026-10-11); separate run: 25/27 tasks demonstrated at 5 repeats (linux-x11 (desktop helper), 2026-10-11); separate run: 23/27 tasks demonstrated at 5 repeats (linux-xvfb (isolated, docker), 2026-10-11); separate run: 23/27 tasks demonstrated at 5 repeats (linux-xvfb (isolated, docker, desktop helper), 2026-10-11); separate run: 23/27 tasks demonstrated at 5 repeats (linux-x11 (xfce), 2026-10-11); separate run: 24/27 tasks demonstrated at 5 repeats (linux-x11 (xfce, desktop helper), 2026-10-11) |
 | Wayland | 21/27 tasks demonstrated at 5 repeats (linux-wayland (isolated, sway), 2026-10-11) |
-| Windows | untested — see docs/LIMITATIONS.md |
+| Windows | 24/27 tasks demonstrated at 5 repeats (win32-desktop, 2026-12-22) |
 | HarmonyOS (hdc) | untested — see docs/LIMITATIONS.md |
 | SSH remote | untested — see docs/LIMITATIONS.md |
 | Codex / Claude Desktop fresh session | untested — see docs/LIMITATIONS.md |

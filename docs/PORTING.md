@@ -9,7 +9,7 @@ true so they do not re-derive it.
 |---|---|---|---|
 | macOS (Aqua) | `src/backends/darwin.mjs` + `darwin-accessibility.m` | `scripts/lib/desktop-darwin.mjs` | 27 tasks × 5 repeats, 24 demonstrated — `parity/results/darwin-aqua-2026-09-07.json` |
 | Linux (X11) | `src/backends/linux.mjs` | `scripts/lib/desktop-x11.mjs` | 27 tasks × 5 repeats, 25 demonstrated + 2 documented skips on the isolated surface — `parity/results/linux-xvfb-isolated-2026-09-16.json`; the 2026-09-07 receipts predate the engine/driver split and are stale |
-| Windows | `src/backends/win32.mjs` | `scripts/lib/desktop-win32.mjs` | none yet — driver exists but needs a real Windows desktop run (see below) |
+| Windows | `src/backends/win32.mjs` | `scripts/lib/desktop-win32.mjs` | 27 tasks × 5 repeats on a real Windows 11 desktop at 100% scaling, 24 demonstrated + 3 documented skips — `parity/results/win32-desktop-2026-12-22.json` |
 | Wayland (sway) | `src/backends/linux-wayland.mjs` + `wayland-input.py` | `scripts/lib/desktop-wayland.mjs` (`--wayland`, `--isolated` starts a headless sway) | 27 tasks × 5 repeats on headless sway, 21 demonstrated — `parity/results/linux-wayland-isolated-sway-2026-10-11.json` |
 
 **You do not need an Ubuntu machine to start.** `docker/run.sh parity` builds
@@ -28,15 +28,22 @@ under the toolkit-modal limitation. The isolated-surface receipt is fresh
 engine/driver split. If a row moves, look at WM behavior first — the
 container runs openbox, real desktops differ.
 
-**First job on Windows:** the driver exists (`scripts/lib/desktop-win32.mjs`)
-but has no receipts. It needs a real interactive Windows desktop — a Windows
-VM (Parallels/UTM/VMware) or a cloud Windows host — with Node.js, Chrome and
-Python 3 + Tk (the python.org installer bundles tcl/tk). There is no
+**Next job on Windows:** run the suite with 150% scaling, mixed scaling, a
+second display and a non-US keyboard layout; the runs so far used one display
+at 100%. It needs a real interactive Windows desktop — a Windows VM
+(Parallels/UTM/VMware) or a cloud Windows host — with Node.js, Chrome and
+Python 3 + Tk (the python.org installer bundles tcl/tk). Two further suites
+drive a small WinForms app on the real desktop when
+`CU_WINDOWS_DESKTOP_TESTS=1` is set: `tests/win32-desktop.test.mjs` and
+`tests/win32-desktop-actions.test.mjs`. They move the mouse. There is no
 `--isolated` route: Windows containers have no interactive desktop, and a
 second session is a different user's desktop, so the shared console session
 is the only surface and interference is measured, not engineered away.
 A CI `windows-latest` run is not a user's desktop; say plainly which produced
-any receipt. The suite file is `parity/tasks.win32.json`: held-input rows and
+any receipt. In the 2026-12-22 receipt the foreground column says "taken"
+because the driver identifies a window by its title and the test page and app
+write their state into theirs; no action receipt in that run reports taking the
+foreground. The suite file is `parity/tasks.win32.json`: held-input rows and
 `control.permission_denied` carry committed skip reasons, and `browser.upload`
 drives the common "Open" dialog (typed path + Return commits; no
 `window_title` click needed).

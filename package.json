@@ -14,7 +14,7 @@
     "codewhale-cu-app": "./app/daemon.mjs"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --import ./tests/isolate.mjs --test tests/*.test.mjs",
     "smoke": "node scripts/smoke.mjs",
     "parity": "node scripts/parity-run.mjs",
     "parity:matrix": "node scripts/parity-matrix.mjs",

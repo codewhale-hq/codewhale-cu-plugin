@@ -140,4 +140,15 @@ for (const route of ["direct", "helper"]) {
     assert.equal(r.error.code, "input_owner_unknown");
     assert.ok(!s.methods().includes("type"));
   });
+
+  test(`${route}: an owner whose other names cannot be read is refused only while an app is blocked`, async (t) => {
+    const s = startServer(t, { ...XTERM, aliases_unreadable: true }, route);
+    await s.init();
+    assert.equal((await s.tool("consent", { action: "allow", app: "xterm" })).ok, true);
+    assert.equal((await s.tool("type", { text: "hello" })).ok, true);
+    assert.equal((await s.tool("consent", { action: "deny", app: "Notes" })).ok, true);
+    const before = s.methods().filter((method) => method === "type").length;
+    assert.equal((await s.tool("type", { text: "hello" })).error?.code, "start_menu_unreadable");
+    assert.equal(s.methods().filter((method) => method === "type").length, before);
+  });
 }

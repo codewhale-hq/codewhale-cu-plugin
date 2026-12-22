@@ -22,7 +22,7 @@ import { handle, closeSession, closeAllSessions, releaseSessionInput, reopenSess
 import { runBackgroundCheck } from "./background-check.mjs";
 import { checkForUpdate, prepareUpdate, restartWithUpdate, readUpdateResult } from "./updates.mjs";
 import { APP_ID, APP_NAME, APP_VERSION, PLUGIN_ROOT, socketPath, runInfoPath, readRegistration, writeRegistration, defaultLaunch, hello, runtimeFingerprint, hostPublicKey, managedBundleIdentity } from "../src/app-socket.mjs";
-import { stateDir } from "../src/registry.mjs";
+import { isBusyFile, stateDir } from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
 import { isStrict, approvalMode, setApprovalMode } from "../src/approval-mode.mjs";
 import { readSettings, writeSettings, effectiveUnbranded, effectiveDemoMode } from "../src/settings.mjs";
@@ -143,7 +143,7 @@ function prepareTextRecognition(attempts = 3) {
 }
 
 function appInfo() {
-  return { id: APP_ID, name: APP_NAME, version: APP_VERSION, build, pluginRoot: PLUGIN_ROOT, sessionProtocol: 2, backgroundProtocol: 1, controlProtocol: 2, consentProtocol: consentController.helperConsent ? 1 : 0, hostTrustProtocol: hostTrustEnabled || managed ? 1 : 0, managedUpdateProtocol: managed ? 1 : 0, managed: managedStatus(), approval: approvalMode(), unbranded: effectiveUnbranded(), demoMode: effectiveDemoMode(), controlOwner, pid: process.pid, platform: process.platform, node: process.version, bundle, startedAt, socket: socketPath() };
+  return { id: APP_ID, name: APP_NAME, version: APP_VERSION, build, pluginRoot: PLUGIN_ROOT, sessionProtocol: 2, backgroundProtocol: 1, controlProtocol: 2, lineInput: process.platform === "win32" ? 1 : 0, consentProtocol: consentController.helperConsent ? 1 : 0, hostTrustProtocol: hostTrustEnabled || managed ? 1 : 0, managedUpdateProtocol: managed ? 1 : 0, managed: managedStatus(), approval: approvalMode(), unbranded: effectiveUnbranded(), demoMode: effectiveDemoMode(), controlOwner, pid: process.pid, platform: process.platform, node: process.version, bundle, startedAt, socket: socketPath() };
 }
 
 if (await hello({ timeoutMs: 1_500, includeGrants: false })) {
@@ -299,16 +299,26 @@ async function manageUpdate(req) {
   } finally { managedWork = false; }
 }
 const controlFile = path.join(stateDir(), "control.json");
+let controlSaves = 0;
+async function saveControlMode(mode, turn) {
+  if (turn !== controlSaves) return;
+  const temporary = `${controlFile}.${process.pid}.${turn}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify({ mode }), { mode: 0o600 });
+  for (let attempt = 1; turn === controlSaves; attempt += 1) {
+    try { fs.renameSync(temporary, controlFile); return; } catch (error) {
+      if (!isBusyFile(error) || attempt >= 25) { fs.rmSync(temporary, { force: true }); throw error; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  fs.rmSync(temporary, { force: true });
+}
 async function userControl(mode) {
   if (mode !== "ready") consentController.cancel();
   const work = setControlMode(mode);
+  const turn = controlStatus().mode === mode ? ++controlSaves : controlSaves;
   if (mode === "ready") await work;
-  const temporary = `${controlFile}.${process.pid}.tmp`;
   let storageError;
-  try {
-    fs.writeFileSync(temporary, JSON.stringify({ mode }), { mode: 0o600 });
-    fs.renameSync(temporary, controlFile);
-  } catch (error) { storageError = error; }
+  try { await saveControlMode(mode, turn); } catch (error) { storageError = error; }
   const result = await work;
   if (storageError) throw new Error("Control changed, but its restart preference could not be saved. Check disk space before reopening the app.");
   return result;
@@ -440,7 +450,7 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
         lease.resetGen = (lease.resetGen ?? 0) + 1;
         lease.controller.abort();
         consentController.cancel(request.sessionId);
-        closeSession(request.sessionId).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
+        closeSession(request.sessionId, "local", { keepDenials: true }).then(() => { notifyControlState(); send(id); }).catch(error => { notifyControlState(); send(id, error); });
       }
       else if (command === "unpark_session") {
         if (!leases.has(request.sessionId)) { send(id); continue; }
@@ -473,11 +483,12 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
             consentController.cancel(sid);
           }
         }
+        const stoppedBefore = new Map([...leases.values()].filter((lease) => lease.stopped).map((lease) => [lease, lease.resetGen ?? 0]));
         userControl(mode).then(() => {
           controlError = null;
           if (mode === "ready") {
             for (const [sid, lease] of leases) {
-              if (lease.stopped) {
+              if (lease.stopped && stoppedBefore.get(lease) === (lease.resetGen ?? 0)) {
                 lease.stopped = false;
                 lease.stopReason = null;
                 lease.resetGen = (lease.resetGen ?? 0) + 1;
@@ -634,7 +645,7 @@ async function serve(conn) {
           const stopReason = leases.get(req.sessionId).stopReason;
           reply = stopReason === "user_stopped_sharing"
             ? { ok: false, error: { code: "sharing_stopped", message: "Screen sharing was stopped by the user; parked windows were returned and no input was sent." } }
-            : { ok: false, error: { code: "control_stopped", message: "The user stopped this computer session. Start a new task after they allow control in the menu bar." } };
+            : { ok: false, error: { code: "control_stopped", message: `The user stopped this computer session. Start a new task after they allow control in the ${process.platform === "win32" ? "notification area" : "menu bar"}.` } };
         } else if (req.tool === "unpark_container") {
           const res = await unparkSession(req.sessionId, { force: false });
           notifyControlState();
