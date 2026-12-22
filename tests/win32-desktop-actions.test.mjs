@@ -75,6 +75,7 @@ test("Windows desktop actions: text, menus, lists, pointer, minimized, covered a
     await assert.rejects(backend.type({ text: " " }), (error) => error.code === "not_a_text_field" && error.inputMayHaveBeenSent !== true);
     await assert.rejects(backend.type({ text: "two words", target: await look("Press me") }), { code: "not_a_text_field" });
     await assert.rejects(backend.invoke_menu({ path: ["Press me", "anything"] }), { code: "menu_item_not_found" });
+    for (const input of [{ text: "\n" }, { text: "", press_enter: true }]) await assert.rejects(backend.type({ ...input, target: await look("Press me") }), { code: "not_a_text_field" });
     for (const text of ["p", "x\t\t\tp", "x\t\t\t \n"]) {
       const target = text === "p" ? await look("Press me") : await look("Entry");
       await assert.rejects(backend.type({ text, target }), (error) => /not_a_text_field|input_interrupted/.test(error.code), text);
@@ -196,9 +197,61 @@ $w.Add_ContentRendered({ [IO.File]::AppendAllText($env:CU_SHOP_LOG, 'ready;') })
     await backend.kill_app({ pid: cover.pid, force: true }).catch(() => {});
   });
 
+  await t.test("a window that moves is reported where it ended up", async () => {
+    const { window_id } = (await backend.list_windows({})).windows.find((w) => w.title === other.title);
+    for (const frame of [{ x: 720, y: 120, w: 600, h: 520 }, { x: 700, y: 80, w: 640, h: 560 }]) {
+      const moved = await backend.set_window_frame({ app_ref: other.app_ref, window_id, frame });
+      assert.equal(moved.verified, true, JSON.stringify(moved));
+      assert.equal(moved.after.x, frame.x);
+    }
+  });
+
+  await t.test("an open pop-up can be looked at on its own, and says so when it has closed", async () => {
+    await backend.open_application({ name: app.title });
+    await backend.right_click({ target: await look("Body") });
+    let option;
+    let main;
+    for (let i = 0; i < 6 && !option; i += 1) {
+      await wait(100);
+      const { elements } = await backend.get_app_state({ app_ref: app.app_ref, detail: "full" });
+      main = elements[0];
+      option = elements.find((e) => /^Copy/.test(e.label) && String(e.window_runtime_id) !== String(main.window_runtime_id));
+    }
+    assert.ok(option, "the right-click menu never opened in its own window");
+    const root = { app_ref: app.app_ref, root_path: [0], root_window_runtime_id: option.window_runtime_id };
+    const popup = await backend.get_app_state(root);
+    assert.ok(popup.elements.some((e) => e.label === option.label));
+    assert.equal(popup.elements.some((e) => e.label === "Press me"), false);
+    await backend.key({ text: "escape" });
+    await backend.key({ text: "escape" });
+    await wait(400);
+    await assert.rejects(backend.get_app_state(root), { code: "element_stale" });
+  });
+
+  await t.test("cancelling an action stuck in one app frees the others within a second or so", async () => {
+    const target = await look("Slow", "Edit");
+    const stop = new AbortController();
+    const stuck = exec.withSignal(stop.signal, () => backend.type({ target, text: "z", press_enter: true }));
+    const refused = assert.rejects(stuck, { code: "cancelled" });
+    await app.saw("slow entered");
+    stop.abort();
+    const since = Date.now();
+    await refused;
+    await backend.type({ target: await look("Entry", null, other), text: "free", press_enter: true });
+    assert.ok(Date.now() - since < 4_000, `the next action waited ${Date.now() - since} ms`);
+    await other.saw("entry free");
+    await app.saw("slow ready", 10_000);
+    await wait(500);
+    assert.equal(app.lines().some((line) => line === "slow z"), false, "a cancelled action typed after all");
+  });
+
   await t.test("one name for an app leads to all of its names", async () => {
     const identity = await backend.identify_app({ name: app.title });
     assert.equal(identity.pid, app.pid);
+    assert.equal(identity.only_a_title, true);
+    assert.equal(identity.program, "powershell");
+    assert.ok((await backend.identify_app({ pid: app.pid })).titles.includes(app.title));
+    assert.equal((await backend.identify_app({ name: "powershell" })).only_a_title, false);
     assert.ok(identity.aliases.includes("powershell") && identity.aliases.some((alias) => /^Windows PowerShell/.test(alias)), JSON.stringify(identity));
   });
 

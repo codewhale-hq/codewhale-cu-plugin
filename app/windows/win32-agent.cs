@@ -1055,6 +1055,7 @@ namespace CodewhaleComputerUse {
       "invoke_menu", "select_text",
     };
     private static ForegroundLease HeldLease;
+    private const int CancelGraceMs = 600;
 
     [STAThread]
     public static int Main(string[] args) {
@@ -1089,7 +1090,10 @@ namespace CodewhaleComputerUse {
           if (tool == "cancel") {
             RequestContext victim;
             lock (ActiveRequests) ActiveRequests.TryGetValue(GetString(toolArgs, "id") ?? "", out victim);
-            if (victim != null) victim.Cancelled = true;
+            if (victim != null) {
+              victim.Cancelled = true;
+              try { victim.Watchdog.Change(CancelGraceMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
+            }
             continue;
           }
           StartRequest(id, tool, toolArgs, GetInt(req, "timeout_ms", 30000));
@@ -1139,8 +1143,9 @@ namespace CodewhaleComputerUse {
 
     private static void ExpireRequest(RequestContext ctx) {
       object partial = null;
+      bool cancelled = ctx.Cancelled;
       Func<object> salvage = ctx.Partial;
-      if (salvage != null) {
+      if (salvage != null && !cancelled) {
         try { partial = salvage(); } catch { }
       }
       if (!ctx.ClaimReply()) return;
@@ -1158,6 +1163,10 @@ namespace CodewhaleComputerUse {
       ctx.ReleaseLane();
       if (partial != null) {
         WriteReply(ctx.Id, true, partial, null, null, false);
+        return;
+      }
+      if (cancelled) {
+        WriteReply(ctx.Id, false, null, "cancelled", "computer request cancelled", mayHaveActed);
         return;
       }
       WriteReply(ctx.Id, false, null, "app_not_responding", mayHaveActed
@@ -2027,6 +2036,21 @@ namespace CodewhaleComputerUse {
       return names;
     }
 
+    private static List<string> TitlesOf(int pid) {
+      List<string> titles = new List<string>();
+      if (pid <= 0 || IsUwpHostProcess(SafeProcessName(pid))) return titles;
+      List<WindowEntry> all = EnumerateWindows(true);
+      for (int i = 0; i < all.Count; i++) if (all[i].Pid == pid && !String.IsNullOrEmpty(all[i].Title) && !titles.Contains(all[i].Title)) titles.Add(all[i].Title);
+      return titles;
+    }
+
+    private static bool IsOnlyATitle(WindowEntry win, string asked) {
+      if (win == null || String.IsNullOrEmpty(asked) || WindowIdentity.IsFrameHost(win.Hwnd) || !String.Equals(win.Title, asked, StringComparison.OrdinalIgnoreCase)) return false;
+      string own = NormalizeAppName(asked);
+      if (SpellingsOf(win.Pid, win.ProcessName, null, null).Exists(delegate(string n) { return String.Equals(n, own, StringComparison.OrdinalIgnoreCase); })) return false;
+      return LaunchNames(asked).Count == 0;
+    }
+
     private static List<string> LaunchNames(string asked) {
       List<string> names = new List<string>();
       if (asked.IndexOfAny(Path.GetInvalidFileNameChars()) < 0) {
@@ -2075,7 +2099,7 @@ namespace CodewhaleComputerUse {
         int shownPid = Win32Native.PidOf(asWindow);
         string shownProcess = SafeProcessName(shownPid);
         List<string> spelled = SpellingsOf(shownPid, shownProcess, WindowIdentity.IsFrameHost(asWindow) ? Win32Native.TitleOf(asWindow) : null, null);
-        return new Dictionary<string, object> { { "found", true }, { "name", spelled.Count > 0 ? spelled[0] : shownProcess }, { "pid", shownPid }, { "window_id", asWindow.ToInt64() }, { "aliases", spelled } };
+        return new Dictionary<string, object> { { "found", true }, { "name", spelled.Count > 0 ? spelled[0] : shownProcess }, { "pid", shownPid }, { "window_id", asWindow.ToInt64() }, { "aliases", spelled }, { "titles", TitlesOf(shownPid) } };
       }
       if (appRef == null) throw new AgentException("bad_args", "identify_app needs app_ref");
       int? pid = GetNullableInt(appRef, "pid");
@@ -2106,7 +2130,7 @@ namespace CodewhaleComputerUse {
           foreach (string name in SpellingsOf(owner, process, hosted[i].Title, null)) if (!names.Contains(name)) names.Add(name);
         }
       }
-      return new Dictionary<string, object> { { "name", names.Count > 0 ? names[0] : asked }, { "pid", owner > 0 ? (object)owner : null }, { "aliases", names } };
+      return new Dictionary<string, object> { { "name", names.Count > 0 ? names[0] : asked }, { "pid", owner > 0 ? (object)owner : null }, { "aliases", names }, { "titles", TitlesOf(owner) }, { "program", process }, { "only_a_title", !pid.HasValue && IsOnlyATitle(win, asked) } };
     }
 
     private static Dictionary<string, object> HandleListApps(Dictionary<string, object> args) {
@@ -2910,11 +2934,19 @@ namespace CodewhaleComputerUse {
       }
       Win32Native.SetWindowPos(win.Hwnd, IntPtr.Zero, x, y, w, h, Win32Native.SWP_NOZORDER | Win32Native.SWP_NOACTIVATE | Win32Native.SWP_ASYNCWINDOWPOS);
       Win32Native.RECT afterRect;
-      Win32Native.GetWindowRect(win.Hwnd, out afterRect);
-      int aw = afterRect.Right - afterRect.Left;
-      int ah = afterRect.Bottom - afterRect.Top;
-      bool verified = Math.Abs(afterRect.Left - x) <= 4 && Math.Abs(afterRect.Top - y) <= 4
-        && Math.Abs(aw - w) <= 16 && Math.Abs(ah - h) <= 16;
+      int aw;
+      int ah;
+      bool verified;
+      DateTime settleBy = DateTime.UtcNow.AddMilliseconds(800);
+      while (true) {
+        Win32Native.GetWindowRect(win.Hwnd, out afterRect);
+        aw = afterRect.Right - afterRect.Left;
+        ah = afterRect.Bottom - afterRect.Top;
+        verified = Math.Abs(afterRect.Left - x) <= 4 && Math.Abs(afterRect.Top - y) <= 4
+          && Math.Abs(aw - w) <= 16 && Math.Abs(ah - h) <= 16;
+        if (verified || DateTime.UtcNow >= settleBy) break;
+        Pause(20);
+      }
 
       return new Dictionary<string, object> {
         { "before", new Dictionary<string, object> { { "x", beforeRect.Left }, { "y", beforeRect.Top }, { "w", beforeRect.Right - beforeRect.Left }, { "h", beforeRect.Bottom - beforeRect.Top } } },
@@ -3295,6 +3327,7 @@ namespace CodewhaleComputerUse {
       Dictionary<string, object> appRef = GetDict(args, "app_ref");
       long? windowId = GetNullableLong(args, "window_id");
       int[] rootPath = GetIntArray(args, "root_path");
+      int[] rootWindow = GetIntArray(args, "root_window_runtime_id");
       string detail = GetString(args, "detail");
       WalkLimits limits = new WalkLimits();
       limits.Interactive = GetBool(args, "interactive", false);
@@ -3337,13 +3370,22 @@ namespace CodewhaleComputerUse {
       int[] startPath = new int[] { 0 };
       bool complete = true;
       if (rootPath != null && rootPath.Length > 0) {
+        if (rootWindow != null && !IntArraysEqual(rootWindow, winRuntimeId)) {
+          long wanted = 0;
+          foreach (long popup in WindowIdentity.OpenPopups(hwnd)) if (rootWindow.Length == 2 && rootWindow[1] == unchecked((int)popup)) wanted = popup;
+          if (wanted == 0) throw new AgentException("element_stale", "element_stale: the pop-up that held this element has closed; look at the app again");
+          AssertNotProtectedHwnd(new IntPtr(wanted));
+          start = WindowElement(new IntPtr(wanted));
+          winRuntimeId = rootWindow;
+        }
         for (int p = 1; p < rootPath.Length && start != null; p++) {
           AutomationElementCollection kids = start.FindAll(TreeScope.Children, Condition.TrueCondition);
           start = rootPath[p] >= 0 && rootPath[p] < kids.Count ? kids[rootPath[p]] : null;
         }
+        if (start == null) throw new AgentException("element_stale", "element_stale: this part of the window is gone; look at the app again");
         startPath = rootPath;
       }
-      if (start != null) complete = WalkTree(start, startPath, 0, winRuntimeId, limits, elements);
+      complete = WalkTree(start, startPath, 0, winRuntimeId, limits, elements);
       if (start == window && complete && String.IsNullOrEmpty(limits.Query) && String.IsNullOrEmpty(limits.Role)) {
         string cls = Win32Native.ClassOf(hwnd);
         for (int i = 0; i < 6 && PageMissing(cls, elements) && !Win32Native.IsIconic(hwnd) && DateTime.UtcNow.AddMilliseconds(600) < limits.Until; i++) {
@@ -4135,8 +4177,9 @@ namespace CodewhaleComputerUse {
         for (int i = 0; i < order.Length; i++) {
           object pat;
           if (!TryPattern(hit, order[i], out pat)) continue;
+          string label = hit.Current.Name ?? "";
           Dictionary<string, object> receipt = ActOn(hit, root, order[i], pat, "click", restore);
-          receipt["pressed"] = new Dictionary<string, object> { { "role", role }, { "label", hit.Current.Name ?? "" } };
+          receipt["pressed"] = new Dictionary<string, object> { { "role", role }, { "label", label } };
           return receipt;
         }
         return null;
@@ -4480,7 +4523,8 @@ namespace CodewhaleComputerUse {
         }
         edit = EditHandle(el);
         string focusRole = el == null ? "" : CleanRole(el);
-        if (text.Trim('\t', '\r', '\n').Length > 0 && ((IsPressable(focusRole) && (text.IndexOf(' ') >= 0 || LettersPress())) || (text[0] == ' ' && (focusRole == "ListItem" || focusRole == "TreeItem" || focusRole == "DataItem")))) {
+        bool onlyReturn = text.Trim('\t', '\r', '\n').Length == 0;
+        if (text.Trim('\t').Length > 0 && ((IsPressable(focusRole) && (onlyReturn || text.IndexOf(' ') >= 0 || LettersPress())) || (text[0] == ' ' && (focusRole == "ListItem" || focusRole == "TreeItem" || focusRole == "DataItem")))) {
           throw new AgentException("not_a_text_field", "not_a_text_field: the control with keyboard focus is a " + focusRole + ", and typing could press it, so nothing was typed. Click a text field first. If the app has none, send single keys with key; to press this control, use its own call.");
         }
         lease.ClosesEdit = pressesEnter;
@@ -5136,7 +5180,7 @@ namespace CodewhaleComputerUse {
           }
         }
       } catch (AgentException ae) {
-        return new Dictionary<string, object> { { "found", false }, { "element", null }, { "reason", ae.Code } };
+        return new Dictionary<string, object> { { "found", false }, { "element", null }, { "reason", ae.Code }, { "message", ae.Message } };
       }
 
       Dictionary<string, object> pos;
@@ -5187,6 +5231,7 @@ namespace CodewhaleComputerUse {
         { "title", title.ToString() },
         { "name", SafeProcessName((int)pidU) },
         { "aliases", aliases },
+        { "titles", TitlesOf((int)pidU) },
         { "aliases_unreadable", unread }
       };
     }

@@ -947,8 +947,8 @@ Write-Output ('{"windows": ' + $json + '}');`, { timeoutMs: 25_000 });
           ...(targetWindowId !== undefined ? { window_id: targetWindowId } : {}),
           ...(args.detail === "full" || args.query || args.role ? { detail: "full" } : args.detail ? { detail: args.detail } : {}),
           ...(args.interactive === true ? { interactive: true } : {}),
-          ...(Array.isArray(args.root_path) && args.root_path.length ? { root_path: args.root_path } : {}),
-          ...(Number.isInteger(args.max_elements) ? { max_elements: args.max_elements } : {}),
+          ...(Array.isArray(args.root_path) && args.root_path.length ? { root_path: args.root_path, ...(Array.isArray(args.root_window_runtime_id) ? { root_window_runtime_id: args.root_window_runtime_id } : {}) } : {}),
+          ...(Number.isInteger(args.max_elements) ? { max_elements: args.max_elements } : args.query || args.role ? { max_elements: 4000 } : {}),
         }, { timeoutMs: 20_000 });
         if (!j?.found) throw Object.assign(new ExecError("application window not found in UIA tree — pass app_ref from list_windows or list_apps"), { code: "app_not_found" });
         return j;
@@ -1022,7 +1022,7 @@ Write-Output ($result | ConvertTo-Json -Depth 6 -Compress);`, { timeoutMs: 60_00
         ...(role !== undefined ? { role } : {}),
         ...(label !== undefined ? { label } : {}),
       }, { timeoutMs: 15_000 });
-      return { found: !!r?.found, element: r?.element ?? null, reason: r?.reason ?? null };
+      return { found: !!r?.found, element: r?.element ?? null, reason: r?.reason ?? null, ...(r?.message ? { message: r.message } : {}) };
     },
     screenshot: async (args = {}) => {
       if (!useNativeAgent && (Object.hasOwn(args, "app_ref") || Object.hasOwn(args, "window_id"))) {
@@ -1404,7 +1404,7 @@ $name = $null; if ($proc) { $name = $proc.ProcessName }
           : "no window has keyboard focus, so the application that would receive these keys cannot be named"), { code: "input_owner_unknown" });
       }
       if (!w.name || !Number.isInteger(w.pid) || w.pid <= 0) throw Object.assign(new ExecError("the process that owns this window could not be identified"), { code: "input_owner_unknown" });
-      return { name: w.name, comm: w.name, pid: w.pid, title: w.title, window: `0x${Number(w.hwnd).toString(16)}`, ...(w.aliases_unreadable === true ? { aliases_unreadable: true } : {}), ...(Array.isArray(w.aliases) && w.aliases.length ? { aliases: w.aliases } : w.title && /^ApplicationFrameHost$/i.test(w.name) ? { aliases: [w.title] } : {}) };
+      return { name: w.name, comm: w.name, pid: w.pid, title: w.title, window: `0x${Number(w.hwnd).toString(16)}`, titles: Array.isArray(w.titles) ? w.titles : [w.title].filter(Boolean), ...(w.aliases_unreadable === true ? { aliases_unreadable: true } : {}), ...(Array.isArray(w.aliases) && w.aliases.length ? { aliases: w.aliases } : w.title && /^ApplicationFrameHost$/i.test(w.name) ? { aliases: [w.title] } : {}) };
     },
     focused_control: async () => {
       const j = useNativeAgent

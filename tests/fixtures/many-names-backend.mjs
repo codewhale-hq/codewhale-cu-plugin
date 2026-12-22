@@ -6,6 +6,8 @@ export function create(options) {
   return {
     ...backend,
     async identify_app(ref) {
+      if (ref?.pid === 5151) return { name: "Notes", pid: 5151, aliases: ["Notes"], titles: ["Quarterly plan", "Budget"] };
+      if (ref?.name === "Quarterly plan" && process.env.FAKE_TITLE_GONE !== "1") return { name: "Notes", pid: 5151, aliases: ["Notes", "Quarterly plan"], titles: ["Quarterly plan", "Budget"], program: "Notes", only_a_title: true };
       const known = ref?.pid === 4242 || /^(calculator|calculatorapp)$/i.test(ref?.name ?? "");
       return known ? { name: "Calculator", pid: 4242, aliases: ["CalculatorApp", "Windows Calculator"] } : null;
     },

@@ -591,6 +591,7 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
         ...(element.runtime_id ? { runtime_id: element.runtime_id, window_runtime_id: element.window_runtime_id, role: element.role, label: element.label } : {}) });
       const latestId = latestStateByComputer.get(computer.id);
       const staleExtra = latestId && appStates.has(latestId) ? { current_state_id: latestId } : null;
+      if (REFUSED_BEFORE_LOOKING.has(res?.reason)) throw new ServerError(res.reason, res.message ?? `element ${target.index} of ${where} could not be looked up: ${res.reason}`);
       if (!res?.found || !res.element) {
         throw new ServerError("element_stale", `element ${target.index} of ${where} no longer resolves (${res?.reason ?? "not_found"}) — the user or the app may have changed it; call get_app_state again`, staleExtra);
       }
@@ -1236,6 +1237,12 @@ async function resolveAppIdentity(computer, ref) {
   return hit ? { name: hit.name ?? null, pid: hit.pid ?? null, bundle_id: hit.bundle_id ?? null } : null;
 }
 
+async function deniedTitleProgram(computer, ref) {
+  const binding = await bindComputer(computer);
+  if ((await executorFor(computer, binding))?.kind === "app") return null;
+  return consent.programBehindTitle(ref, await getBackend(computer, binding));
+}
+
 const IMPLICIT_FRONTMOST_TOOLS = new Set(["get_app_state", "find_elements", "wait_for", "list_windows", "set_window_frame", "recording_start"]);
 
 const pinnedIdentity = (app) => ({
@@ -1447,6 +1454,7 @@ function ownerVerdict(computerId, owner) {
   for (const name of Array.isArray(owner.aliases) ? owner.aliases : []) for (const key of consent.appKeys({ name })) aliased.add(key);
   const byProcess = consent.decisionFor(computerId, [...primary], { pidName: owner.name ?? null });
   if (byProcess.state === "denied") return byProcess;
+  if (consent.titleDenied(computerId, owner)) return { state: "denied" };
   const alias = aliased.size ? consent.decisionFor(computerId, [...aliased], { pidName: null }) : { state: "undecided" };
   if (alias.state === "denied") return alias;
   return byProcess.state === "allowed" ? byProcess : alias;
@@ -1985,14 +1993,15 @@ async function callTool(params, bindWhen = null) {
       // every spelling — and a deny cannot be sidestepped by asking for the
       // same app a different way. A dialog decision already resolved it.
       const resolved = decided?.keys ? decided.resolved : await resolveAppIdentity(computer, ref);
-      const allKeys = decided?.keys ?? (resolved ? [...new Set([...keys, ...consent.appKeys(resolved)])] : keys);
+      const program = verb === "deny" && !resolved && computer.transport === "local" && computer.owned !== true ? await deniedTitleProgram(computer, ref).catch(() => null) : null;
+      const allKeys = [...new Set([...(decided?.keys ?? [...keys, ...consent.appKeys(resolved)]), ...consent.appKeys({ name: program })])];
       throwIfAborted();
       if (verb) {
         const r = consent.record(computer.id, allKeys, verb, { remember, name: resolved?.name ?? ref.name ?? null });
         if (name === "consent_deny" && computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
           await appExec().remote({ tool: "consent_deny", scope: "app", keys: allKeys, app: resolved ?? ref }, { timeoutMs: 1_500 }).catch(() => {});
         }
-        return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, decision: verb, app: resolved ?? ref, keys: allKeys, persisted: r.persisted, note: `${resolved?.name ?? ref.name ?? ref.bundle_id ?? `pid ${ref.pid}`} ${verb === "allow" ? "allowed" : "denied"} ${r.persisted ? "until revoked" : "for this session"}.` })) }] };
+        return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, decision: verb, app: resolved ?? ref, keys: allKeys, persisted: r.persisted, note: `${resolved?.name ?? ref.name ?? ref.bundle_id ?? `pid ${ref.pid}`} ${verb === "allow" ? "allowed" : "denied"} ${r.persisted ? "until revoked" : "for this session"}.${program ? ` That is a window title of ${program}, so all of ${program} is blocked. Revoke both names to lift it.` : ""}` })) }] };
       }
       const r = consent.revoke(computer.id, allKeys);
       if (computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
@@ -2882,6 +2891,7 @@ async function prepareArgs(computer, name, args, resolve, sink) {
       }
       out.root_window_index = element.windowIndex ?? 0;
       out.root_path = Array.isArray(element.path) ? element.path : [];
+      if (Array.isArray(element.window_runtime_id)) out.root_window_runtime_id = element.window_runtime_id;
       if (out.app_ref == null && state.app_ref) out.app_ref = state.app_ref;
     }
     if (out.query === undefined && out.name !== undefined) out.query = out.name;

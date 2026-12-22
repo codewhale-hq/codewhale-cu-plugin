@@ -517,7 +517,8 @@ export async function resolveConsentApp(ref, { computerId = "local", listApps } 
   if (ref.pid == null && wanted.length === 1 && running.every((entry) => !entry.keys.has(wanted[0]))) {
     const refusal = launchRefusal(ref, process.platform, { remote: computerId !== "local" });
     if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
-    return { resolved: ref, keys: consent.appKeys(ref), running: false };
+    const program = listApps ? null : await consent.programBehindTitle(ref, await backend(computerId, "direct", false));
+    return { resolved: ref, keys: consent.appKeys(ref), running: false, ...(program ? { program } : {}) };
   }
   const hits = running.filter((entry) => wanted.every((key) => entry.keys.has(key)));
   if (hits.length !== 1) {
@@ -628,7 +629,7 @@ export function createConsentController({
       let keys = Array.isArray(req?.keys) ? req.keys.filter((k) => typeof k === "string") : consent.appKeys(app);
       if (!keys.length) return { ok: false, error: { code: "bad_args", message: "consent_deny needs an app identity or scope:\"foreground\"" } };
       if (!Array.isArray(req?.keys)) {
-        try { const resolved = await resolveApp(app); app = resolved.resolved; keys = resolved.keys; }
+        try { const resolved = await resolveApp(app); app = resolved.resolved; keys = [...resolved.keys, ...consent.appKeys({ name: resolved.program })]; }
         catch (error) { return { ok: false, error: { code: error.code ?? "consent_identity_ambiguous", message: error.message } }; }
       }
       consent.record("local", keys, "deny", { remember: false, name: app?.name ?? null });
@@ -1062,6 +1063,7 @@ async function localConsentRefusal(tool, args, computerId, session, instance, im
           ];
           const verdict = consent.decisionFor(computerId, [...new Set(keys)], { pidName: owner.name ?? null });
           if (stateBlocked(verdict.state)) return refRefusal(verdict.state, owner);
+          if (consent.titleDenied(computerId, owner)) return refRefusal("denied", owner);
           if (owner.aliases_unreadable === true && consent.anyDenied(computerId)) {
             return { code: "start_menu_unreadable", message: `The Start menu could not be read, so ${owner.name ?? "this app"} cannot be checked against blocked apps and nothing was sent. Try again.` };
           }

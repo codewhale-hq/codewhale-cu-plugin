@@ -72,6 +72,25 @@ test("the helper judges each named identity: a newer allow on a pid does not hid
   }
 });
 
+test("the helper keeps an app blocked by its window title, for input and when recording the block", async () => {
+  const consent = await import("../src/consent.mjs");
+  const { createConsentController } = await import("../src/app-handler.mjs");
+  const before = process.env.FAKE_BACKEND_OWNER;
+  process.env.FAKE_BACKEND_OWNER = JSON.stringify({ name: "notes", comm: "notes", pid: 5151, titles: ["Quarterly plan"] });
+  try {
+    fs.writeFileSync(path.join(stateDir, "consent.json"), JSON.stringify({ version: 1, computers: { local: { apps: { "name:quarterly plan": { decision: "deny", at: new Date().toISOString() } } } } }));
+    for (const req of [{ tool: "type", args: { text: "hi" } }, { tool: "left_click", args: { target: { type: "coordinate", x: 5, y: 5 } } }]) {
+      assert.equal((await handle(req, { computerId: "local", sessionId: "titled" })).error?.code, "app_denied", req.tool);
+    }
+    const controller = createConsentController({ resolveApp: async (ref) => ({ resolved: ref, keys: consent.appKeys(ref), running: false, program: "Notes" }) });
+    const reply = await consent.withSession("titled", () => controller.deny({ app: { name: "Quarterly plan" } }));
+    assert.deepEqual(reply.keys, ["name:quarterly plan", "name:notes"]);
+  } finally {
+    if (before === undefined) delete process.env.FAKE_BACKEND_OWNER; else process.env.FAKE_BACKEND_OWNER = before;
+    fs.rmSync(path.join(stateDir, "consent.json"), { force: true });
+  }
+});
+
 test("the helper refuses input itself when an app's other names cannot be read and an app is blocked", async () => {
   const calls = path.join(stateDir, "calls.jsonl");
   const names = ["FAKE_BACKEND_CALLS", "FAKE_BACKEND_OWNER"];

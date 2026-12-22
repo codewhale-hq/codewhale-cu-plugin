@@ -71,6 +71,11 @@ public class WindowsControlsFixture : Form {
     for (int i = 0; i < 100; i++) list.Items.Add("Row " + i);
     Controls.Add(list);
 
+    TextBox slow = new TextBox { Left = 220, Top = 110, Width = 60, TabStop = false, AccessibleName = "Slow" };
+    slow.Enter += delegate { Write("slow entered"); Thread.Sleep(6000); Write("slow ready"); };
+    slow.TextChanged += delegate { Write("slow " + slow.Text); };
+    Controls.Add(slow);
+
     Panel canvas = new Panel { Left = 10, Top = 250, Width = 530, Height = 170, BackColor = Color.Wheat, AccessibleName = "Canvas" };
     canvas.MouseDown += delegate(object sender, MouseEventArgs e) { Write("down " + e.Button + " " + e.X + "," + e.Y); };
     canvas.MouseUp += delegate(object sender, MouseEventArgs e) { Write("up " + e.X + "," + e.Y); };

@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import win32 from "../src/backends/win32.mjs";
 import * as exec from "../src/exec.mjs";
-import { formatMarkdownTree, innerText } from "../src/observation-format.mjs";
+import { formatMarkdownDiff, formatMarkdownTree, innerText } from "../src/observation-format.mjs";
 import { recoveryHint } from "../src/recovery-hints.mjs";
 import { whileBusy } from "../src/registry.mjs";
 
@@ -169,6 +169,41 @@ test("a blocked app is not read or captured through its window, by being in fron
   assert.equal(s.sent("get_app_state").length, before);
   assert.equal(s.sent("screenshot").length, 0);
   assert.equal((await s.tool("get_app_state", { app_ref: { name: "Notes" }, window_id: 888888 })).ok, true);
+});
+
+test("an app blocked by a window title stays blocked by process, by window and after the title changes", { timeout: 30_000 }, async (t) => {
+  const s = await server(t, { backend: "many-names-backend.mjs" });
+  const denied = await s.tool("consent", { action: "deny", app: "Quarterly plan" });
+  assert.deepEqual(denied.keys, ["name:quarterly plan", "name:notes"]);
+  assert.match(denied.note, /window title of Notes/);
+  const later = await server(t, { backend: "many-names-backend.mjs", env: { FAKE_TITLE_GONE: "1" } });
+  assert.deepEqual((await later.tool("consent", { action: "deny", app: "Quarterly plan" })).keys, ["name:quarterly plan"]);
+  for (const one of [s, later]) {
+    for (const [tool, args] of [["get_app_state", { app_ref: { pid: 5151 } }], ["get_app_state", { window_id: 888888 }], ["screenshot", { window_id: 888888 }], ["open_application", { pid: 5151 }]]) {
+      assert.equal((await one.tool(tool, args)).error?.code, "app_denied", `${tool} ${JSON.stringify(args)}`);
+    }
+    assert.equal(one.sent("get_app_state").length + one.sent("screenshot").length + one.sent("open_application").length, 0);
+  }
+});
+
+test("a control in an app that cannot answer says why, instead of that the control is out of date", { timeout: 30_000 }, async (t) => {
+  const elements = [
+    { index: 0, path: [0], windowIndex: 0, role: "Window", label: "Plain", ...box(0, 0, 800, 600) },
+    { index: 1, path: [0, 0], windowIndex: 0, role: "Button", label: "Next", ...box(20, 20) },
+  ];
+  for (const reason of ["app_not_responding", "elevated_window"]) {
+    const s = await server(t, { backend: "refusing-backend.mjs", elements, env: { FAKE_RESOLVE_REASON: reason } });
+    const seen = await s.tool("get_app_state", { app_ref: { name: "Plain" } });
+    const refused = await s.tool("left_click", { target: { type: "element", index: 1, state_id: seen.state_id } });
+    assert.equal(refused.error?.code, reason, JSON.stringify(refused));
+    assert.equal(s.sent("left_click").length, 0);
+  }
+});
+
+test("a control that only moved out of view counts as changed", () => {
+  const row = { index: 0, path: [0], windowIndex: 0, role: "Button", label: "Next", actions: ["Invoke"], ...box(20, 20) };
+  assert.match(JSON.stringify(formatMarkdownDiff([row], [{ ...row, offscreen: true }], { stateId: "s-2" })), /out of view/);
+  assert.doesNotMatch(JSON.stringify(formatMarkdownDiff([row], [row], { stateId: "s-2" })), /Next/);
 });
 
 test("with an app blocked, a window whose owner cannot be told is refused, not read", { timeout: 30_000, skip: process.platform === "darwin" }, async (t) => {

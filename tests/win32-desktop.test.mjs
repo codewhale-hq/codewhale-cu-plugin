@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import win32 from '../src/backends/win32.mjs';
+import { whileBusy } from '../src/registry.mjs';
 
 test('Windows desktop: observe, set Unicode value, invoke and independently verify the selected window', {
   skip: process.platform !== 'win32' || process.env.CU_WINDOWS_DESKTOP_TESTS !== '1', timeout: 90_000,
@@ -37,7 +38,7 @@ test('Windows desktop: observe, set Unicode value, invoke and independently veri
     }
     assert.fail(`fixture deadline: ${errors || lastError}`);
   }
-  const read = () => JSON.parse(fs.readFileSync(receipt, 'utf8'));
+  const read = () => JSON.parse(whileBusy(() => fs.readFileSync(receipt, 'utf8')));
   await until(() => read().text === 'initial');
   const backend = win32.create();
   const displays = await backend.list_displays();

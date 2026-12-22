@@ -133,6 +133,7 @@ function diffSemanticSignature(el, raw) {
     enabled: el.enabled === false || raw?.enabled === false ? false : true,
     selected: (el.selected ?? raw?.selected) === true,
     expanded: el.expanded ?? raw?.expanded ?? null,
+    offscreen: (el.offscreen ?? raw?.offscreen) === true,
     actions,
   };
   return JSON.stringify(sig);

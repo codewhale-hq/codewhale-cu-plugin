@@ -132,7 +132,17 @@ export function identityKeys(app) {
 export async function blockedIdentity(computerId, ref, backend) {
   if (!anyDenied(computerId) || typeof backend?.identify_app !== "function") return null;
   const app = await backend.identify_app(ref);
-  return app && decisionFor(computerId, identityKeys(app)).state === "denied" ? { name: app.name ?? null, pid: app.pid ?? null, bundle_id: app.bundle_id ?? null } : null;
+  return app && (decisionFor(computerId, identityKeys(app)).state === "denied" || titleDenied(computerId, app)) ? { name: app.name ?? null, pid: app.pid ?? null, bundle_id: app.bundle_id ?? null } : null;
+}
+
+export function titleDenied(computerId, app) {
+  return (Array.isArray(app?.titles) ? app.titles : []).some((title) => decisionFor(computerId, appKeys({ name: title, bundle_id: title })).state === "denied");
+}
+
+export async function programBehindTitle(ref, backend) {
+  if (ref?.pid != null || typeof backend?.identify_app !== "function") return null;
+  const app = await backend.identify_app(ref).catch(() => null);
+  return app?.only_a_title === true && typeof app.program === "string" && app.program ? app.program : null;
 }
 
 export async function windowOwner(computerId, windowId, backend, platform = process.platform) {
