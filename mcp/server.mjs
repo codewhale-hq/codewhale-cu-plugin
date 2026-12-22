@@ -1371,6 +1371,7 @@ async function consentCheck(computer, name, args, backend = null) {
     }
   }
   let pinnedWindow = null;
+  let unknownWindow = false;
   if (name !== "open_application" && name !== "kill_app" && name !== "app_script") {
     const unnamed = !refs.length && IMPLICIT_FRONTMOST_TOOLS.has(name) && !(name === "find_elements" && args.state_id != null);
     if (args.window_id != null || unnamed) {
@@ -1383,9 +1384,7 @@ async function consentCheck(computer, name, args, backend = null) {
             "No application is named, bound or identifiably frontmost, and Computer Use does not act on an unnamed app. Pass app_ref (name or pid), or open_application first.");
         }
       }
-      if (owner === null) {
-        throw new ServerError("window_not_found", `window_id ${args.window_id} is not an open window, so the app that owns it cannot be checked. Call list_windows and use a window_id from it.`);
-      }
+      unknownWindow = owner === null;
       if (owner) {
         const { window_id: ownerWindow, ...ref } = owner;
         refs.push(ref);
@@ -1436,6 +1435,9 @@ async function consentCheck(computer, name, args, backend = null) {
         { app: known });
     }
     grant = { ref: known, persisted: verdict.persisted === true, implicit: verdict.state === "undecided" };
+  }
+  if (unknownWindow) {
+    throw new ServerError("window_not_found", `window_id ${args.window_id} is not an open window, so the app that owns it cannot be checked. Call list_windows and use a window_id from it.`);
   }
   if (name === "open_application" && args.activate === true) {
     const fg = consent.foregroundDecision(computer.id);

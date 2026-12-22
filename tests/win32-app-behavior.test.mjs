@@ -213,7 +213,7 @@ async function withHelper(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-win-helper-"));
   const env = { CODEWHALE_CU_STATE_DIR: path.join(dir, "state"), CODEWHALE_CU_APP: "", CODEWHALE_CU_APP_WARM: "off" };
   const handled = path.join(dir, "helper.jsonl");
-  const app = await helper(t, { ...process.env, ...env, CODEWHALE_CU_APPROVAL: "standard", CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "many-names-backend.mjs"), FAKE_BACKEND_PLATFORM: "win32", FAKE_BACKEND_CALLS: handled });
+  const app = await helper(t, { ...process.env, ...env, CODEWHALE_CU_APPROVAL: "standard", CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "many-names-backend.mjs"), FAKE_BACKEND_PLATFORM: "win32", CU_SELECTOR_PLATFORM: "win32", FAKE_BACKEND_CALLS: handled });
   const s = await server(t, { backend: "many-names-backend.mjs", env });
   return { ...s, app, handled: () => (fs.existsSync(handled) ? fs.readFileSync(handled, "utf8") : "") };
 }
@@ -264,7 +264,7 @@ for (const route of ["direct", "helper"]) {
       fs.writeFileSync(titles, JSON.stringify([title]));
       const env = { FAKE_TITLES: titles, CODEWHALE_CU_STATE_DIR: path.join(dir, "state"), ...(route === "helper" ? { CODEWHALE_CU_APP: "", CODEWHALE_CU_APP_WARM: "off" } : {}) };
       if (route === "helper") {
-        await helper(t, { ...process.env, ...env, CODEWHALE_CU_APPROVAL: "standard", CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "many-names-backend.mjs"), FAKE_BACKEND_PLATFORM: "win32", FAKE_BACKEND_CALLS: path.join(dir, "helper.jsonl") });
+        await helper(t, { ...process.env, ...env, CODEWHALE_CU_APPROVAL: "standard", CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "many-names-backend.mjs"), FAKE_BACKEND_PLATFORM: "win32", CU_SELECTOR_PLATFORM: "win32", FAKE_BACKEND_CALLS: path.join(dir, "helper.jsonl") });
       }
       const s = await server(t, { backend: "many-names-backend.mjs", env });
       const denied = await s.tool("consent", { action: "deny", app: title });
