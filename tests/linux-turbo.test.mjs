@@ -109,6 +109,7 @@ test("linux resident agent serves X11 windowing, input, dialog checks, set_windo
       }
       return { ok: true, mime: "image/png", data: PNG_1X1.toString("base64"), bytes: PNG_1X1.length, frame_hash: "abc123etag", frame: { x: 0, y: 0, w: 1280, h: 800 }, pixels: { w: 960, h: 600 }, orig_pixels: { w: 1280, h: 800 } };
     }
+    if (cmd === "atspi_apps") return { ok: true, apps: [{ name: "mousepad", pid: 4100 }] };
     if (cmd === "atspi_popup") return { ok: true, found: true, popup: null, visited: 3 };
     if (cmd === "atspi_walk") {
       return { ok: true, found: true, name: "mousepad", pid: 4100, elements: [{ index: 0, path: [0], role: "push button", label: "Save", focused: false, enabled: true, position: { x: 30, y: 40 }, size: { w: 80, h: 28 }, actions: ["click"] }], truncated: false, visited: 2 };

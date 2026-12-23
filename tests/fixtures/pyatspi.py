@@ -22,6 +22,9 @@ class Node:
     def getChildAtIndex(self, index):
         return self.children[index]
 
+    def get_process_id(self):
+        return 4242
+
     def getRoleName(self):
         return "application"
 

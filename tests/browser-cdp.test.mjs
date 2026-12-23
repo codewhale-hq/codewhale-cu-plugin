@@ -628,3 +628,43 @@ test("darwin open handoff clean exit waits for DevToolsActivePort while real fai
     (e) => e.code === "browser_unavailable" && /debugging endpoint never came up/.test(e.message) && !/code 0/.test(e.message),
   );
 });
+
+for (const when of ["start", "navigate"]) {
+  test(`a page load that fails before the browser answers ${when} does not crash the process`, async (t) => {
+    const unhandled = [];
+    const note = (error) => unhandled.push(error);
+    process.on("unhandledRejection", note);
+    t.after(() => process.off("unhandledRejection", note));
+    const { browser, sockets } = harness(t);
+    if (when === "navigate") await browser.start({});
+    const prior = process.env.CODEWHALE_CU_BROWSER_LOAD_TIMEOUT_MS;
+    process.env.CODEWHALE_CU_BROWSER_LOAD_TIMEOUT_MS = "20";
+    t.after(() => { if (prior === undefined) delete process.env.CODEWHALE_CU_BROWSER_LOAD_TIMEOUT_MS; else process.env.CODEWHALE_CU_BROWSER_LOAD_TIMEOUT_MS = prior; });
+    const send = FakeWs.prototype.send;
+    t.after(() => { FakeWs.prototype.send = send; });
+    FakeWs.prototype.send = function (raw) {
+      if (JSON.parse(raw).method !== "Page.navigate") return send.call(this, raw);
+      setTimeout(() => send.call(this, raw), 120);
+    };
+    const result = await (when === "start" ? browser.start({ url: "https://example.com/" }) : browser.navigate({ url: "https://example.com/" }));
+    assert.equal(result.verified, false);
+    assert.deepEqual(unhandled, []);
+    assert.equal(sockets.length, 1);
+  });
+}
+
+test("a browser start that fails half way can be started again", async (t) => {
+  const prior = process.env.CODEWHALE_CU_BROWSER_COMMAND_TIMEOUT_MS;
+  process.env.CODEWHALE_CU_BROWSER_COMMAND_TIMEOUT_MS = "60";
+  t.after(() => { if (prior === undefined) delete process.env.CODEWHALE_CU_BROWSER_COMMAND_TIMEOUT_MS; else process.env.CODEWHALE_CU_BROWSER_COMMAND_TIMEOUT_MS = prior; });
+  const script = defaultScript(pageState());
+  const attach = script["Target.attachToTarget"];
+  delete script["Target.attachToTarget"];
+  const { browser, sockets } = harness(t, { script });
+  await assert.rejects(browser.start({}), { code: "timeout" });
+  assert.equal((await browser.status()).running, false);
+  assert.equal(sockets[0].ws.closed, true);
+  script["Target.attachToTarget"] = attach;
+  assert.ok((await browser.start({})).tab.id);
+  assert.equal((await browser.navigate({ url: "about:blank" })).verified, true);
+});

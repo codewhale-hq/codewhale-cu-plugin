@@ -432,6 +432,24 @@ test("sway refuses a point where XWayland windows of two apps overlap, whatever 
   assert.equal((await backend.input_owner({ kind: "pointer", point: { x: 20, y: 700 } })).name, "mousepad");
 });
 
+test("sway owners, captures and listings know an app by its accessibility name", async (t) => {
+  let apps = [{ name: "org.gnome.TextEditor", pid: 10165 }];
+  const desk = swayEnv(t);
+  const run = async (cmd, args, opts) => cmd === "python3" && args[1]?.includes("print(json.dumps({\"apps\"")
+    ? { code: apps ? 0 : 1, stdout: apps ? JSON.stringify({ apps }) : "", stderr: "" } : desk.run(cmd, args, opts);
+  const backend = create({ exec: { run, have } });
+  for (const query of [{ kind: "keyboard" }, { kind: "pointer", point: { x: 20, y: 700 } }]) {
+    const owner = await backend.input_owner(query);
+    assert.deepEqual(owner.aliases, ["org.gnome.TextEditor"]);
+    assert.ok(owner.titles.includes("mousepad") && owner.titles.includes("org.gnome.TextEditor"));
+  }
+  const app_ref = { name: "org.gnome.TextEditor" };
+  assert.deepEqual((await backend.list_windows({ app_ref })).windows.map((w) => w.id), ["4"]);
+  assert.equal((await backend.list_apps()).apps.find((a) => a.pid === 10165).accessibility_name, "org.gnome.TextEditor");
+  apps = [{ name: null, pid: 10400 }];
+  assert.equal((await backend.input_owner({ kind: "pointer", point: { x: 900, y: 10 } })).aliases_unreadable, "accessibility");
+});
+
 test("sway with no window focused refuses keyboard input", async (t) => {
   const tree = structuredClone(SWAY_TREE);
   tree.nodes[0].nodes[0].nodes[0].focused = false;
@@ -445,7 +463,7 @@ test("Hyprland names the active window's app as the keyboard owner", async (t) =
   delete process.env.DISPLAY;
   Object.assign(process.env, { WAYLAND_DISPLAY: "wayland-1", XDG_SESSION_TYPE: "wayland" });
   const ok = (v) => ({ code: 0, stdout: JSON.stringify(v), stderr: "", timedOut: false, signal: null });
-  const win = { address: "0x55d1", pid: 4242, class: "kitty", title: "kitty", at: [0, 0], size: [800, 600], workspace: { id: 1, name: "1" }, floating: false, focusHistoryID: 0, mapped: true };
+  const win = { address: "0x55d1", pid: 99999999, class: "kitty", title: "kitty", at: [0, 0], size: [800, 600], workspace: { id: 1, name: "1" }, floating: false, focusHistoryID: 0, mapped: true };
   const desk = fakeDesktop({ onCommand: (cmd, args) => {
     if (cmd === "swaymsg") return { code: 1, stdout: "", stderr: "", timedOut: false, signal: null };
     if (cmd !== "hyprctl") return null;
@@ -455,8 +473,8 @@ test("Hyprland names the active window's app as the keyboard owner", async (t) =
     return ok({ tag: "v0.41" });
   } });
   const backend = create({ exec: { run: desk.run, have } });
-  assert.deepEqual(await backend.input_owner({ kind: "keyboard" }), { name: "kitty", comm: null, pid: 4242, wm_class: "kitty", title: "kitty", window: "0x55d1" });
-  assert.equal((await backend.input_owner({ kind: "pointer", point: { x: 10, y: 10 } })).pid, 4242);
+  assert.deepEqual(await backend.input_owner({ kind: "keyboard" }), { name: "kitty", comm: null, pid: 99999999, wm_class: "kitty", title: "kitty", window: "0x55d1", titles: ["kitty"] });
+  assert.equal((await backend.input_owner({ kind: "pointer", point: { x: 10, y: 10 } })).pid, 99999999);
 });
 
 test("Wayland input maps keys, clicks and scrolls onto virtual-device steps in layout coordinates", async (t) => {
@@ -544,4 +562,18 @@ test("Linux default screenshot scales full-screen captures when a resizer exists
   const unscaled = await backendNoResizer.screenshot();
   assert.deepEqual(unscaled.pixels, { w: 3136, h: 1568 });
   await assert.rejects(backendNoResizer.screenshot({ max_dimension: 1200 }), /needs imagemagick/);
+});
+
+test("a held button is released at the point it was given, and stays held when another window covers it", async (t) => {
+  x11Env(t);
+  const desktop = fakeDesktop();
+  const backend = create({ exec: { run: desktop.run, have, persistentInputOwner: true } });
+  await backend.left_mouse_down({ target: { x: 20, y: 400 } });
+  const up = await backend.left_mouse_up({ target: { x: 70, y: 420 } });
+  assert.deepEqual(up.at, { x: 70, y: 420 });
+  const sent = desktop.calls.map((c) => [c.cmd, ...c.args].join(" ")).filter((line) => /mousemove|mousedown|mouseup/.test(line)).join("\n");
+  assert.ok(sent.indexOf("70 420") > sent.indexOf("mousedown") && sent.lastIndexOf("mouseup") > sent.indexOf("70 420"), sent);
+  await backend.left_mouse_down({ target: { x: 20, y: 400 } });
+  await assert.rejects(backend.left_mouse_up({ target: { x: 450, y: 330, strategy: "a11y-center", app_ref: { name: "mousepad" } } }));
+  assert.equal((await backend.left_mouse_up({})).action_sent, true, "the button was still held");
 });

@@ -93,13 +93,71 @@ static void cuRequireForeground(NSRunningApplication *expected) {
   if(!cuFrontmostIsPid(expected.processIdentifier))
     @throw [NSException exceptionWithName:@"focus" reason:[NSString stringWithFormat:@"foreground changed to %@ (pid %d); expected %@ (pid %d). No key-down or text was sent to the new foreground application.",actual.localizedName?:@"unknown application",actual.processIdentifier,expected.localizedName?:@"bound application",expected.processIdentifier] userInfo:nil];
 }
+typedef CFTypeRef (*cuLayoutSourceFn)(void);
+typedef CFArrayRef (*cuSourceListFn)(CFDictionaryRef, Boolean);
+typedef void *(*cuSourcePropertyFn)(CFTypeRef, CFStringRef);
+typedef UInt8 (*cuKeyboardTypeFn)(void);
+static NSData *cuLayoutData(NSString *layoutId, UInt32 *keyboardType) {
+  __block NSData *data=nil; __block UInt32 type=0;
+  void (^read)(void)=^{
+    void *hi=dlopen("/System/Library/Frameworks/Carbon.framework/Carbon",RTLD_LAZY);
+    if(!hi) return;
+    cuLayoutSourceFn current=(cuLayoutSourceFn)dlsym(hi,"TISCopyCurrentKeyboardLayoutInputSource");
+    cuSourceListFn list=(cuSourceListFn)dlsym(hi,"TISCreateInputSourceList");
+    cuSourcePropertyFn property=(cuSourcePropertyFn)dlsym(hi,"TISGetInputSourceProperty");
+    cuKeyboardTypeFn kind=(cuKeyboardTypeFn)dlsym(hi,"LMGetKbdType");
+    CFStringRef *dataKey=(CFStringRef *)dlsym(hi,"kTISPropertyUnicodeKeyLayoutData"), *idKey=(CFStringRef *)dlsym(hi,"kTISPropertyInputSourceID");
+    if(!current || !list || !property || !dataKey || !idKey) return;
+    CFTypeRef source=NULL;
+    if(layoutId) {
+      CFArrayRef found=list((__bridge CFDictionaryRef)@{(__bridge NSString *)*idKey:layoutId},true);
+      if(found && CFArrayGetCount(found)>0) source=CFRetain(CFArrayGetValueAtIndex(found,0));
+      if(found) CFRelease(found);
+    } else source=current();
+    if(!source) return;
+    CFDataRef layout=property(source,*dataKey);
+    if(layout) data=[(__bridge NSData *)layout copy];
+    if(kind) type=kind();
+    CFRelease(source);
+  };
+  if(NSThread.isMainThread) read(); else dispatch_sync(dispatch_get_main_queue(),read);
+  if(keyboardType) *keyboardType=type;
+  return data;
+}
+static NSDictionary *cuKeyForCharacter(NSDictionary *args) {
+  NSString *wanted=args[@"char"];
+  if(![wanted isKindOfClass:NSString.class] || wanted.length!=1) return args;
+  UInt32 type=0;
+  NSData *data=cuLayoutData([args[@"layout_id"] isKindOfClass:NSString.class]?args[@"layout_id"]:nil,&type);
+  if(!data.length) return args;
+  CGEventFlags flags=[args[@"flags"] unsignedLongLongValue];
+  if([args[@"char_shift"] boolValue]) flags&=~(CGEventFlags)kCGEventFlagMaskShift;
+  BOOL command=(flags&kCGEventFlagMaskCommand)!=0, chord=(flags&(kCGEventFlagMaskCommand|kCGEventFlagMaskControl|kCGEventFlagMaskAlternate))!=0;
+  const UInt32 added[4]={0,2,8,10};
+  const CGEventFlags addedFlags[4]={0,kCGEventFlagMaskShift,kCGEventFlagMaskAlternate,kCGEventFlagMaskShift|kCGEventFlagMaskAlternate};
+  for(int pass=command?0:1;pass<2;pass++) for(int step=0;step<(chord?2:4);step++) {
+    for(UInt16 key=0;key<128;key++) {
+      if(key==65 || key==67 || key==69 || (key>=71 && key<=92)) continue;
+      UInt32 dead=0; UniChar out[8]; UniCharCount length=0;
+      OSStatus status=UCKeyTranslate((const UCKeyboardLayout *)data.bytes,key,kUCKeyActionDown,added[step]|(pass==0?1:0),type,kUCKeyTranslateNoDeadKeysMask,&dead,8,&length,out);
+      if(status!=noErr || length!=1 || out[0]!=[wanted characterAtIndex:0]) continue;
+      NSMutableDictionary *resolved=[args mutableCopy];
+      resolved[@"code"]=@(key); resolved[@"flags"]=@(flags|addedFlags[step]);
+      return resolved;
+    }
+  }
+  return args;
+}
+static CGKeyCode cuLayoutKey(NSString *character, CGKeyCode fallback, CGEventFlags flags) {
+  return [cuKeyForCharacter(@{@"char":character,@"code":@(fallback),@"flags":@(flags)})[@"code"] unsignedShortValue];
+}
 static id cuPostKey(NSDictionary *args, pid_t destination) {
   CGEventRef event=CGEventCreateKeyboardEvent(NULL,[args[@"code"] unsignedShortValue],[args[@"down"] boolValue]);
   CGEventSetFlags(event,[args[@"flags"] unsignedLongLongValue]);
   if([args[@"foreground_input"] boolValue]) CGEventPost(kCGHIDEventTap,event);
   else CGEventPostToPid(destination,event);
   CFRelease(event);
-  return @{@"action_sent":@YES};
+  return @{@"action_sent":@YES,@"code":@([args[@"code"] unsignedShortValue])};
 }
 static id cuJSONSafe(id value) {
   if([value isKindOfClass:NSNumber.class]) return isfinite([value doubleValue]) ? value : NSNull.null;
@@ -3084,12 +3142,12 @@ static NSDictionary *cuReplaceWebText(NSDictionary *args, NSRunningApplication *
     BOOL prepared = [board setString:value forType:NSPasteboardTypeString];
     ownedCount = board.changeCount;
     if(!prepared) @throw [NSException exceptionWithName:@"clipboard" reason:@"literal text could not be prepared" userInfo:nil];
-    cuWindowChord(&lease,0,kCGEventFlagMaskCommand);
+    cuWindowChord(&lease,cuLayoutKey(@"a",0,kCGEventFlagMaskCommand),kCGEventFlagMaskCommand);
     cuCheckCancelled();
     cuValidateElementIdentity((__bridge AXUIElementRef)element,args[@"target"]);
     if(![attr((__bridge AXUIElementRef)textRecipient,@"AXFocused") boolValue]) @throw [NSException exceptionWithName:@"focus" reason:@"text target lost focus before paste" userInfo:nil];
     if(board.changeCount != ownedCount) @throw [NSException exceptionWithName:@"clipboard" reason:@"clipboard changed before paste; no paste was sent" userInfo:nil];
-    cuWindowChord(&lease,9,kCGEventFlagMaskCommand);
+    cuWindowChord(&lease,cuLayoutKey(@"v",9,kCGEventFlagMaskCommand),kCGEventFlagMaskCommand);
     NSUInteger stable = 0;
     for(int attempt = 0; attempt < 15; attempt++) {
       usleep(80000);
@@ -3380,6 +3438,8 @@ static id execute(NSDictionary *p) {
     // Release a confirmed/ambiguous press even if its original app has exited.
     return cuPostKey(args,[args[@"input_app_ref"][@"pid"] intValue]);
   }
+  if([@[@"key_event",@"bg_key",@"key_layout"] containsObject:tool]) args=cuKeyForCharacter(args);
+  if([tool isEqual:@"key_layout"]) return @{@"code":args[@"code"]?:NSNull.null,@"flags":args[@"flags"]?:@0};
   cuCheckCancelled();
   if([tool isEqual:@"input_capabilities"]) return @{@"pid_input":@1,@"agent_cursor":@1,@"agent":@1,@"screen_lock_check":@1,@"input_lease":@1,@"owner_pipe":@YES,@"record_owner_pipe":@1,@"window_ocr":@1,@"element_identity":@1,@"background_actions":@1,@"background_focus_guard":@1,@"focus_lease":@1,@"focused_control":@1,@"window_record":@(cuResolveBgPointer()?1:0),@"hid_pointer":@1,@"input_owner":@1,@"observed_window_input":@1,@"targeted_keys":@1,@"window_text_input":@1,@"literal_text_replace":@1,@"pointer_context":@1,@"pointer_owner_validation":@1,@"menu_path":@1,@"container":@1,@"virtual_display":@(NSClassFromString(@"CGVirtualDisplay")!=nil?1:0),@"window_stream":@1};
   if([tool isEqual:@"front_lease_watchdog"]) {
@@ -4127,7 +4187,7 @@ static id execute(NSDictionary *p) {
       if(t) cuValidateElementIdentity((__bridge AXUIElementRef)anchor,t);
       cuWindowChord(&lease,[args[@"code"] unsignedShortValue],[args[@"flags"] unsignedLongLongValue]);
     } @finally {}
-    NSMutableDictionary *receipt = [@{@"action_sent":@YES, @"strategy":@"pid-routed", @"keyboard_delivery":@"process", @"front_lease":@NO,@"window":@{@"id":@(lease.postWin)}} mutableCopy];
+    NSMutableDictionary *receipt = [@{@"action_sent":@YES, @"code":@([args[@"code"] unsignedShortValue]), @"strategy":@"pid-routed", @"keyboard_delivery":@"process", @"front_lease":@NO,@"window":@{@"id":@(lease.postWin)}} mutableCopy];
     if(winRole) receipt[@"window_role"] = winRole;
     if(lease.postPid != lease.targetPid) receipt[@"window_owner_pid"] = @(lease.postPid);
     return receipt;

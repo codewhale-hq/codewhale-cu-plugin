@@ -192,7 +192,7 @@ export function recoveryHint(code, context = {}) {
       break;
     case "point_covered":
       entry = {
-        hint: "Another window stays on top of this point: act on the control by element ref instead of by coordinate.",
+        hint: "Another window stays on top of this point: use perform_action on the control's element ref, or ask the person to move that window.",
         next_call: observeCall(appRef),
       };
       break;

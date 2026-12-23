@@ -1,5 +1,6 @@
 import { Worker, MessageChannel } from "node:worker_threads";
 import { currentSignal, throwIfAborted, wait, withSignal } from "./exec.mjs";
+import { READ_ONLY_TOOLS } from "./tools.mjs";
 import {
   lookupCachedTargetMeta,
   pollCheck,
@@ -16,6 +17,8 @@ export const DEFAULT_MAX_CALLS = 100;
 export const MAX_SCRIPT_CALLS = 500;
 const MAX_LOG_LINES = 100;
 const MAX_TRACE_ENTRIES = 50;
+const CALL_SETTLE_MS = 2_000;
+const HANDLE_INPUT_TOOLS = new Set(["type", "key", "click", "pointer", "scroll"]);
 
 const WORKER_URL = new URL("./script-worker.mjs", import.meta.url);
 const DISALLOWED_SCRIPT_TOOLS = new Set([
@@ -50,6 +53,16 @@ function summarizeFindForTrace(selector, matched) {
   if (selector?.query ?? selector?.name) parts.push(`query="${String(selector.query ?? selector.name).slice(0, 40)}"`);
   return parts.length ? parts.join(" ") : undefined;
 }
+
+function sameApp(ref, bound) {
+  if (Number.isInteger(ref.pid) && Number.isInteger(bound.pid)) return ref.pid === bound.pid;
+  for (const field of ["bundle_id", "name"]) {
+    if (ref[field] && bound[field]) return String(ref[field]).trim().toLowerCase() === String(bound[field]).trim().toLowerCase();
+  }
+  return true;
+}
+
+const namesElement = (target) => typeof target === "string" || target?.type === "element";
 
 export function isRunScriptDisabled(env = process.env) {
   return String(env.CODEWHALE_CU_DISABLE_RUN_SCRIPT ?? "").trim() === "1";
@@ -86,7 +99,7 @@ export async function executeRunScript(computer, args, switched, ctx) {
   const {
     callTool, filterElements, appStates, TOOL_NAMES, GRANT,
     resolveTool, validateToolArgs, isConsentDecision, needsUserDecision, isStrict,
-    fail, receipt, cancelledCode, ServerError,
+    fail, receipt, cancelledCode, ServerError, childSignal, boundApp,
   } = ctx;
 
   let validated;
@@ -108,6 +121,8 @@ export async function executeRunScript(computer, args, switched, ctx) {
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
   const signal = currentSignal();
+  const host = childSignal(signal);
+  const calls = new Map();
   const { port1, port2 } = new MessageChannel();
 
   const logs = [];
@@ -120,6 +135,7 @@ export async function executeRunScript(computer, args, switched, ctx) {
     else traceTruncated = true;
   };
   const activeRecordingIds = new Set();
+  let openedApp = null;
   let callCount = 0;
   let actionSent = false;
   let outcomeUnknown = false;
@@ -133,8 +149,19 @@ export async function executeRunScript(computer, args, switched, ctx) {
     try { port1.postMessage(JSON.stringify(payload)); } catch {}
   };
 
+  const callsSettled = async (ms) => {
+    if (!calls.size) return true;
+    let limit;
+    const done = await Promise.race([
+      Promise.allSettled([...calls.keys()]).then(() => true),
+      new Promise((resolve) => { limit = setTimeout(() => resolve(false), Math.max(0, ms)); }),
+    ]);
+    clearTimeout(limit);
+    return done;
+  };
+
   try {
-    const outcome = await new Promise((resolve) => {
+    let outcome = await new Promise((resolve) => {
       const finish = (result) => {
         if (settled) return;
         settled = true;
@@ -178,11 +205,17 @@ export async function executeRunScript(computer, args, switched, ctx) {
         }
       });
 
-      port1.on("message", async (raw) => {
+      port1.on("message", (raw) => {
         if (settled) return;
         let msg;
         try { msg = JSON.parse(typeof raw === "string" ? raw : String(raw)); } catch { return; }
+        const handled = withSignal(host.signal, () => answer(msg));
+        if (msg.op !== "call") return;
+        calls.set(handled, String(msg.payload?.tool ?? ""));
+        handled.finally(() => calls.delete(handled));
+      });
 
+      const answer = async (msg) => {
         if (msg.op === "log") {
           if (logs.length < MAX_LOG_LINES) logs.push(String(msg.text ?? "").slice(0, 500));
           return;
@@ -316,6 +349,11 @@ export async function executeRunScript(computer, args, switched, ctx) {
             if (isStrict() && needsUserDecision(toolName, toolArgs)) {
               throw new ServerError("consent_needs_user", `${toolName} needs the user's own approval as its own call, not inside run_script`);
             }
+            const handleApp = msg.payload?.app;
+            const bound = handleApp ? openedApp ?? boundApp(computer.id) : null;
+            if (bound && HANDLE_INPUT_TOOLS.has(toolName) && !namesElement(toolArgs.target) && !sameApp(handleApp, bound)) {
+              throw new ServerError("handle_not_bound", `this cu.app handle is for ${handleApp.name ?? handleApp.bundle_id ?? `pid ${handleApp.pid}`}, but input now goes to ${bound.name ?? bound.bundle_id ?? `pid ${bound.pid}`}; nothing was sent. Call cu.app again for the first app, or pass an element as target.`);
+            }
             const cachedMeta = lookupCachedTargetMeta(toolArgs.target, computer.id, appStates);
             callCount += 1;
             const dispatchArgs = {
@@ -351,6 +389,9 @@ export async function executeRunScript(computer, args, switched, ctx) {
             }
             if (body?.action_sent === true) actionSent = true;
             if (body?.outcome_unknown === true) outcomeUnknown = true;
+            if (resolved.name === "open_application" && !res.isError && body?.ok !== false) {
+              openedApp = body?.resolved ? null : { pid: resolved.args.pid, bundle_id: resolved.args.bundle_id, name: resolved.args.name };
+            }
             if (resolved.name === "recording_start" && !res.isError && body?.ok !== false && body?.id) {
               activeRecordingIds.add(body.id);
             } else if (resolved.name === "recording_stop" && resolved.args?.id) {
@@ -370,8 +411,21 @@ export async function executeRunScript(computer, args, switched, ctx) {
             postReply({ id: msg.id, ok: false, error: { code: errCode, message: String(err?.message ?? err) } });
           }
         }
-      });
+      };
     });
+
+    if (outcome.ok || !["script_timeout", cancelledCode()].includes(outcome.error?.code)) {
+      if (!await callsSettled(deadline - Date.now()) && outcome.ok) {
+        outcome = { ok: false, error: { code: "script_timeout", message: `run_script returned, but a call it did not await was still running after ${timeoutMs}ms` } };
+      }
+    }
+    host.abort();
+    let unsettled = false;
+    if (!await callsSettled(CALL_SETTLE_MS)) {
+      unsettled = [...calls.values()].some((tool) => !READ_ONLY_TOOLS.has(tool));
+      if (unsettled) outcomeUnknown = true;
+    }
+    if (signal?.aborted && outcome.ok) outcome = { ok: false, error: { code: cancelledCode(), message: "run_script cancelled" } };
 
     const elapsedMs = Date.now() - startedAt;
     if (outcome.ok) {
@@ -385,7 +439,7 @@ export async function executeRunScript(computer, args, switched, ctx) {
             result: outcome.value,
             calls_count: callCount,
             elapsed_ms: elapsedMs,
-            action_sent: actionSent,
+            action_sent: actionSent || (unsettled ? null : false),
             outcome_unknown: outcomeUnknown,
             trace,
             ...(traceTruncated ? { trace_truncated: true } : {}),
@@ -402,7 +456,7 @@ export async function executeRunScript(computer, args, switched, ctx) {
           switched,
           calls_count: callCount,
           elapsed_ms: elapsedMs,
-          action_sent: actionSent,
+          action_sent: actionSent || (unsettled ? null : false),
           outcome_unknown: outcomeUnknown,
           trace,
           ...(traceTruncated ? { trace_truncated: true } : {}),
@@ -415,6 +469,7 @@ export async function executeRunScript(computer, args, switched, ctx) {
     settled = true;
     clearTimeout(timer);
     if (onAbort) signal?.removeEventListener("abort", onAbort);
+    host.release();
     try { port1.close(); } catch {}
     if (worker) {
       await worker.terminate().catch(() => {});

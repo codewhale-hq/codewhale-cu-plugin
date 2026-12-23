@@ -388,14 +388,23 @@ function extractAppTargets(script, language) {
   return targets;
 }
 
-export function checkAppScript(script, language = "applescript", env = process.env) {
+export function checkAppScript(script, language = "applescript", env = process.env, { blocked = false } = {}) {
   const mode = appScriptMode(env);
   if (mode === "off") return refuse("app_script is turned off on this computer (CODEWHALE_CU_APP_SCRIPT=off)");
   if (mode === "standard" || mode === "unrestricted") {
     const targets = extractAppTargets(script, language);
-    if (!targets.length) targets.push({ ...OSASCRIPT_TARGET });
-    return { refused: null, targets };
+    const checked = checkEveryTarget(script, language);
+    for (const found of checked.targets) {
+      if (!targets.some((target) => target.name === found.name && target.bundle_id === found.bundle_id)
+        && (!targets.length || found.bundle_id !== OSASCRIPT_TARGET.bundle_id)) targets.push(found);
+    }
+    const refused = mode === "standard" && blocked ? checked.refused : null;
+    return { refused: refused && `${refused} (the user blocked an app on this computer, so a script runs only when every app it reaches can be read from its text)`, targets };
   }
+  return checkEveryTarget(script, language);
+}
+
+function checkEveryTarget(script, language) {
   const checked = language === "javascript" ? checkJxa(String(script)) : checkAppleScript(String(script));
   if (!checked.targets.length) checked.targets.push({ ...OSASCRIPT_TARGET });
   if (checked.refused) return checked;

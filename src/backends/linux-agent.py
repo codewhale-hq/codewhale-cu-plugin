@@ -353,6 +353,7 @@ class X11Client:
             "WM_NAME",
             "WM_CLASS",
             "_NET_FRAME_EXTENTS",
+            "_GTK_FRAME_EXTENTS",
             "WM_TRANSIENT_FOR",
             "_NET_WM_WINDOW_TYPE",
             "_NET_WM_WINDOW_TYPE_DIALOG",
@@ -433,6 +434,12 @@ class X11Client:
             return {"left": vals[0], "right": vals[1], "top": vals[2], "bottom": vals[3]}
         return {"left": 0, "right": 0, "top": 0, "bottom": 0}
 
+    def _window_shadow(self, wid):
+        vals, fmt = self._get_prop(wid, "_GTK_FRAME_EXTENTS", 16)
+        if fmt == 32 and vals and len(vals) >= 4:
+            return {"left": vals[0], "right": vals[1], "top": vals[2], "bottom": vals[3]}
+        return None
+
     def _window_info(self, wid):
         client = self._window_geometry(wid)
         if client is None:
@@ -447,9 +454,10 @@ class X11Client:
         pid_vals, pid_fmt = self._get_prop(wid, "_NET_WM_PID", 4)
         pid = int(pid_vals[0]) if pid_fmt == 32 and pid_vals else 0
         cls_raw, cls_fmt = self._get_prop(wid, "WM_CLASS", 256)
-        wm_class = ""
+        wm_class = name = ""
         if cls_fmt == 8 and cls_raw:
             parts = [p.decode("utf-8", errors="replace") for p in cls_raw.split(b"\x00") if p]
+            name = parts[0] if parts else ""
             if len(parts) >= 2:
                 wm_class = f"{parts[0]}.{parts[1]}"
             elif parts:
@@ -463,7 +471,6 @@ class X11Client:
         type_vals, type_fmt = self._get_prop(wid, "_NET_WM_WINDOW_TYPE", 16)
         dialog_atom = self.atoms.get("_NET_WM_WINDOW_TYPE_DIALOG", 0)
         is_dialog = bool(type_fmt == 32 and type_vals and dialog_atom in type_vals)
-        name = wm_class.split(".")[0] if wm_class else ""
         return {
             "id": norm_win_id(wid),
             "pid": pid,
@@ -474,6 +481,7 @@ class X11Client:
             "viewable": client["viewable"],
             "client": {"x": client["x"], "y": client["y"], "w": client["w"], "h": client["h"]},
             "extents": ext,
+            "shadow": self._window_shadow(wid),
             "frame": frame,
             "transient_for": transient_for,
             "is_dialog": is_dialog,
@@ -947,7 +955,9 @@ class X11Client:
         }
 
 
-def resolve_atspi_app(desktop, app_name):
+def resolve_atspi_app(desktop, app_name, pid=0):
+    if pid:
+        return resolve_atspi_app_pid(desktop, pid)
     apps = [desktop.getChildAtIndex(i) for i in range(desktop.childCount)]
     if app_name:
         target = app_name.casefold()
@@ -981,6 +991,91 @@ def resolve_atspi_path(root, target_path):
             return None
         node = found
     return node
+
+
+def extents(node, coords):
+    try:
+        return node.queryComponent().getExtents(getattr(pyatspi, coords))
+    except Exception:
+        return None
+
+
+def in_popup(node):
+    try:
+        return int(node.queryComponent().getLayer()) == 5
+    except NotImplementedError:
+        return False
+    except Exception:
+        return True
+
+
+def path_in_popup(root, target_path):
+    node = root
+    for k in target_path:
+        node = node.getChildAtIndex(k)
+        if in_popup(node):
+            return True
+    return False
+
+
+def app_facts(app):
+    facts = {"pid": 0, "gtk4": None}
+    try:
+        facts["pid"] = app.get_process_id()
+    except Exception:
+        pass
+    try:
+        toolkit = app.get_toolkit_name()
+        if toolkit:
+            facts["gtk4"] = toolkit.lower() == "gtk" and int(app.get_toolkit_version().split(".")[0]) >= 4
+    except Exception:
+        pass
+    return facts
+
+
+def unplaced_surface(app, facts, index):
+    if facts["gtk4"] is False:
+        return None
+    top, name = None, ""
+    try:
+        top = app.getChildAtIndex(index)
+        name = top.name or ""
+    except Exception:
+        pass
+    ext = extents(top, "DESKTOP_COORDS")
+    if facts["gtk4"] is None and (ext is None or ext.x != 0 or ext.y != 0):
+        return None
+    return {"name": name, "w": ext.width if ext else None, "h": ext.height if ext else None}
+
+
+def window_position(node, popup):
+    ext = None if popup else extents(node, "WINDOW_COORDS")
+    return {"x": ext.x, "y": ext.y} if ext else None
+
+
+def named_apps(desktop):
+    apps = []
+    for i in range(desktop.childCount):
+        entry = {"name": None, "pid": 0}
+        try:
+            app = desktop.getChildAtIndex(i)
+            if app is None:
+                continue
+            entry["pid"] = app.get_process_id()
+        except Exception:
+            pass
+        try:
+            entry["name"] = app.name or ""
+        except Exception:
+            pass
+        apps.append(entry)
+    return apps
+
+
+def atspi_apps(req):
+    if not HAS_ATSPI:
+        return {"ok": False, "code": "no_atspi"}
+    return {"ok": True, "apps": named_apps(pyatspi.Registry.getDesktop(0))}
 
 
 def fallback_label(node, role):
@@ -1023,7 +1118,7 @@ def atspi_walk(req):
         return {"ok": False, "code": "no_atspi"}
     desktop = pyatspi.Registry.getDesktop(0)
     app_name = req.get("app_name") or None
-    root = resolve_atspi_app(desktop, app_name)
+    root = resolve_atspi_app(desktop, app_name, req.get("pid") or 0)
     if root is None:
         return {"ok": True, "found": False}
     root_path = req.get("root_path")
@@ -1056,7 +1151,9 @@ def atspi_walk(req):
     els = []
     truncated = False
     visited = 0
-    queue = collections.deque([(start, base_path, 0)])
+    surfaces = {}
+    facts = app_facts(root)
+    queue = collections.deque([(start, base_path, 0, facts["gtk4"] is not False and path_in_popup(root, base_path))])
     has_focused_const = hasattr(pyatspi, "STATE_FOCUSED")
     has_enabled_const = hasattr(pyatspi, "STATE_ENABLED")
     has_sensitive_const = hasattr(pyatspi, "STATE_SENSITIVE")
@@ -1068,8 +1165,13 @@ def atspi_walk(req):
         if (visited & 15) == 0 and time.monotonic() >= deadline:
             truncated = True
             break
-        node, npath, depth = queue.popleft()
+        node, npath, depth, popup = queue.popleft()
         visited += 1
+        if npath and npath[0] not in surfaces:
+            surfaces[npath[0]] = unplaced_surface(root, facts, npath[0])
+        unplaced = bool(npath) and surfaces[npath[0]] is not None
+        if unplaced and not popup:
+            popup = in_popup(node)
         try:
             role = node.getRoleName() or ""
         except Exception:
@@ -1146,6 +1248,7 @@ def atspi_walk(req):
                     "position": {"x": ext.x, "y": ext.y} if ext else None,
                     "size": {"w": ext.width, "h": ext.height} if ext else None,
                     "actions": acts,
+                    **({"window_position": window_position(node, popup)} if unplaced else {}),
                 })
 
         if depth < max_depth and child_count > 0:
@@ -1155,7 +1258,7 @@ def atspi_walk(req):
                 except Exception:
                     continue
                 if c is not None:
-                    queue.append((c, npath + [i], depth + 1))
+                    queue.append((c, npath + [i], depth + 1, popup))
         elif child_count > 0:
             truncated = True
 
@@ -1169,6 +1272,9 @@ def atspi_walk(req):
     }
     if base_path:
         out["root_path"] = base_path
+    unplaced = {str(k): v for k, v in surfaces.items() if v is not None}
+    if unplaced:
+        out["surfaces"] = {**facts, "windows": unplaced}
     return out
 
 
@@ -1176,12 +1282,15 @@ def atspi_resolve(req):
     if not HAS_ATSPI:
         return {"ok": False, "code": "no_atspi"}
     desktop = pyatspi.Registry.getDesktop(0)
-    root = resolve_atspi_app(desktop, req.get("app_name") or None)
+    root = resolve_atspi_app(desktop, req.get("app_name") or None, req.get("pid") or 0)
     if root is None:
         return {"ok": True, "found": False, "element": None, "reason": "app_not_found"}
-    node = resolve_atspi_path(root, req.get("path") or [])
+    target_path = req.get("path") or []
+    node = resolve_atspi_path(root, target_path)
     if node is None:
         return {"ok": True, "found": True, "element": None, "reason": "element_stale"}
+    facts = app_facts(root)
+    surface = unplaced_surface(root, facts, target_path[0]) if target_path else None
     ext = None
     try:
         ext = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
@@ -1193,11 +1302,13 @@ def atspi_resolve(req):
         "ok": True,
         "found": True,
         "reason": None,
+        **({"surfaces": {**facts, "windows": {str(target_path[0]): surface}}} if surface else {}),
         "element": {
             "role": role or None,
             "label": label or None,
             "position": {"x": ext.x, "y": ext.y} if ext else None,
             "size": {"w": ext.width, "h": ext.height} if ext else None,
+            **({"window_position": window_position(node, path_in_popup(root, target_path))} if surface else {}),
         },
     }
 
@@ -1303,7 +1414,7 @@ def atspi_action(req):
     if not HAS_ATSPI:
         return {"ok": False, "code": "no_atspi"}
     desktop = pyatspi.Registry.getDesktop(0)
-    root = resolve_atspi_app(desktop, req.get("app_name") or None)
+    root = resolve_atspi_app(desktop, req.get("app_name") or None, req.get("pid") or 0)
     if root is None:
         return {"ok": False, "code": "app_not_found"}
     found = resolve_atspi_path(root, req.get("path") or [])
@@ -1486,6 +1597,8 @@ def main():
                 reply = atspi_popup(req)
             elif cmd == "atspi_focused":
                 reply = atspi_focused(req)
+            elif cmd == "atspi_apps":
+                reply = atspi_apps(req)
             elif cmd == "atspi_app_pid":
                 reply = atspi_app_pid(req)
             elif cmd == "atspi_action":

@@ -386,6 +386,7 @@ export function createBrowser({
     let verified = true;
     if (url && url !== "about:blank") {
       const load = waitLoad(loadTimeout());
+      load.catch(() => {});
       await state.channel.send("Page.navigate", { url }, sessionId);
       verified = await load.then(() => true).catch(() => false);
     }
@@ -418,6 +419,7 @@ export function createBrowser({
     let verified = true;
     if (url && url !== "about:blank") {
       const load = waitLoad(loadTimeout());
+      load.catch(() => {});
       await state.channel.send("Page.navigate", { url }, sessionId);
       verified = await load.then(() => true).catch(() => false);
     }
@@ -453,8 +455,12 @@ export function createBrowser({
       const target = url ? checkBrowserUrl(url) : "about:blank";
       if (state.channel) {
         if (state.attached && tab != null && tab !== state.targetId) {
-          await state.channel.send("Target.detachFromTarget", { sessionId: state.sessionId }).catch(() => {});
-          const { verified } = await bindSharedTab(target, tab);
+          const previous = state.sessionId;
+          let verified;
+          try { ({ verified } = await bindSharedTab(target, tab)); }
+          finally {
+            if (state.sessionId !== previous) await state.channel?.send("Target.detachFromTarget", { sessionId: previous }).catch(() => {});
+          }
           return { ...(await this.status()), switched_tab: true, verified };
         }
         if (url) await this.navigate({ url: target });
@@ -517,8 +523,15 @@ export function createBrowser({
       state.channel = makeChannel(ws);
       state.profileDir = dir;
       state.app = app;
-      const { verified } = await bindTab(target, reused);
-      const info = await targetInfo(state.targetId);
+      let verified, info;
+      try {
+        ({ verified } = await bindTab(target, reused));
+        info = await targetInfo(state.targetId);
+      } catch (error) {
+        state.channel?.close();
+        state.channel = null; state.targetId = null; state.sessionId = null;
+        throw error;
+      }
       return {
         running: true, launched: !reused, reused, browser: app, profile: dir,
         tab: { id: state.targetId, url: info.url, title: info.title }, verified,
@@ -557,6 +570,7 @@ export function createBrowser({
       requireRunning();
       const target = checkBrowserUrl(url);
       const loadPromise = target === "about:blank" ? null : waitLoad(loadTimeout());
+      loadPromise?.catch(() => {});
       await state.channel.send("Page.navigate", { url: target }, state.sessionId);
       let verified = true;
       if (loadPromise) {

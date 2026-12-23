@@ -55,7 +55,8 @@ test('Linux production Python uses the same exact unique app-name selection for 
   process.env.DISPLAY='fixture';delete process.env.WAYLAND_DISPLAY;process.env.XDG_SESSION_TYPE='x11';
   let duplicate=false, editMode="text", focusedName="child";
   const backend=linux({exec:{have:async()=>true,run:async(cmd,args)=>{
-    assert.equal(cmd,'python3','only generated Python may run in this fixture');
+    if(cmd==='xprop'||cmd==='wmctrl') return {code:1,stdout:'',stderr:'no window manager in this fixture'};
+    assert.equal(cmd,'python3','only window lookups and generated Python may run in this fixture');
     assert.equal(args[0],'-c');
     const prefix=`import importlib.util, sys\nspec = importlib.util.spec_from_file_location("pyatspi", ${JSON.stringify(path.join(fixtures,'pyatspi.py'))})\nmodule = importlib.util.module_from_spec(spec)\nsys.modules["pyatspi"] = module\nspec.loader.exec_module(module)\n`;
     const result=spawnSync('python3',['-I','-S','-B','-c',prefix+args[1],...args.slice(2)],{encoding:'utf8',env:{...process.env,CU_ATSPI_ACTIONS:actions,CU_ATSPI_DUPLICATE:duplicate?'1':'0',CU_ATSPI_EDIT_MODE:editMode,CU_ATSPI_FOCUSED:focusedName}});

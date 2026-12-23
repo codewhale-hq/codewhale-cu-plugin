@@ -240,8 +240,10 @@ the default local flow. Shared-input yielding still applies to both.
 - **Legacy remembered decisions are not native host trust.** Host-signed app
   entries are keyed by computer id. They do not replace native enrollment, and
   re-registering a computer does not confer new authority.
-- **`app_script` is gated lexically, not sandboxed.** The server refuses
-  shell escapes (`do shell script`, `doShellScript`, terminal `do script`),
+- **`app_script` is gated lexically, not sandboxed.** By default a script
+  runs unless it names a blocked app. While any app is blocked, and always in
+  strict mode (`CODEWHALE_CU_APPROVAL=strict` or `CODEWHALE_CU_APP_SCRIPT=apps`),
+  the server also refuses shell escapes (`do shell script`, `doShellScript`, terminal `do script`),
   the Objective-C bridge, dynamic code, raw Apple event codes and System
   Events keystrokes, and puts every app a script names — System Events and
   each `process "X"` included — through the consent ledger. A script whose
@@ -250,10 +252,18 @@ the default local flow. Shared-input yielding still applies to both.
   per-script human approval is the floor. Consenting to System Events is
   consenting to GUI control of the processes it names. Operators can set
   `CODEWHALE_CU_APP_SCRIPT=off`, or `unrestricted` to drop the lexical
-  refusals (the ledger still applies to named apps).
+  refusals (the ledger still applies to named apps, so a script can then
+  reach a blocked app without naming it). A script that names only Finder or
+  the Dock can still launch a blocked app by its file or icon.
 - **Irreversible-action confirmation reads labels.** Clicks and presses on
-  controls labelled pay, buy, place order, send, transfer, delete and close
-  relatives need a per-call user confirmation. A coordinate click is matched
+  controls labelled pay, buy, purchase, place order, check out and close
+  relatives need a per-call user confirmation. An approval counts once, within
+  five minutes, for the same call on a control with the same label in the same
+  app. For a control addressed by reference it is tied to that one observation
+  (`confirm.ref`), and a reference from a newer observation asks again. If the
+  order on the page changes after the approval, repeating the approved
+  reference, coordinate click, key press or menu call does not notice it, so
+  check the page before pressing. A coordinate click is matched
   against the latest observation only; a control never observed, a label in
   another language, or an unlabelled icon is not recognized. The prompt that
   confirms it is the host's `consent` approval card (on macOS under a host
@@ -823,7 +833,9 @@ recording-file listing remain available on every platform.
 ## Linux desktop control (X11)
 
 - **Input follows the window, not the last observation.** Keys go to the
-  active window; pointer events go to the topmost window under the point. The
+  active window; pointer events go to the topmost window under the point. An
+  element target covered by another app's window is refused (`point_covered`);
+  a coordinate target is not, and neither is one on Wayland. The
   consent ledger checks the app that owns that window, so input aimed at an
   app the user has not approved is refused before any event is sent. Without a
   window manager that publishes its stacking order, or on a Wayland compositor
@@ -838,8 +850,23 @@ recording-file listing remain available on every platform.
   one process and lasts for the session.
 - **AT-SPI and X11 names can differ.** Chromium is `Chromium` in AT-SPI,
   `chromium-browser` or its `--app` profile in WM_CLASS and `chrome` as a
-  process. Element targets are matched to their window by pid when the names
-  disagree.
+  process. All of them work in `app_ref`: the exact AT-SPI name is tried first,
+  then the window or process name. Reads and element actions refuse a name
+  shared by several processes; a screenshot takes the topmost of their windows.
+  `kill_app` takes window and process names only. `list_apps` adds
+  `accessibility_name` when it differs. A block on one name covers the others,
+  joined by pid. Sandboxed apps (Flatpak) may report different pids to X11 and
+  AT-SPI, so there the names may not be joined; block both. Not tried yet.
+  While an app is blocked, input and reads are refused
+  (`consent_identity_ambiguous`) if the names of the app cannot be read.
+- **GTK 4 does not know where it is on the screen.** It reports 0,0 or a
+  position inside its window. On X11 the screen position is worked out from the
+  app's window and its shadow margins. A control has no position, and clicking
+  it is refused with `element_no_geometry`, inside a GTK 4 popup, when no
+  visible window has the same title and size, when several have the same title,
+  and on Wayland. Use
+  `perform_action`, or a point from a fresh screenshot. GTK 4.18 has been seen
+  leaving open menu items out of the accessibility tree; use a screenshot there.
 - **A bare Return, Enter or space presses the focused control.** It is judged
   like a click on that control (read through AT-SPI), so a focused Delete or
   Send button needs the user's confirmation. An app without AT-SPI has no

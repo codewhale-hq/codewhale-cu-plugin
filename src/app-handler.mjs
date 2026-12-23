@@ -36,6 +36,7 @@ const LOCAL_ONLY_TOOLS = new Set(["app_script"]);
 const backends = new Map();
 const heldPointers = new Map();
 const appWriters = new Map();
+const idleReleased = new Set();
 const INPUT_IDLE_MS = Math.max(1_000, Number(process.env.CODEWHALE_CU_INPUT_IDLE_MS) || 60_000);
 const OBSERVE_INDICATOR_MS = Math.max(200, Number(process.env.CODEWHALE_CU_OBSERVE_INDICATOR_MS) || 15_000);
 const OBSERVE_TOOLS = new Set(["screenshot", "list_windows", "get_app_state", "zoom"]);
@@ -291,6 +292,16 @@ export function parkSession(sessionId, computerId = "local") {
   });
 }
 
+async function liveFrameRefusal(computerId, session, instance) {
+  if (!consent.anyDenied(computerId)) return null;
+  const captures = process.platform === "linux" ? [{}, { display: 1 }] : [{}];
+  for (const args of captures) {
+    const refusal = await localConsentRefusal("screenshot", args, computerId, session ?? {}, instance);
+    if (refusal?.code === "app_denied") return refusal;
+  }
+  return null;
+}
+
 export async function liveFrameSession(sessionId, { max_dimension = 960, if_none_match, signal, onStateChange } = {}, computerId = "local") {
   const key = `${computerId}:${sessionId}`;
   const session = sessions.get(key);
@@ -303,6 +314,8 @@ export async function liveFrameSession(sessionId, { max_dimension = 960, if_none
   }
   if (typeof instance?.liveFrame === "function") {
     try {
+      const blocked = await liveFrameRefusal(computerId, session, instance);
+      if (blocked) return { ok: false, error: blocked };
       const frame = await withSignal(signal ?? null, () => instance.liveFrame({
         max_dimension,
         ...(typeof if_none_match === "string" && if_none_match ? { if_none_match } : {}),
@@ -347,6 +360,7 @@ export async function liveFrameSession(sessionId, { max_dimension = 960, if_none
 }
 
 export function closeSession(sessionId, computerId = "local", { keepDenials = false } = {}) {
+  idleReleased.delete(`${computerId}:${sessionId}`);
   consent.withSession(sessionId, () => consent.dropSession(computerId, { keepDenials }));
   for (const [token, entry] of appScriptTokens) if (entry.sessionId === sessionId) appScriptTokens.delete(token);
   return releaseSessionInput(sessionId, computerId, { close: true });
@@ -647,7 +661,7 @@ export function createConsentController({
       }
       const keys = Array.isArray(req?.keys) ? req.keys.filter((k) => typeof k === "string") : consent.appKeys(req?.app ?? req);
       if (!keys.length) return { ok: false, error: { code: "bad_args", message: "consent_revoke needs an app identity or scope:\"foreground\"" } };
-      if (consent.decisionFor("local", keys).state === "allowed") consent.revoke("local", keys);
+      if (consent.decisionFor("local", keys).state === "allowed" && !consent.holdsDeny("local", keys)) consent.revoke("local", keys);
       return { ok: true, scope: "app", keys };
     },
     async request(req, { signal } = {}) {
@@ -747,8 +761,8 @@ export function createConsentController({
         if (req.language != null && !["applescript", "javascript"].includes(req.language)) {
           return { ok: false, error: { code: "bad_args", message: 'app_script language must be "applescript" or "javascript"' } };
         }
-        const policy = checkAppScript(req.script, req.language);
-        if (policy.refused) {
+        const policy = checkAppScript(req.script, req.language, process.env, { blocked: consent.anyDenied("local") });
+        if (policy.refused && !namesDenied("local", policy.targets)) {
           return { ok: false, error: { code: "script_refused", message: `app_script refused: ${policy.refused}` } };
         }
         for (const ref of policy.targets) {
@@ -845,6 +859,8 @@ export function createConsentController({
   };
 }
 
+const namesDenied = (computerId, refs) => refs.some((ref) => consent.decisionFor(computerId, consent.appKeys(ref)).state === "denied");
+
 /**
  * The runner's own policy, applied whoever sent the request: the MCP server,
  * or any other process that reaches this socket.
@@ -860,8 +876,8 @@ function policyRefusal(tool, args, computerId) {
     if (refusal) return refusal;
   }
   if (tool === "app_script") {
-    const policy = checkAppScript(args.script, args.language);
-    if (policy.refused) return { code: "script_refused", message: `app_script refused: ${policy.refused}` };
+    const policy = checkAppScript(args.script, args.language, process.env, { blocked: consent.anyDenied(computerId) });
+    if (policy.refused && !namesDenied(computerId, policy.targets)) return { code: "script_refused", message: `app_script refused: ${policy.refused}` };
     targets = policy.targets;
   }
   for (const ref of targets) {
@@ -1070,9 +1086,8 @@ async function localConsentRefusal(tool, args, computerId, session, instance, im
           const verdict = consent.decisionFor(computerId, [...new Set(keys)], { pidName: owner.name ?? null });
           if (stateBlocked(verdict.state)) return refRefusal(verdict.state, owner);
           if (consent.titleDenied(computerId, owner)) return refRefusal("denied", owner);
-          if (owner.aliases_unreadable === true && consent.anyDenied(computerId)) {
-            return { code: "start_menu_unreadable", message: `The Start menu could not be read, so ${owner.name ?? "this app"} cannot be checked against blocked apps and nothing was sent. Try again.` };
-          }
+          const unreadable = consent.unreadableOwner(computerId, owner);
+          if (unreadable) return unreadable;
         }
       }
       if (sawOwner) return null;
@@ -1131,8 +1146,12 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       if (old.requests.size || Date.now() - old.touched <= (old.closed ? 300_000 : 3_600_000)) continue;
       if (backends.has(id)) {
         const colon = id.indexOf(":");
-        try { await closeSession(id.slice(colon + 1), id.slice(0, colon), { keepDenials: true }); }
-        catch (err) {
+        const hadTarget = Boolean(old.target);
+        try {
+          await closeSession(id.slice(colon + 1), id.slice(0, colon), { keepDenials: true });
+          if (sessions.get(id) === old) sessions.delete(id);
+          if (hadTarget) idleReleased.add(id);
+        } catch (err) {
           process.stderr.write(`abandoned session cleanup failed (${id}): ${err?.message ?? err}\n`);
           backends.delete(id);
           sessions.delete(id);
@@ -1142,6 +1161,12 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
     if ([...sessions.values()].filter((entry) => !entry.closed).length >= 256) return { ok: false, error: { code: "session_limit", message: "Too many active computer sessions; close unused hosts or restart the helper." } };
     session = { requests: new Set(), closed: false, touched: Date.now() };
     sessions.set(key, session);
+  }
+  if (idleReleased.has(key)) {
+    if (tool === "open_application") idleReleased.delete(key);
+    else if (BOUND_TARGET_TOOLS.has(tool) && !req.args?.app_ref) {
+      return { ok: false, platform: process.platform, tool, error: { code: "computer_observation_required", message: "This session was idle for over an hour, so the app it was using was released. Nothing was sent. Call open_application for that app, then continue." } };
+    }
   }
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -1258,7 +1283,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
           if (heldPointers.get(computerId) === key) heldPointers.delete(computerId);
         }
         if (tool === "open_application" || data?.auto_bound) {
-          await withSignal(null, () => instance.rollbackBinding?.()).catch(() => {});
+          await withSignal(null, async () => instance.rollbackBinding?.()).catch(() => {});
         }
         throw error;
       }
@@ -1293,9 +1318,10 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         if (cleared) onStateChange();
       }
       if (tool === "open_application" && data?.resolved && computerId === "local") {
-        const blocked = await consent.blockedIdentity(computerId, data.resolved, instance);
+        const blocked = await consent.blockedIdentity(computerId, data.resolved, instance)
+          ?? (consent.decisionFor(computerId, consent.appKeys(data.resolved)).state === "denied" ? data.resolved : null);
         if (blocked) {
-          await withSignal(null, () => instance.rollbackBinding?.()).catch(() => {});
+          await withSignal(null, async () => instance.rollbackBinding?.()).catch(() => {});
           return { ok: false, error: refRefusal("denied", blocked) };
         }
       }

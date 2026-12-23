@@ -226,8 +226,9 @@ function requestConnection(request, { timeoutMs = 30_000, signal = currentSignal
     signal?.addEventListener("abort", abort, { once: true });
     sock.on("error", (err) => done(reject, failure(`${APP_NAME} is not reachable at ${socketPath()}: ${err.code ?? err.message}`, "app_unavailable")));
     sock.on("connect", () => { written = true; sock.write(JSON.stringify(request) + "\n"); });
+    sock.setEncoding("utf8");
     sock.on("data", (d) => {
-      buf += d.toString("utf8");
+      buf += d;
       const nl = buf.indexOf("\n");
       if (nl === -1) return;
       try { const reply = JSON.parse(buf.slice(0, nl)); done(resolve, keepOpen ? { reply, socket: sock } : reply); }
@@ -272,8 +273,9 @@ function noteLifts(sessionId, lease, lifts) {
 
 function watchLifts(sessionId, lease) {
   let buffered = "";
+  lease.socket.setEncoding("utf8");
   lease.socket.on("data", (chunk) => {
-    buffered += chunk.toString("utf8");
+    buffered += chunk;
     let end;
     while ((end = buffered.indexOf("\n")) !== -1) {
       const line = buffered.slice(0, end);

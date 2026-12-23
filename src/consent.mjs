@@ -92,24 +92,63 @@ function sessionMap(computerId) {
   return m;
 }
 
+const unreadable = (message) => Object.assign(new Error(message), { code: "consent_unreadable" });
+
 function load() {
+  let text;
+  try { text = whileBusy(() => fs.readFileSync(consentPath(), "utf8")); }
+  catch (error) {
+    if (error?.code === "ENOENT") return { version: 1, computers: {} };
+    throw unreadable("The list of blocked apps could not be read, so Computer Use stopped here. Try again; if it keeps failing, check the permissions of the Computer Use state folder.");
+  }
   try {
-    const raw = JSON.parse(whileBusy(() => fs.readFileSync(consentPath(), "utf8")));
-    if (!raw || typeof raw !== "object" || !raw.computers) throw new Error("bad shape");
+    const raw = JSON.parse(text);
+    if (!raw || typeof raw !== "object" || !raw.computers || typeof raw.computers !== "object") throw new Error("bad shape");
     return raw;
-  } catch (error) {
-    if (isBusyFile(error)) {
-      throw Object.assign(new Error("The list of blocked apps could not be read, so Computer Use stopped here. Try again; if it keeps failing, check the permissions of the Computer Use state folder."), { code: "consent_unreadable" });
-    }
-    return { version: 1, computers: {} };
+  } catch {
+    throw unreadable(`The list of blocked apps is damaged, so Computer Use stopped here. Ask the person to repair ${consentPath()}, or to delete it and block those apps again.`);
   }
 }
 
-function save(data) {
+const LOCK_STALE_MS = 10_000;
+const LOCK_WAIT_MS = 5_000;
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function clearStaleLock(lock) {
+  try {
+    if (Math.abs(Date.now() - fs.statSync(lock).mtimeMs) < LOCK_STALE_MS) return;
+    const aside = `${lock}.${crypto.randomUUID()}`;
+    fs.renameSync(lock, aside);
+    if (Math.abs(Date.now() - fs.statSync(aside).mtimeMs) < LOCK_STALE_MS) { try { fs.linkSync(aside, lock); } catch {} }
+    fs.rmSync(aside, { force: true });
+  } catch {}
+}
+
+function update(change) {
   fs.mkdirSync(stateDir(), { recursive: true });
-  const tmp = consentPath() + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n");
-  whileBusy(() => fs.renameSync(tmp, consentPath()));
+  const lock = consentPath() + ".lock";
+  const token = crypto.randomUUID();
+  for (const deadline = Date.now() + LOCK_WAIT_MS; ;) {
+    try { fs.writeFileSync(lock, token, { flag: "wx", mode: 0o600 }); break; }
+    catch (error) {
+      if (error?.code !== "EEXIST" && !isBusyFile(error)) throw error;
+      clearStaleLock(lock);
+      if (Date.now() > deadline) throw unreadable("The list of blocked apps is being changed by another session, so this change was not saved. Try again.");
+      pause(15);
+    }
+  }
+  const tmp = `${consentPath()}.${token}.tmp`;
+  try {
+    const data = load();
+    const result = change(data);
+    if (result === false) return result;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n");
+    whileBusy(() => fs.renameSync(tmp, consentPath()));
+    return result;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+    try { if (fs.readFileSync(lock, "utf8") === token) fs.rmSync(lock, { force: true }); } catch {}
+  }
 }
 
 export function normalizeAppName(name) {
@@ -153,6 +192,14 @@ export async function blockedIdentity(computerId, ref, backend) {
 
 export function titleDenied(computerId, app) {
   return (Array.isArray(app?.titles) ? app.titles : []).some((title) => decisionFor(computerId, appKeys({ name: title, bundle_id: title })).state === "denied");
+}
+
+export function unreadableOwner(computerId, owner) {
+  if (!owner?.aliases_unreadable || !anyDenied(computerId)) return null;
+  const app = owner.name ?? (owner.pid ? `pid ${owner.pid}` : "this app");
+  return owner.aliases_unreadable === "accessibility"
+    ? { code: "consent_identity_ambiguous", message: `The accessibility name of ${app} could not be read, so it cannot be checked against blocked apps and nothing was sent. Try again.` }
+    : { code: "start_menu_unreadable", message: `The Start menu could not be read, so ${app} cannot be checked against blocked apps and nothing was sent. Try again.` };
 }
 
 export async function programBehindTitle(ref, backend) {
@@ -249,10 +296,10 @@ export function record(computerId, keys, decision, { remember = false, name = nu
     for (const key of keys) now.set(key, { ...entry });
   }
   if (persist) {
-    const data = load();
-    const apps = (data.computers[computerId] ??= { apps: {} }).apps ??= {};
-    for (const key of persistable) apps[key] = signed(computerId, key, { ...entry });
-    save(data);
+    update((data) => {
+      const apps = (data.computers[computerId] ??= { apps: {} }).apps ??= {};
+      for (const key of persistable) apps[key] = signed(computerId, key, { ...entry });
+    });
   }
   const sm = sessionMap(computerId);
   const backed = new Set(persist ? persistable : []);
@@ -265,23 +312,23 @@ export function record(computerId, keys, decision, { remember = false, name = nu
  * allow for "Safari" also covers bundle:com.apple.safari once open_application
  * resolves it, so the next request under a different spelling does not
  * re-prompt. Aliases land at the same layer (session or persisted) as the
- * decision they extend.
+ * decision they extend. A key that holds a deny is left alone.
  */
-export function alias(computerId, keys, { persisted = false, name = null } = {}) {
+export function alias(computerId, resolvedKeys, { persisted = false, name = null } = {}) {
+  let keys = resolvedKeys.filter((key) => !holdsDeny(computerId, [key]));
   const at = new Date().toISOString();
   const sm = sessionMap(computerId);
   const entry = { decision: "allow", at, ...(name ? { name } : {}) };
   let durableKeys = new Set();
   if (persisted && ledgerKey) {
-    const data = load();
-    const apps = (data.computers[computerId] ??= { apps: {} }).apps ??= {};
-    for (const key of keys.filter((k) => !k.startsWith("pid:"))) {
-      if (!honored(computerId, key, apps[key])) apps[key] = signed(computerId, key, { ...entry });
-    }
-    save(data);
-    // A key already persisted as deny stays deny on disk — the marker only
-    // goes on keys whose disk entry is actually this allow.
-    durableKeys = new Set(keys.filter((k) => apps[k]?.decision === "allow" && honored(computerId, k, apps[k])));
+    update((data) => {
+      const apps = (data.computers[computerId] ??= { apps: {} }).apps ??= {};
+      keys = keys.filter((key) => apps[key]?.decision !== "deny");
+      for (const key of keys.filter((k) => !k.startsWith("pid:"))) {
+        if (!honored(computerId, key, apps[key])) apps[key] = signed(computerId, key, { ...entry });
+      }
+      durableKeys = new Set(keys.filter((k) => apps[k]?.decision === "allow" && honored(computerId, k, apps[k])));
+    });
   }
   for (const key of keys) sm.set(key, { ...entry, ...(durableKeys.has(key) ? { persisted: true } : {}) });
 }
@@ -290,14 +337,24 @@ export function alias(computerId, keys, { persisted = false, name = null } = {})
 export function revoke(computerId, keys) {
   const sm = session.get(sessionKey(computerId));
   let removed = 0;
-  const data = load();
-  for (const key of keys) if (sm?.delete(key)) removed++;
-  const apps = data.computers[computerId]?.apps;
-  if (apps) {
+  update((data) => {
+    const apps = data.computers[computerId]?.apps;
+    if (!apps) return false;
     for (const key of keys) if (delete apps[key]) removed++;
-    save(data);
-  }
+  });
+  for (const key of keys) if (sm?.delete(key)) removed++;
   return { removed };
+}
+
+export function revokeAllows(computerId) {
+  const sm = session.get(sessionKey(computerId));
+  update((data) => {
+    const saved = data.computers[computerId];
+    if (!saved) return false;
+    for (const [key, entry] of Object.entries(saved.apps ?? {})) if (entry?.decision !== "deny") delete saved.apps[key];
+    if (saved.foreground && saved.foreground.decision !== "deny") delete saved.foreground;
+  });
+  for (const [key, entry] of sm ?? []) if (entry.decision !== "deny") sm.delete(key);
 }
 
 const launched = new Map();
@@ -317,6 +374,12 @@ export function ownsKill(computerId, apps, want) {
   return !!entry && entry.bundle_id === (hits[0].bundle_id ?? null) && entry.name === (hits[0].name ?? null);
 }
 export const KILL_NOT_OWNED = "Computer Use quits only apps it launched in this session. Ask the user to quit this app themselves; in strict approval mode they can allow it for this app.";
+
+export function holdsDeny(computerId, keys) {
+  const sm = session.get(sessionKey(computerId));
+  const saved = persistedEntries(computerId);
+  return keys.some((key) => sm?.get(key)?.decision === "deny" || saved[key]?.decision === "deny");
+}
 
 export function anyDenied(computerId) {
   const host = hostGrant(computerId);
@@ -349,18 +412,20 @@ export function recordForeground(computerId, decision, { remember = false } = {}
   const persist = remember && (decision === "deny" || ledgerKey != null);
   sessionMap(computerId).set("scope:foreground", { decision, at, ...(persist ? { persisted: true } : {}) });
   if (persist) {
-    const data = load();
-    (data.computers[computerId] ??= {}).foreground = signed(computerId, "scope:foreground", { decision, at });
-    save(data);
+    update((data) => { (data.computers[computerId] ??= {}).foreground = signed(computerId, "scope:foreground", { decision, at }); });
   }
   return { scope: "foreground", decision, persisted: persist };
 }
 
 export function revokeForeground(computerId) {
   const sm = session.get(sessionKey(computerId));
-  const data = load();
-  let removed = sm?.delete("scope:foreground") ? 1 : 0;
-  if (data.computers[computerId]?.foreground) { delete data.computers[computerId].foreground; removed++; save(data); }
+  let removed = 0;
+  update((data) => {
+    if (!data.computers[computerId]?.foreground) return false;
+    delete data.computers[computerId].foreground;
+    removed++;
+  });
+  if (sm?.delete("scope:foreground")) removed++;
   return { removed };
 }
 

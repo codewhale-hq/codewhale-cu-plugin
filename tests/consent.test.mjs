@@ -107,6 +107,32 @@ test("alias folds a resolved identity's other spellings into the same decision",
   assert.equal(consent.decisionFor(id, ["pid:501"]).state, "allowed");
 });
 
+test("alias leaves a blocked key blocked, and holdsDeny sees a saved block under a session allow", () => {
+  const id = "alias-deny";
+  consent.record(id, ["bundle:com.bank"], "deny", { remember: true });
+  consent.record(id, ["name:bank"], "allow");
+  consent.alias(id, ["name:bank", "bundle:com.bank", "pid:9"], { name: "Bank" });
+  assert.equal(consent.decisionFor(id, ["bundle:com.bank"]).state, "denied");
+  assert.equal(consent.decisionFor(id, ["pid:9"]).state, "allowed");
+  consent.record(id, ["bundle:com.bank"], "allow");
+  assert.equal(consent.status(id).apps["bundle:com.bank"].decision, "allow");
+  assert.equal(consent.holdsDeny(id, ["bundle:com.bank"]), true);
+});
+
+test("the helper's own revoke removes an allow and never a block on another key", async () => {
+  const controller = createConsentController();
+  const app = { name: "helper-xterm", bundle_id: "com.helper.bank" };
+  consent.record("local", ["bundle:com.helper.bank"], "deny");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  consent.record("local", ["name:helper-xterm"], "allow");
+  assert.equal(consent.decisionFor("local", consent.appKeys(app)).state, "allowed");
+  controller.revoke({ app });
+  assert.equal(consent.decisionFor("local", ["bundle:com.helper.bank"]).state, "denied");
+  controller.revoke({ app: { name: app.name } });
+  assert.equal(consent.decisionFor("local", ["name:helper-xterm"]).state, "undecided");
+  consent.revoke("local", ["bundle:com.helper.bank"]);
+});
+
 test("revoke removes decisions at both layers; dropSession keeps persisted", () => {
   const dir = freshDir();
   const id = cid();

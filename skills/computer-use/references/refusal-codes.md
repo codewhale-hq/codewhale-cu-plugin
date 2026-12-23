@@ -20,7 +20,10 @@ stop; never change targets or routes to bypass it.
 | `unknown_state` | no observation on this computer (or the app was rebound) | observe first; bare indices bind the latest observation of the bound app |
 | `state_wrong_computer` | `state_id` came from a different computer | observe on the computer you are acting on |
 | `unknown_element` | index outside the cached tree | observe again; use `query`/`role` filters |
-| `element_no_geometry` | element has no frame | use a coordinate target from a fresh raster |
+| `handle_not_bound` | `run_script`: this `cu.app(...)` handle belongs to an app that is no longer the open one; nothing was sent | call `cu.app(...)` for that app again, then continue with the new handle |
+| `raster_wrong_app` | macOS: the coordinates come from a picture of another app than the one that receives input; nothing was sent | `open_application` for the app in the picture, or capture the app you are working in |
+| `computer_observation_required` | the session was idle for over an hour, or the connection to the computer was renewed, so its app is no longer bound; nothing was sent | `open_application` for that app, then observe and continue |
+| `element_no_geometry` | element has no known screen position (e.g. inside a GTK 4 popup) | `perform_action` on it, or a coordinate target from a fresh raster |
 | `degenerate_frame` | zero-size placeholder row (virtualized list) | scroll the real row into view, re-observe |
 | `target_outside_raster` | coordinate outside the bound screenshot | take a fresh screenshot/zoom and use its pixels |
 | `no_raster` | coordinate target with no raster bound | `screenshot` first |
@@ -38,10 +41,10 @@ stop; never change targets or routes to bypass it.
 | `background_focus_required` | strict approval mode, or a held chord / web value replacement, would need keyboard focus | use element targets; select the app with activate:true when the task needs focus |
 | `app_upgrade_required` | the running helper predates the brief focus lease | update and restart the Codewhale Computer Use app, or use an accessibility action |
 | `window_minimized` | the last raster shows a minimized window, which has no place on screen | act by element ref or key; ask the person to restore it for pixel input |
-| `consent_unreadable` | Windows: the saved list of blocked apps could not be opened, so the action was stopped | try again; if it keeps failing, ask the person to check the state folder's permissions |
+| `consent_unreadable` | the saved list of blocked apps could not be read, is damaged, or is being changed by another session, so the action was stopped | try again; if it keeps failing, tell the person: the message names the file to repair or the folder permissions to check. Never delete it for them |
 | `start_menu_unreadable` | Windows: an app is blocked and the Start menu could not be read to check names; nothing was sent | try again; if it keeps failing, tell the person |
 | `not_a_text_field` | Windows: a button or similar control has keyboard focus, and typing could press it; nothing was typed | click a text field or pass its element as `target`; where the app has none, send single keys with `key`; press the button with its own call |
-| `point_covered` | Windows: another window stays on top of this point even with the app in front; nothing was sent | act by element ref, or ask the person to move that window |
+| `point_covered` | another app's window is on top of this point (Windows: even with the app in front; Linux X11: element targets only); nothing was sent | use `perform_action` on the element, or ask the person to move that window |
 | `point_off_window` | Windows: the point is outside the app's window; nothing was sent | take a fresh screenshot and use its pixels |
 | `app_not_responding` | Windows: the app is frozen | other apps still work; observe it again later. If the receipt says input may have been sent, observe before retrying |
 | `elevated_window` | Windows: the app runs as administrator, so Windows blocks input to it | ask the person to do that step; never work around it |
@@ -81,9 +84,9 @@ stop; never change targets or routes to bypass it.
 | `consent_rate_limited` | repeated prompts reached the helper's gap/rate bound; `retry_after_s` reports the wait | do not loop or retry a denial; continue without access or explain the required decision |
 | `consent_identity_ambiguous` | the supplied app fields cannot identify one application safely | inspect `list_apps` or the installed catalog and use one exact identity; never guess or disguise an excluded app |
 | `foreground_consent_required` | an older installed server requires a separate foreground decision | follow that installed server's permission flow; the current helper reuses installation trust while honoring foreground exclusions |
-| `confirmation_required` | the click or press would activate a pay/buy/purchase/order/checkout control | stop and show the user exactly what will happen; only on their approval, `consent {action:"allow", confirm:"<token>"}` and repeat the identical call |
+| `confirmation_required` | the click or press would activate a pay/buy/purchase/order/checkout control | stop and show the user exactly what will happen; only on their approval, `consent {action:"allow", confirm:"<token>"}` and repeat the call with `confirm.ref` as its target (without a ref, repeat the identical call) |
 | `confirmation_unknown` | the confirmation token is unknown, used, or expired | repeat the original call for a fresh token and ask the user again |
-| `script_refused` | strict `app_script` policy (`CODEWHALE_CU_APPROVAL=strict`, `CODEWHALE_CU_APP_SCRIPT=apps`, or `off`) refused the script | use the host's shell for shell work, or name the app literally; never rewrite the script to bypass a strict policy |
+| `script_refused` | strict `app_script` policy (`CODEWHALE_CU_APPROVAL=strict`, `CODEWHALE_CU_APP_SCRIPT=apps`, or `off`) refused the script, or the person has blocked an app and this script does not name every app it reaches | use the host's shell for shell work, or name each app literally; never rewrite the script to get around a policy or a block |
 | `not_replayable` | a trajectory step contains saved capture pins, redacted text or a consent decision | replay stops there; observe and plan a new action, preserving the actual permission and confirmation gates; never strip or remap pins |
 | `foreground_denied` | the user denied shared-desktop (foreground) control | work background-only; do not retry `activate:true` |
 | `sharing_stopped` | the user stopped macOS window sharing (clicked Stop Sharing on the purple sharing pill or Control Center) | stop acting and report to the user; parked windows are returned automatically and no input was sent |

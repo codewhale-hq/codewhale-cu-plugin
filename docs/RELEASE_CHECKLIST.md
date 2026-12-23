@@ -15,7 +15,33 @@ publication verdict.
 ### 0.17.7 — candidate, 2026-12-22
 
 Not signed, tagged or published. Contents: the Windows work in pull request
-26, the macOS app-block fix in pull request 28, and this version change.
+26, the macOS app-block fix in pull request 28, the Linux fixes for issues 29
+and 30, the fixes from a review of the server, helper and platform code listed
+in the changelog, and this version change.
+
+Check of those last fixes on one Mac, macOS 27.3, 2026-12-22, suite run in
+parts: 895 tests, 868 pass, 0 fail, 27 platform skips. In two earlier runs the
+Apple Vision test failed while macOS was preparing text recognition for the
+newly built test program, about 35 seconds; it passed when repeated. In a
+Debian 13 container: 895 tests, 814 pass, 4 fail, 77 skips; the same 4 fail
+there without these changes. The new tests fail on the code before the fixes.
+A separate reviewer found three faults in the first versions of the fixes (two
+in purchase approval, one in scripts that reach a blocked app); they were
+corrected and rechecked. Shortcut keys were looked up in US, French, German,
+Dvorak and Russian layouts without pressing them, and a full-length recording
+was made of a still picture. Not tried: real typing with a non-US keyboard, a
+recording interrupted by a display being unplugged, a purchase in a real shop,
+and these fixes on a real Windows computer.
+
+Linux check, X11 with Openbox, 2026-12-22: 15 checks through the real server
+against Chromium 156 and GNOME Calculator, all passing on Debian 12 (GTK 4.8.3)
+and Debian 13 (GTK 4.18.6). They cover reading and clicking by every listed
+name, clicks by name that type 789, a refused click on a minimized window, and
+a block under each name. The pop-up refusal was seen on GTK 4.8 only, because
+4.18 did not list the menu items. Wayland and Flatpak apps were not tried live.
+The final runs allowed 10 seconds per read. Earlier runs with the default 3
+seconds, on a host with a load average above 90, missed controls. With the
+calculator behind another window, clicks by name were refused.
 
 Mac check of the app-block fix, macOS 27.3, 2026-12-22: `npm test` 793 tests,
 758 pass, 0 fail, 35 platform skips (`tests/server-routes.test.mjs` run as its

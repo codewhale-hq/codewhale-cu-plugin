@@ -68,6 +68,13 @@ function rejectWindowSelectors(args) {
   if (Object.hasOwn(args, "window_id")) throw Object.assign(new ExecError("Linux window selection is by app_ref.name only; window_id is unavailable"), { code: "unsupported_selector" });
 }
 
+function wmInstance(wmClass) {
+  const parts = wmClass.split(".");
+  const half = parts.length / 2;
+  const instance = parts.slice(0, half).join(".");
+  return Number.isInteger(half) && instance.toLowerCase() === parts.slice(half).join(".").toLowerCase() ? instance : parts[0] || wmClass;
+}
+
 /** Exact, case-insensitive app-name match used everywhere a name is compared. */
 function sameName(a, b) {
   return typeof a === "string" && typeof b === "string" && a.trim().length > 0 && a.trim().replace(/\.app$/i, "").toLowerCase() === b.trim().replace(/\.app$/i, "").toLowerCase();
@@ -381,7 +388,7 @@ export function create({ exec } = {}) {
       const id = normWindowId(m[1]);
       // Tk and other toolkits set no _NET_WM_PID; the X server knows the client.
       const pid = Number(m[3]) > 0 ? Number(m[3]) : (session === "x11" ? await windowClientPid(id) : null) ?? 0;
-      out.push({ id, pid, wm_class, name: wm_class.split(".")[0] || wm_class, title: m[5] });
+      out.push({ id, pid, wm_class, name: wmInstance(wm_class), title: m[5] });
     }
     return out;
   }
@@ -408,7 +415,7 @@ export function create({ exec } = {}) {
         w: client.w + ext.left + ext.right, h: client.h + ext.top + ext.bottom,
       } : null;
       windows.push({
-        id, ...meta, name: meta.wm_class.split(".")[0] || meta.wm_class,
+        id, ...meta,
         comm: procComm(meta.pid), viewable: client?.viewable ?? false, client, extents: ext, frame,
       });
     }
@@ -484,17 +491,17 @@ export function create({ exec } = {}) {
   /** The app whose window has keyboard focus. Fails closed: never guesses. */
   async function keyboardOwner() {
     await probeSession();
-    if (session !== "x11") return wl.keyboardOwner();
+    if (session !== "x11") return withAccessibleName(await wl.keyboardOwner());
     const { windows, win } = await activeX11Window();
     if (!windows) throw ownerUnknown("the window manager does not publish its stacking order, so Codewhale cannot tell which app would receive keys");
     if (!win) throw ownerUnknown("no managed application window has keyboard focus; click the target app's window first, then retry");
-    return identityOf(win, windows);
+    return withAccessibleName(identityOf(win, windows));
   }
 
   /** The app whose window is topmost under a screen point, or null when the point is on the desktop. */
   async function pointOwner(x, y) {
     await probeSession();
-    if (session !== "x11") return wl.pointOwner(x, y);
+    if (session !== "x11") return withAccessibleName(await wl.pointOwner(x, y));
     const windows = await x11Windows();
     if (!windows) throw ownerUnknown("the window manager does not publish its stacking order, so Codewhale cannot tell which app a pointer target belongs to");
     for (let i = windows.length - 1; i >= 0; i--) {
@@ -502,9 +509,23 @@ export function create({ exec } = {}) {
       if (!win.viewable) continue;
       if (!win.frame) throw ownerUnknown(`the geometry of window "${win.title}" could not be read, so this pointer target cannot be attributed`);
       const f = win.frame;
-      if (x >= f.x && y >= f.y && x < f.x + f.w && y < f.y + f.h) return identityOf(win, windows);
+      if (x >= f.x && y >= f.y && x < f.x + f.w && y < f.y + f.h) return withAccessibleName(identityOf(win, windows));
     }
     return null;
+  }
+
+  async function assertUncovered(target) {
+    const app = target?.strategy === "a11y-center" ? target.app_ref?.name : null;
+    if (!app) return;
+    await probeSession();
+    if (session !== "x11") return;
+    const windows = await x11Windows();
+    const under = (windows ?? []).filter((w) => w.viewable && w.frame && target.x >= w.frame.x && target.y >= w.frame.y && target.x < w.frame.x + w.frame.w && target.y < w.frame.y + w.frame.h);
+    const top = under.at(-1);
+    if (under.length < 2) return;
+    const owned = await windowsNamed(windows, app);
+    if (!under.some((w) => owned.includes(w)) || owned.some((w) => w === top || (w.pid > 0 && w.pid === top.pid))) return;
+    throw Object.assign(new ExecError(`a window of ${top.name ?? "another application"} covers this point of ${app}, so nothing was sent; use perform_action on the control, or ask the person to move that window`), { code: "point_covered" });
   }
 
   async function cursorPoint() {
@@ -520,10 +541,10 @@ export function create({ exec } = {}) {
 
   /** Geometry of an app's topmost viewable window, plus the windows stacked above it that overlap it. */
   async function appFrame(name) {
-    if (session !== "x11") return wl.appFrame(name, sameName);
+    if (session !== "x11") return wl.appFrame(name, (windows) => windowsNamed(windows, name));
     const windows = await x11Windows();
     if (!windows) throw Object.assign(new ExecError("the window manager does not publish window geometry; start one, or capture the whole display"), { code: "no_window_manager" });
-    const owned = windows.filter((w) => sameName(w.name, name) || sameName(w.comm, name));
+    const owned = await windowsNamed(windows, name);
     if (!owned.length) throw Object.assign(new ExecError(`no window belongs to "${name}" — call list_apps and check the name`), { code: "app_not_found" });
     const win = [...owned].reverse().find((w) => w.viewable && w.frame);
     if (!win) throw Object.assign(new ExecError(`"${name}" has no visible window to capture (it may be minimized)`), { code: "no_window" });
@@ -677,7 +698,9 @@ export function create({ exec } = {}) {
   }
 
   // ---------- AT-SPI tree ----------
-  const PYATSPI_APP = `def resolve_app(desktop, app_name):
+  const PYATSPI_APP = `def resolve_app(desktop, app_name, pid=0):
+    if pid:
+        return resolve_app_pid(desktop, pid)
     apps = [desktop.getChildAtIndex(i) for i in range(desktop.childCount)]
     if app_name:
         matches = [app for app in apps if app and app_name.casefold() == (app.name or "").casefold()]
@@ -694,7 +717,78 @@ def resolve_app_pid(desktop, pid):
         except Exception:
             pass
     return matches[0] if len(matches) == 1 else None
+
+def unpack_path(text):
+    value = json.loads(text)
+    return (value["path"], value["pid"]) if isinstance(value, dict) else (value, 0)
+
+def extents(node, coords):
+    try:
+        return node.queryComponent().getExtents(getattr(pyatspi, coords))
+    except Exception:
+        return None
+
+def in_popup(node):
+    try:
+        return int(node.queryComponent().getLayer()) == 5
+    except NotImplementedError:
+        return False
+    except Exception:
+        return True
+
+def app_facts(app):
+    facts = {"pid": 0, "gtk4": None}
+    try:
+        facts["pid"] = app.get_process_id()
+    except Exception:
+        pass
+    try:
+        toolkit = app.get_toolkit_name()
+        if toolkit:
+            facts["gtk4"] = toolkit.lower() == "gtk" and int(app.get_toolkit_version().split(".")[0]) >= 4
+    except Exception:
+        pass
+    return facts
+
+def unplaced_surface(app, facts, index):
+    if facts["gtk4"] is False:
+        return None
+    top, name = None, ""
+    try:
+        top = app.getChildAtIndex(index)
+        name = top.name or ""
+    except Exception:
+        pass
+    ext = extents(top, "DESKTOP_COORDS")
+    if facts["gtk4"] is None and (ext is None or ext.x != 0 or ext.y != 0):
+        return None
+    return {"name": name, "w": ext.width if ext else None, "h": ext.height if ext else None}
+
+def window_position(node, popup):
+    ext = None if popup else extents(node, "WINDOW_COORDS")
+    return {"x": ext.x, "y": ext.y} if ext else None
+
+def named_apps(desktop):
+    apps = []
+    for i in range(desktop.childCount):
+        entry = {"name": None, "pid": 0}
+        try:
+            app = desktop.getChildAtIndex(i)
+            if app is None:
+                continue
+            entry["pid"] = app.get_process_id()
+        except Exception:
+            pass
+        try:
+            entry["name"] = app.name or ""
+        except Exception:
+            pass
+        apps.append(entry)
+    return apps
 `;
+  const PYATSPI_APPS = `import json, pyatspi
+${PYATSPI_APP}
+print(json.dumps({"apps": named_apps(pyatspi.Registry.getDesktop(0))}))`;
   // The popup probe looks for menu items and popup menus that are showing.
   // Menu-bar entries stay "showing" while closed, so only items count.
   const PYATSPI_POPUP = `import json, sys, pyatspi
@@ -789,12 +883,14 @@ FALLBACK = {"push button","check box","radio button","toggle button","text","ent
 app_name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
 opts = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].startswith("{") else {}
 desktop = pyatspi.Registry.getDesktop(0)
-root = resolve_app(desktop, app_name)
+target_pid = int(opts.get("pid") or 0)
+root = resolve_app(desktop, app_name, target_pid)
 if root is None:
     print(json.dumps({"found": False}))
     sys.exit(0)
 base_path = [int(k) for k in opts.get("root_path", [])] if isinstance(opts.get("root_path"), list) else []
 start = root
+start_popup = False
 for k in base_path:
     nxt = None
     try:
@@ -806,6 +902,7 @@ for k in base_path:
         print(json.dumps({"found": False, "code": "element_stale"}))
         sys.exit(0)
     start = nxt
+    start_popup = start_popup or in_popup(start)
 detail = opts.get("detail") or "summary"
 interactive = bool(opts.get("interactive"))
 include_hidden = bool(opts.get("include_hidden"))
@@ -828,7 +925,9 @@ deadline = time.monotonic() + timeout_s
 els = []
 truncated = False
 visited = 0
-queue = collections.deque([(start, base_path, 0)])
+surfaces = {}
+facts = app_facts(root)
+queue = collections.deque([(start, base_path, 0, start_popup)])
 def fb_label(node, role):
     if role not in FALLBACK:
         return None
@@ -858,7 +957,12 @@ while queue:
     if (visited & 15) == 0 and time.monotonic() >= deadline:
         truncated = True
         break
-    e, npath, d = queue.popleft()
+    e, npath, d, popup = queue.popleft()
+    if npath and npath[0] not in surfaces:
+        surfaces[npath[0]] = unplaced_surface(root, facts, npath[0])
+    unplaced = bool(npath) and surfaces[npath[0]] is not None
+    if unplaced and not popup:
+        popup = in_popup(e)
     visited += 1
     try: role = e.getRoleName() or ""
     except Exception: role = ""
@@ -898,27 +1002,154 @@ while queue:
                         "focused": focused, "enabled": enabled,
                         "position": {"x": ext.x, "y": ext.y} if ext else None,
                         "size": {"w": ext.width, "h": ext.height} if ext else None,
-                        "actions": acts})
+                        "actions": acts,
+                        **({"window_position": window_position(e, popup)} if unplaced else {})})
     if d < depth_max and cc > 0:
         for i in range(cc):
             try: c = e.getChildAtIndex(i)
             except Exception: continue
-            if c is not None: queue.append((c, npath + [i], d + 1))
+            if c is not None: queue.append((c, npath + [i], d + 1, popup))
     elif cc > 0:
         truncated = True
 out = {"found": True, "name": root.name, "elements": els, "truncated": truncated, "visited": visited}
 if base_path: out["root_path"] = base_path
+unplaced = {str(k): v for k, v in surfaces.items() if v is not None}
+if unplaced: out["surfaces"] = {**facts, "windows": unplaced}
 print(json.dumps(out))`;
+
+  async function atspiApps() {
+    if (agentCaps.pyatspi) {
+      const res = await agentCall("atspi_apps", {}, 10_000);
+      if (res?.ok && Array.isArray(res.apps)) { atspiBusReady = true; return res.apps; }
+    }
+    if (!tools.pyatspi) return null;
+    const r = await run(pythonBin, ["-c", PYATSPI_APPS], { timeoutMs: 10_000 });
+    throwIfAborted();
+    const out = tryJson(r.stdout?.trim().split("\n").pop() ?? "", null);
+    if (!Array.isArray(out?.apps)) return null;
+    atspiBusReady = true;
+    return out.apps;
+  }
+
+  const sameAccessibleName = (app, name) => String(app.name ?? "").toLowerCase() === name.toLowerCase();
+
+  async function desktopWindows() {
+    if (session === "wayland") return ((await wl.windows()) ?? []).map((w) => ({ ...w, name: w.wm_class, comm: w.process }));
+    return (await x11Windows()) ?? (await wmctrlWindows()).map((w) => ({ ...w, comm: procComm(w.pid) }));
+  }
+
+  async function windowsNamed(windows, name) {
+    const apps = ((await atspiApps()) ?? []).filter((a) => sameAccessibleName(a, name));
+    const accessible = apps.length === 1 && apps[0].pid > 0 ? windows.filter((w) => w.pid === apps[0].pid) : [];
+    return accessible.length ? accessible : windows.filter((w) => sameName(w.name, name) || sameName(w.comm, name));
+  }
+
+  async function byAppName(name, attempt, missing) {
+    const first = await attempt(0);
+    if (!name || !missing(first)) return first;
+    const apps = (await atspiApps()) ?? [];
+    if (apps.some((a) => sameAccessibleName(a, name))) return first;
+    const pids = new Set((await desktopWindows()).filter((w) => w.pid > 0 && (sameName(w.name, name) || sameName(w.comm, name))).map((w) => w.pid));
+    const [pid] = pids;
+    if (pids.size !== 1 || !apps.some((a) => a.pid === pid)) return first;
+    return attempt(pid);
+  }
+
+  async function appNotFound() {
+    const names = ((await atspiApps()) ?? []).map((a) => a.name).filter(Boolean);
+    const usable = names.filter((n) => names.filter((other) => other.toLowerCase() === n.toLowerCase()).length === 1).slice(0, 12);
+    return new ExecError(`application not found or name is ambiguous in the AT-SPI tree — ${usable.length ? `names that work now: ${usable.map((n) => `"${n}"`).join(", ")}; or use a name from list_apps that belongs to one process` : "use a unique exact app_ref.name"}`);
+  }
+
+  const accessibleNames = new Map();
+  async function accessibleName(pid) {
+    const cached = accessibleNames.get(pid);
+    if (cached && Date.now() < cached.expiresAt) return { name: cached.name };
+    const apps = await atspiApps().catch(() => { throwIfAborted(); return null; });
+    if (!apps) return { name: null, unreadable: accessibilityExpected() };
+    accessibleNames.clear();
+    for (const app of apps) if (app.name) accessibleNames.set(app.pid, { name: app.name, expiresAt: Date.now() + 10_000 });
+    const name = accessibleNames.get(pid)?.name ?? null;
+    return { name, unreadable: !name && apps.some((a) => a.name == null && (a.pid === pid || !(a.pid > 0))) };
+  }
+
+  const accessibilityExpected = () => agentCaps.pyatspi === true || atspiBusReady === true;
+
+  async function withAccessibleName(owner) {
+    if (!owner) return owner;
+    const { name, unreadable } = owner.pid > 0 ? await accessibleName(owner.pid) : { name: null };
+    const known = [owner.name, ...(owner.aliases ?? [])];
+    const aliases = name && !known.some((other) => sameName(other, name)) ? [...(owner.aliases ?? []), name] : owner.aliases;
+    return {
+      ...owner,
+      ...(aliases?.length ? { aliases } : {}),
+      titles: [...new Set([owner.name, owner.comm, ...(aliases ?? [])].filter(Boolean))],
+      ...(unreadable ? { aliases_unreadable: "accessibility" } : {}),
+    };
+  }
+
+  async function withAccessibleNames(entries) {
+    const names = new Map(((await atspiApps()) ?? []).map((a) => [a.pid, a.name]));
+    return entries.map((entry) => {
+      const name = names.get(entry.pid);
+      return name && !sameName(name, entry.name) ? { ...entry, accessibility_name: name } : entry;
+    });
+  }
+
+  async function windowShadow(win) {
+    if (win.shadow !== undefined) return win.shadow;
+    const m = /_GTK_FRAME_EXTENTS\(CARDINAL\) = (\d+), (\d+), (\d+), (\d+)/.exec(await softRun("xprop", ["-id", win.id, "_GTK_FRAME_EXTENTS"]));
+    return m ? { left: Number(m[1]), right: Number(m[2]), top: Number(m[3]), bottom: Number(m[4]) } : null;
+  }
+
+  async function surfaceInset(win, surface) {
+    if (surface.w == null || surface.h == null) return null;
+    const dw = win.client.w - surface.w;
+    const dh = win.client.h - surface.h;
+    const shadow = await windowShadow(win);
+    if (shadow && dw === shadow.left + shadow.right && dh === shadow.top + shadow.bottom) return { x: shadow.left, y: shadow.top };
+    return dw >= 0 && dw <= 64 && dw === dh && dw % 2 === 0 ? { x: dw / 2, y: dh / 2 } : null;
+  }
+
+  async function surfaceOrigin(surface, { pid, gtk4 }, windows) {
+    const own = (windows ?? []).filter((w) => w.pid > 0 && w.pid === pid);
+    const atOrigin = (rect) => rect?.x === 0 && rect.y === 0;
+    if (!gtk4 && (!own.length || own.some((w) => atOrigin(w.client) || atOrigin(w.frame)))) return "trusted";
+    const titled = own.filter((w) => w.title === surface.name);
+    if (titled.length !== 1 || !titled[0].viewable || !titled[0].client) return null;
+    const inset = await surfaceInset(titled[0], surface);
+    return inset && { x: titled[0].client.x + inset.x, y: titled[0].client.y + inset.y };
+  }
+
+  async function placeOnScreen(surfaces, elements) {
+    if (!surfaces) return;
+    const windows = session === "x11" ? await x11Windows() : null;
+    const origins = new Map();
+    for (const [index, surface] of Object.entries(surfaces.windows)) origins.set(Number(index), await surfaceOrigin(surface, surfaces, windows));
+    for (const el of elements) {
+      if (!Object.hasOwn(el, "window_position")) continue;
+      const at = el.window_position;
+      delete el.window_position;
+      const origin = origins.get(el.path[0]);
+      if (origin === "trusted") continue;
+      el.position = origin && at && el.size ? { x: origin.x + at.x, y: origin.y + at.y } : null;
+    }
+  }
 
   async function atspiResolve(target, pythonBody, extraArg = null, agentPayload = null) {
     const name = appName(target.app_ref);
     assertAppRootWindow(target.windowIndex, target.window_id);
     await probeSession();
     need("python3", "semantic element actions (AT-SPI)");
+    return byAppName(name, (pid) => atspiAttempt(name, pid, target.path ?? [], pythonBody, extraArg, agentPayload), (out) => out.code === "app_not_found");
+  }
+
+  async function atspiAttempt(name, pid, targetPath, pythonBody, extraArg, agentPayload) {
     if (agentPayload && agentCaps.pyatspi) {
       const res = await agentCall("atspi_action", {
         app_name: name,
-        path: target.path ?? [],
+        ...(pid ? { pid } : {}),
+        path: targetPath,
         ...agentPayload,
       }, 30_000);
       if (res) return res;
@@ -927,9 +1158,9 @@ print(json.dumps(out))`;
 ${PYATSPI_APP}
 desktop = pyatspi.Registry.getDesktop(0)
 app_name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
-target_path = json.loads(sys.argv[2])
+target_path, target_pid = unpack_path(sys.argv[2])
 extra = sys.argv[3] if len(sys.argv) > 3 else None
-node = resolve_app(desktop, app_name)
+node = resolve_app(desktop, app_name, target_pid)
 if node is None:
     print(json.dumps({"ok": False, "code": "app_not_found"}))
     sys.exit(0)
@@ -952,11 +1183,57 @@ try:
 ${pythonBody}
 except Exception as e:
     print(json.dumps({"ok": False, "code": str(e)}))`;
-    const argv = ["-c", script, name, JSON.stringify(target.path ?? [])];
+    const argv = ["-c", script, name, JSON.stringify(pid ? { path: targetPath, pid } : targetPath)];
     if (extraArg != null) argv.push(String(extraArg));
     const r = await run(pythonBin, argv, { timeoutMs: 30_000 });
     const out = tryJson((r.stdout.trim().split("\n").pop() ?? ""), null);
     if (!out) throw new ExecError(`AT-SPI action failed: ${(r.stderr || r.stdout).slice(0, 250)}`, r);
+    return out;
+  }
+
+  async function resolveAttempt(name, pid, targetPath) {
+    if (agentCaps.pyatspi) {
+      const res = await agentCall("atspi_resolve", { app_name: name, ...(pid ? { pid } : {}), path: targetPath }, 30_000);
+      if (res?.ok) return { found: res.found, reason: res.reason ?? null, element: res.element ?? null, ...(res.surfaces ? { surfaces: res.surfaces } : {}) };
+    }
+    const script = `import json, sys, pyatspi
+${PYATSPI_APP}
+desktop = pyatspi.Registry.getDesktop(0)
+app_name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
+target_path, target_pid = unpack_path(sys.argv[2])
+root = resolve_app(desktop, app_name, target_pid)
+if root is None:
+    print(json.dumps({"found": False, "element": None, "reason": "app_not_found"}))
+    sys.exit(0)
+node = root
+popup = False
+ok = True
+for k in target_path:
+    found = None
+    try:
+        if 0 <= k < node.childCount:
+            found = node.getChildAtIndex(k)
+    except Exception:
+        found = None
+    if found is None:
+        ok = False
+        break
+    node = found
+    popup = popup or in_popup(node)
+if not ok:
+    print(json.dumps({"found": True, "element": None, "reason": "element_stale"}))
+    sys.exit(0)
+ext = extents(node, "DESKTOP_COORDS")
+facts = app_facts(root)
+surface = unplaced_surface(root, facts, target_path[0]) if target_path else None
+print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "windows": {str(target_path[0]): surface}}} if surface else {}), "element": {
+    "role": node.getRoleName() or None, "label": node.name or None,
+    "position": {"x": ext.x, "y": ext.y} if ext else None,
+    "size": {"w": ext.width, "h": ext.height} if ext else None,
+    **({"window_position": window_position(node, popup)} if surface else {})}}))`;
+    const r = await run(pythonBin, ["-c", script, name, JSON.stringify(pid ? { path: targetPath, pid } : targetPath)], { timeoutMs: 30_000 });
+    const out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
+    if (!out) throw new ExecError(`AT-SPI resolve failed: ${(r.stderr || r.stdout).slice(0, 250)}`, r);
     return out;
   }
 
@@ -1249,6 +1526,27 @@ except Exception as e:
       activeDisplay = d.index;
       return { activeDisplay, display: d, note: "later screenshots without display, region or app_ref capture this display; the default stays the whole virtual screen until a display is chosen" };
     },
+    identify_app: async (ref = {}) => {
+      const name = typeof ref.name === "string" && ref.name.trim() ? ref.name.trim() : null;
+      const pid = Number.isInteger(ref.pid) && ref.pid > 0 ? ref.pid : null;
+      if (!name && !pid) return null;
+      try { await probeSession(); } catch (err) {
+        if (err?.code === "no_session") return null;
+        throw err;
+      }
+      const windows = await desktopWindows();
+      const apps = await atspiApps();
+      const ownWindow = (w) => pid ? w.pid === pid : sameName(w.name, name) || sameName(w.comm, name);
+      const pids = new Set(pid ? [pid] : [...windows.filter(ownWindow), ...(apps ?? []).filter((a) => sameName(a.name, name))].map((entry) => entry.pid).filter((id) => id > 0));
+      const unread = (apps ?? []).filter((a) => a.name == null);
+      if (apps ? unread.some((a) => !pids.size || !(a.pid > 0) || pids.has(a.pid)) : accessibilityExpected()) {
+        throw Object.assign(new ExecError("the app's accessibility name could not be read, so it cannot be checked against blocked apps; retry"), { code: "consent_identity_ambiguous" });
+      }
+      const own = windows.filter((w) => w.pid > 0 ? pids.has(w.pid) : ownWindow(w));
+      const names = [...new Set([...own.flatMap((w) => [w.name, w.comm]), ...(apps ?? []).filter((a) => pids.has(a.pid)).map((a) => a.name), ...[...pids].map(procComm)].filter(Boolean))];
+      if (!names.length) return null;
+      return { name: names[0], pid: pids.size === 1 ? [...pids][0] : null, aliases: names.slice(1), titles: names };
+    },
     list_apps: async () => {
       await probeSession();
       if (session === "x11" && (agentCaps.x11 || tools.wmctrl)) {
@@ -1261,7 +1559,7 @@ except Exception as e:
           entry.windows++;
           seen.set(key, entry);
         }
-        return { apps: [...seen.values()] };
+        return { apps: await withAccessibleNames([...seen.values()]) };
       }
       if (session === "wayland" && (tools.swaymsg || tools.hyprctl)) {
         const seen = new Map();
@@ -1271,7 +1569,7 @@ except Exception as e:
           entry.windows++;
           seen.set(key, entry);
         }
-        return { apps: [...seen.values()] };
+        return { apps: await withAccessibleNames([...seen.values()]) };
       }
       throw new ExecError("list_apps needs wmctrl (X11) or swaymsg/hyprctl (Wayland)");
     },
@@ -1283,7 +1581,7 @@ except Exception as e:
         // Top-most first. Frames include decorations, the same rectangles the
         // screenshot and recording paths crop to.
         const all = (await x11Windows()) ?? (await wmctrlWindows()).map((w) => ({ ...w, frame: null, viewable: null, comm: procComm(w.pid) }));
-        const windows = all.filter((w) => !app || sameName(w.name, app) || sameName(w.comm, app)).reverse().map((w) => ({
+        const windows = (app ? await windowsNamed(all, app) : [...all]).reverse().map((w) => ({
           id: w.id, title: w.title, wm_class: w.wm_class, pid: w.pid, process: w.comm ?? null,
           position: w.frame ? { x: w.frame.x, y: w.frame.y } : null,
           size: w.frame ? { w: w.frame.w, h: w.frame.h } : null,
@@ -1293,6 +1591,10 @@ except Exception as e:
       }
       if (session === "wayland") {
         const windows = await wl.windows();
+        if (windows && app) {
+          const ids = new Set((await windowsNamed(await desktopWindows(), app)).map((w) => w.id));
+          return { windows: windows.filter((w) => ids.has(w.id)) };
+        }
         if (windows) return { windows };
       }
       throw new ExecError("list_windows needs wmctrl (X11), swaymsg (sway) or hyprctl (hyprland)");
@@ -1307,8 +1609,8 @@ except Exception as e:
       const filterApp = app_ref !== undefined ? appName(app_ref) : null;
       await probeSession();
       if (session === "wayland") {
-        const all = (await wl.windows()) ?? [];
-        const list = filterApp ? all.filter((w) => sameName(w.wm_class, filterApp) || sameName(w.process, filterApp)) : all;
+        const all = await desktopWindows();
+        const list = filterApp ? await windowsNamed(all, filterApp) : all;
         const win = list.find((w) => Number(w.id) === window_id) ?? list[window_id];
         if (!win) throw Object.assign(new ExecError(`no window matches window_id ${window_id}`), { code: "window_not_found" });
         const res = await wl.setWindowFrame(win, frame);
@@ -1316,7 +1618,7 @@ except Exception as e:
       }
       const all = await x11Windows();
       if (!all) throw Object.assign(new ExecError("the window manager does not publish window geometry"), { code: "no_window_manager" });
-      const topFirst = [...all].reverse().filter((w) => !filterApp || sameName(w.name, filterApp) || sameName(w.comm, filterApp));
+      const topFirst = (filterApp ? await windowsNamed(all, filterApp) : [...all]).reverse();
       const win = topFirst.find((w) => parseInt(w.id, 16) === window_id) ?? topFirst[window_id];
       if (!win) throw Object.assign(new ExecError(`no window matches window_id ${window_id}`), { code: "window_not_found" });
       const ix = Math.round(frame.x);
@@ -1407,22 +1709,27 @@ except Exception as e:
         ...(Number.isFinite(timeout_ms) ? { timeout_ms } : {}),
         ...(include_hidden === true ? { include_hidden: true } : {}),
       };
-      let t = null;
       if (allowAgent) {
         try { await probeSession(); } catch {}
-        if (agentCaps.pyatspi) {
-          const res = await agentCall("atspi_walk", { app_name: name, ...walkOpts }, 45_000);
+      }
+      const walk = async (pid) => {
+        const opts = { ...walkOpts, ...(pid ? { pid } : {}) };
+        let t = null;
+        if (allowAgent && agentCaps.pyatspi) {
+          const res = await agentCall("atspi_walk", { app_name: name, ...opts }, 45_000);
           if (res?.ok) t = res;
           else if (res?.code === "element_stale") throw Object.assign(new ExecError("root_ref element is no longer present in the accessibility tree"), { code: "element_stale" });
         }
-      }
-      if (!t) {
-        t = await run(pythonBin, ["-c", PYATSPI_WALK, name, JSON.stringify(walkOpts)], { timeoutMs: 45_000 }).then((r) =>
+        t ??= await run(pythonBin, ["-c", PYATSPI_WALK, name, JSON.stringify(opts)], { timeoutMs: 45_000 }).then((r) =>
           tryJson((r.stdout.trim().split("\n").pop() ?? ""), null));
-      }
-      if (!t) throw new ExecError("AT-SPI walk failed — is python3-pyatspi installed and the desktop running an accessibility bus (AT_SPI_BUS)?");
-      if (t.code === "element_stale") throw Object.assign(new ExecError("root_ref element is no longer present in the accessibility tree"), { code: "element_stale" });
-      if (!t.found) throw new ExecError("application not found or name is ambiguous in the AT-SPI tree — use a unique exact app_ref.name");
+        if (!t) throw new ExecError("AT-SPI walk failed — is python3-pyatspi installed and the desktop running an accessibility bus (AT_SPI_BUS)?");
+        if (t.code === "element_stale") throw Object.assign(new ExecError("root_ref element is no longer present in the accessibility tree"), { code: "element_stale" });
+        return t.found && pid ? { ...t, name, accessibility_name: t.name } : t;
+      };
+      if (name) await probeSession().catch(() => {});
+      const { surfaces, ...t } = await byAppName(name, walk, (out) => !out.found);
+      if (!t.found) throw await appNotFound();
+      await placeOnScreen(surfaces, t.elements);
       return t;
     },
     screenshot: async (args = {}) => {
@@ -1497,45 +1804,12 @@ except Exception as e:
       assertAppRootWindow(windowIndex, window_id);
       await probeSession();
       need("python3", "element resolution (AT-SPI)");
-      if (agentCaps.pyatspi) {
-        const res = await agentCall("atspi_resolve", { app_name: name, path: pathArr ?? [] }, 30_000);
-        if (res?.ok) return { found: res.found, reason: res.reason ?? null, element: res.element ?? null };
+      const resolved = await byAppName(name, (pid) => resolveAttempt(name, pid, pathArr ?? []), (out) => out.reason === "app_not_found");
+      const { surfaces, ...out } = resolved;
+      if (out.element) {
+        await placeOnScreen(surfaces, [Object.assign(out.element, { path: pathArr ?? [] })]);
+        delete out.element.path;
       }
-      const script = `import json, sys, pyatspi
-${PYATSPI_APP}
-desktop = pyatspi.Registry.getDesktop(0)
-app_name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
-target_path = json.loads(sys.argv[2])
-root = resolve_app(desktop, app_name)
-if root is None:
-    print(json.dumps({"found": False, "element": None, "reason": "app_not_found"}))
-    sys.exit(0)
-node = root
-ok = True
-for k in target_path:
-    found = None
-    try:
-        if 0 <= k < node.childCount:
-            found = node.getChildAtIndex(k)
-    except Exception:
-        found = None
-    if found is None:
-        ok = False
-        break
-    node = found
-if not ok:
-    print(json.dumps({"found": True, "element": None, "reason": "element_stale"}))
-    sys.exit(0)
-ext = None
-try: ext = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-except Exception: pass
-print(json.dumps({"found": True, "reason": None, "element": {
-    "role": node.getRoleName() or None, "label": node.name or None,
-    "position": {"x": ext.x, "y": ext.y} if ext else None,
-    "size": {"w": ext.width, "h": ext.height} if ext else None}}))`;
-      const r = await run(pythonBin, ["-c", script, name, JSON.stringify(pathArr ?? [])], { timeoutMs: 30_000 });
-      const out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
-      if (!out) throw new ExecError(`AT-SPI resolve failed: ${(r.stderr || r.stdout).slice(0, 250)}`, r);
       return out;
     },
     // Crops a backend-owned raster (the requested server-bound source if known,
@@ -1568,12 +1842,13 @@ print(json.dumps({"found": True, "reason": None, "element": {
       lastRaster = child;
       return { ...child };
     },
-    left_click: ({ target, strategy }) => { assertNum(target.x, "x"); assertNum(target.y, "y"); assertEventStrategy(strategy); return inputChain(target.x, target.y, () => clickButton(1, 1), { button: 1, clicks: 1 }); },
-    double_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(1, 2), { button: 1, clicks: 2 }),
-    triple_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(1, 3), { button: 1, clicks: 3 }),
-    right_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(3, 1), { button: 3, clicks: 1 }),
-    middle_click: ({ target }) => inputChain(target.x, target.y, () => clickButton(2, 1), { button: 2, clicks: 1 }),
+    left_click: async ({ target, strategy }) => { assertNum(target.x, "x"); assertNum(target.y, "y"); assertEventStrategy(strategy); await assertUncovered(target); return inputChain(target.x, target.y, () => clickButton(1, 1), { button: 1, clicks: 1 }); },
+    double_click: async ({ target }) => { await assertUncovered(target); return inputChain(target.x, target.y, () => clickButton(1, 2), { button: 1, clicks: 2 }); },
+    triple_click: async ({ target }) => { await assertUncovered(target); return inputChain(target.x, target.y, () => clickButton(1, 3), { button: 1, clicks: 3 }); },
+    right_click: async ({ target }) => { await assertUncovered(target); return inputChain(target.x, target.y, () => clickButton(3, 1), { button: 3, clicks: 1 }); },
+    middle_click: async ({ target }) => { await assertUncovered(target); return inputChain(target.x, target.y, () => clickButton(2, 1), { button: 2, clicks: 1 }); },
     mouse_move: async ({ target }) => {
+      await assertUncovered(target);
       const nx = Math.round(assertNum(target.x, "x"));
       const ny = Math.round(assertNum(target.y, "y"));
       await probeSession();
@@ -1589,6 +1864,8 @@ print(json.dumps({"found": True, "reason": None, "element": {
       return { action_sent: true, at: { x: nx, y: ny } };
     },
     left_click_drag: async ({ from_target: from, to }) => {
+      await assertUncovered(from);
+      await assertUncovered(to);
       requireInputOwner();
       const fromWin = await assertPointerWindowReady(from.x, from.y);
       const toWin = await assertPointerWindowReady(to.x, to.y);
@@ -1628,6 +1905,7 @@ print(json.dumps({"found": True, "reason": None, "element": {
       return { action_sent: true, from, to };
     },
     left_mouse_down: async ({ target } = {}) => {
+      await assertUncovered(target);
       requireInputOwner();
       await probeSession();
       const at = target ?? await cursorPoint();
@@ -1650,12 +1928,19 @@ print(json.dumps({"found": True, "reason": None, "element": {
       } catch (err) { await releaseMouse(); throw err; }
       return { action_sent: true };
     },
-    left_mouse_up: async () => {
+    left_mouse_up: async ({ target } = {}) => {
       if (!mouseHeld) throw Object.assign(new ExecError("no agent pointer press to release"), { code: "input_not_held" });
-      await releaseMouse();
-      return { action_sent: true };
+      if (target) await assertUncovered(target);
+      const at = target ? { x: Math.round(assertNum(target.x, "x")), y: Math.round(assertNum(target.y, "y")) } : null;
+      try { if (at) await inputMove(at.x, at.y); }
+      catch (error) {
+        error.inputMayHaveBeenSent = true;
+        throw error;
+      } finally { await releaseMouse(); }
+      return { action_sent: true, ...(at ? { at } : {}) };
     },
     scroll: async ({ target, direction = "down", amount = 3 }) => {
+      await assertUncovered(target);
       await assertPointerWindowReady(target.x, target.y);
       const nx = Math.round(assertNum(target.x, "x"));
       const ny = Math.round(assertNum(target.y, "y"));

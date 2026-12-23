@@ -1228,10 +1228,21 @@ Write-Output '{"ok": true}';`, { timeoutMs: 20_000 });
       } catch (err) { await releaseAfter(err, { buttons: ["LEFT"], keys: [] }); throw err; }
       return { action_sent: true };
     },
-    left_mouse_up: async () => {
+    left_mouse_up: async ({ target } = {}) => {
       if (!heldButtons.has("LEFT")) throw Object.assign(new ExecError("no agent pointer press to release"), { code: "input_not_held" });
-      await releaseInput({ buttons: ["LEFT"], keys: [] });
-      return { action_sent: true };
+      const at = target ? { x: Math.round(target.x), y: Math.round(target.y) } : null;
+      try {
+        if (at && useNativeAgent) {
+          emitCursor(at.x, at.y, { kind: "move", click: false });
+          await agentCall("mouse_move", at, { timeoutMs: 10_000, input: true });
+        } else if (at) {
+          await withUser32(`if (-not [User32]::SetCursorPos(${at.x}, ${at.y})) { throw 'cursor_move_failed: Windows refused the pointer move' }; Write-Output '{"ok": true}'`);
+        }
+      } catch (error) {
+        error.inputMayHaveBeenSent = true;
+        throw error;
+      } finally { await releaseInput({ buttons: ["LEFT"], keys: [] }); }
+      return { action_sent: true, ...(at ? { at } : {}) };
     },
     scroll: async ({ target, direction = "down", amount = 3 }) => {
       const notches = Math.max(1, Math.min(30, amount));

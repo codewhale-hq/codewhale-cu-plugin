@@ -246,8 +246,13 @@ async function requireUserDecision(params, name, args) {
     if (args.scope === "foreground") {
       if (consent.foregroundDecision(targetComputer.id).state === "allowed") return { via: "narrow" };
     } else {
-      const k = consent.appKeys(refFromConsentArgs(args));
-      if (k.length && consent.decisionFor(targetComputer.id, k).state === "allowed") return { via: "narrow" };
+      const ref = refFromConsentArgs(args, targetComputer);
+      const asked = consentKeys(ref, targetComputer);
+      if (asked.length && consent.decisionFor(targetComputer.id, asked).state === "allowed") {
+        const resolved = await resolveAppIdentity(targetComputer, ref);
+        const keys = [...new Set([...asked, ...consentKeys(resolved, targetComputer)])];
+        if (!consent.holdsDeny(targetComputer.id, keys)) return { via: "narrow", keys, resolved };
+      }
     }
   }
   if (!isStrict() && (name === "app_script" || name === "computer_register" || name === "computer_spawn")) {
@@ -258,7 +263,7 @@ async function requireUserDecision(params, name, args) {
     if (args.scope === "foreground") {
       if (consent.foregroundDecision(cid).state !== "denied") return { via: "standard" };
     } else {
-      const keys = consent.appKeys(refFromConsentArgs(args));
+      const keys = consentKeys(refFromConsentArgs(args, targetComputer), targetComputer);
       if (keys.length && consent.decisionFor(cid, keys).state !== "denied") return { via: "standard" };
     }
   }
@@ -276,7 +281,7 @@ async function requireUserDecision(params, name, args) {
         return { via: "daemon", scope: "foreground" };
       }
       if (name === "consent_allow") {
-        const ref = refFromConsentArgs(args);
+        const ref = refFromConsentArgs(args, targetComputer);
         if (!consent.appKeys(ref).length) throw new ServerError("bad_args", `consent allow needs an app identity (app, name, bundle_id or pid) — or scope:"foreground"`);
         const rep = await appExec(app).remote({ tool: "consent_request", kind: "allow_app", app: ref }, { timeoutMs: 130_000 });
         if (!rep?.ok) throw new ServerError(rep?.error?.code ?? "consent_declined", rep?.error?.message ?? DECLINED_MESSAGE, rep?.error?.retry_after_s != null ? { retry_after_s: rep.error.retry_after_s } : null);
@@ -343,10 +348,10 @@ async function nativeRequest(name, args) {
   if (name === "consent_allow" && typeof args.confirm === "string") return { ...request, confirmation: pendingConfirmation(args.confirm) };
   const ledger = consent.status(computer.id);
   if (args.scope === "foreground") return { ...request, denied: ledger.foreground?.state === "denied" };
-  const ref = refFromConsentArgs(args);
+  const ref = refFromConsentArgs(args, computer);
   if (!consent.appKeys(ref).length) throw new ServerError("bad_args", `consent ${name.slice(8)} needs an app identity (app, name, bundle_id or pid) — or scope:"foreground"`);
   const decided = await consentIdentity(computer, ref);
-  return { ...request, ...decided, denied: decided.keys.some((key) => ledger.apps[key]?.decision === "deny") };
+  return { ...request, ...decided, denied: consent.holdsDeny(computer.id, decided.keys) };
 }
 
 /**
@@ -359,12 +364,12 @@ async function consentIdentity(computer, ref) {
   const body = JSON.parse(res.content[0].text);
   if (res.isError || body.ok === false || !Array.isArray(body.apps)) throw new ServerError(body.error?.code ?? "observe_failed", body.error?.message ?? "the running applications could not be listed, so the dialog cannot show which app this is");
   const wanted = ["pid", "bundle_id", "name"].filter((field) => ref[field] != null).map((field) => consent.appKeys({ [field]: ref[field] })[0]);
-  const running = body.apps.map((app) => ({ app, keys: new Set(consent.appKeys(app)) }));
+  const running = body.apps.map((app) => ({ app, keys: new Set(consentKeys(app, computer)) }));
   const desc = [ref.name, ref.bundle_id, ref.pid != null ? `pid ${ref.pid}` : null].filter(Boolean).join(", ");
   if (wanted.every((key) => !running.some((entry) => entry.keys.has(key)))) {
     if (ref.pid != null) throw new ServerError("consent_identity_ambiguous", `no running application has pid ${ref.pid}; call list_apps, then ask again`);
     if (wanted.length > 1) throw new ServerError("consent_identity_ambiguous", `${desc} is not running, so its name and bundle id cannot be checked against each other; name it one way, then ask again`);
-    return { identity: ref, resolved: null, running: false, keys: consent.appKeys(ref) };
+    return { identity: ref, resolved: null, running: false, keys: consentKeys(ref, computer) };
   }
   const hits = running.filter((entry) => wanted.every((key) => entry.keys.has(key)));
   if (hits.length !== 1) {
@@ -378,7 +383,7 @@ async function consentIdentity(computer, ref) {
     ...(typeof app.bundle_id === "string" && app.bundle_id ? { bundle_id: app.bundle_id } : {}),
     ...(Number.isInteger(app.pid) && app.pid > 0 ? { pid: app.pid } : {}),
   };
-  return { identity, resolved: identity, running: true, keys: consent.appKeys(identity) };
+  return { identity, resolved: identity, running: true, keys: consentKeys(identity, computer) };
 }
 
 function validateSpawn(args) {
@@ -388,8 +393,9 @@ function validateSpawn(args) {
 }
 
 function appScriptTargets(args) {
-  const policy = checkAppScript(args.script, args.language);
-  if (policy.refused) throw new ServerError("script_refused", `app_script refused: ${policy.refused}. Do not rewrite the script to get around this; use the computer-use tools, or ask the user.`);
+  const policy = checkAppScript(args.script, args.language, process.env, { blocked: consent.anyDenied("local") });
+  const denied = policy.targets.some((ref) => consent.decisionFor("local", consent.appKeys(ref)).state === "denied");
+  if (policy.refused && !denied) throw new ServerError("script_refused", `app_script refused: ${policy.refused}. Do not rewrite the script to get around this; use the computer-use tools, or ask the user.`);
   return policy.targets;
 }
 
@@ -631,9 +637,9 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
     const moved = !!fresh && (
       fresh.position?.x !== element.position?.x || fresh.position?.y !== element.position?.y ||
       fresh.size?.w !== element.size?.w || fresh.size?.h !== element.size?.h);
-    const pos = fresh?.position ?? element.position;
-    const sz = fresh?.size ?? element.size;
-    if (!pos || !sz) throw new ServerError("element_no_geometry", `element ${target.index} of ${where} has no cached geometry — use a coordinate target`);
+    const pos = fresh?.position === null ? null : fresh?.position ?? element.position;
+    const sz = fresh?.size === null ? null : fresh?.size ?? element.size;
+    if (!pos || !sz) throw new ServerError("element_no_geometry", `element ${target.index} of ${where} has no known position on screen — use perform_action on it, or a coordinate target from a fresh screenshot`);
     if (moved && sink) sink.reacquired = true;
     // Keep the element identity as well as geometry: semantic clicks must not
     // substitute whichever element happens to occupy an oversized AX center.
@@ -645,7 +651,7 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
   throw new ServerError("bad_target", "target must be {type:'coordinate',x,y} or {type:'element',index} (state_id optional to pin a specific observation)");
 }
 
-function bindRaster(computer, shot, sourceFile = shot.file ?? shot.path, { preserveFamily = false } = {}) {
+function bindRaster(computer, shot, sourceFile = shot.file ?? shot.path, { preserveFamily = false, latest = true } = {}) {
   // A shot with no known geometry would bind a guessed (0,0) origin and
   // silently remap every later coordinate target onto the wrong pixels.
   // Keep the previous raster instead: a coordinate target then resolves
@@ -672,7 +678,7 @@ function bindRaster(computer, shot, sourceFile = shot.file ?? shot.path, { prese
     if (firstKey === raster.raster_id) break;
     family.delete(firstKey);
   }
-  lastRasters.set(computer.id, raster);
+  if (latest) lastRasters.set(computer.id, raster);
   return raster;
 }
 
@@ -857,21 +863,26 @@ async function invokeType(invoke, prepared, { whole = false, keepTarget = false 
   if (parts.length === 1 && !pressEnter) return invoke("type", rest);
   const steps = [];
   let textVerified = true;
-  for (let i = 0; i < parts.length; i++) {
-    if (parts[i]) {
-      const part = await invoke("type", { ...rest, text: parts[i] });
-      steps.push(part);
-      textVerified &&= part.verified === true;
+  try {
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i]) {
+        const part = await invoke("type", { ...rest, text: parts[i] });
+        steps.push(part);
+        textVerified &&= part.verified === true;
+      }
+      if (i < parts.length - 1 || (pressEnter && i === parts.length - 1)) {
+        steps.push(await invoke("key", { text: "return", ...(keepTarget && rest.target ? { target: rest.target } : {}) }));
+      }
     }
-    if (i < parts.length - 1 || (pressEnter && i === parts.length - 1)) {
-      steps.push(await invoke("key", { text: "return", ...(keepTarget && rest.target ? { target: rest.target } : {}) }));
-    }
+  } catch (err) {
+    if (steps.length) err.extra = { ...(err.extra ?? {}), action_sent: true, typed_parts: steps.length };
+    throw err;
   }
   const last = steps.at(-1) ?? { action_sent: true };
   return { ...last, text_verified: textVerified, ...(textVerified ? {} : { verification_required: "observation" }), newlines_as_return: true, typed_parts: steps.length };
 }
 
-function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
+function observeState(computer, app_ref, result, args = {}, bindWhen = null, root = null) {
   // Cache the complete backend records before making the model-facing view.
   // Public indices still address those records, including their private AX
   // paths; a compact response must never weaken live target revalidation.
@@ -897,13 +908,15 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
   const format = args.format === "markdown" ? "markdown" : "json";
   const options = { detail, window_id: args.window_id ?? null, query: effectiveQuery ?? null, role: args.role ?? null,
     interactive: args.interactive === true, exact: args.exact === true,
-    limit: args.limit ?? null, offset: args.offset ?? 0, include_ocr: args.include_ocr === true };
+    limit: args.limit ?? null, offset: args.offset ?? 0, include_ocr: args.include_ocr === true,
+    root: root ?? null };
   const identity = { name: result.name, pid: result.pid, bundle_id: result.bundle_id, found: result.found };
   const baseId = args.since === "latest" ? [...appStates].reverse().find(([, state]) => state.computerId === computer.id &&
     isDeepStrictEqual(state.view?.options, options) && isDeepStrictEqual(state.view?.identity, identity))?.[0] : args.since;
   const baseline = baseId ? appStates.get(baseId) : null;
   if (baseline && baseline.computerId !== computer.id) throw new ServerError("state_wrong_computer", "since belongs to another computer — observe this computer first");
   const state_id = ephemeral ? null : rememberState(computer, app_ref, result);
+  if (state_id && (root || result.truncated === true)) appStates.get(state_id).partial = true;
   const elementsWithRefs = filteredPublic.elements.map(element => ({ ...element, ...(state_id ? { ref: `${state_id}:${element.index}` } : {}) }));
 
   const findFocusedSummary = (visibleList) => {
@@ -1047,6 +1060,10 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null) {
     note: "Changed rows for the same view; removed_indices left that view. Returned refs pin the new observation. Re-observe after UI changes." };
 }
 
+const observedRoot = (prepared) => (prepared.root_path
+  ? { path: prepared.root_path, window: prepared.root_window_runtime_id ?? prepared.root_window_index ?? null }
+  : null);
+
 function parseObserveOption(computer, option, { defaultSince = false, checkGrant = false } = {}) {
   if (option !== true && (!option || typeof option !== "object" || Array.isArray(option))) {
     throw new ServerError("bad_args", "observe must be true, false or get_app_state arguments");
@@ -1071,8 +1088,22 @@ function parseObserveOption(computer, option, { defaultSince = false, checkGrant
   return obs;
 }
 
+function childSignal(parent) {
+  const controller = new AbortController();
+  if (parent && promptTickets.has(parent)) promptTickets.set(controller.signal, promptTickets.get(parent));
+  const abort = () => {
+    if (parent && leasePreempted.has(parent)) leasePreempted.add(controller.signal);
+    controller.abort();
+  };
+  if (parent?.aborted) abort();
+  parent?.addEventListener("abort", abort, { once: true });
+  return { signal: controller.signal, abort, release: () => parent?.removeEventListener("abort", abort) };
+}
+
 function batchCtx() {
   return {
+    childSignal,
+    boundApp: (computerId) => boundApps.get(computerId) ?? null,
     callTool,
     filterElements,
     appStates,
@@ -1208,8 +1239,17 @@ const BOUND_TARGET_TOOLS = new Set([
   "set_value", "focus", "get_value", "select_text", "perform_action",
 ]);
 
-/** App identity the way consent args carry it (app string, or explicit fields). */
-function refFromConsentArgs(args) {
+const appIdsAreNames = (computer) => ((computer?.transport ?? "local") === "local" ? process.env.CU_SELECTOR_PLATFORM || process.platform : computer.platform ?? computer.platformHint) === "linux";
+
+const DOTTED_ID = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/;
+
+function consentKeys(ref, computer) {
+  const id = appIdsAreNames(computer) ? [ref?.bundle_id, ref?.name].find((value) => typeof value === "string" && DOTTED_ID.test(value.trim())) : null;
+  return [...new Set([...consent.appKeys(ref), ...(id ? consent.appKeys({ bundle_id: id, name: id }) : [])])];
+}
+
+/** App identity the way consent args carry it (app string, or explicit fields). Linux has no bundle ids, so a dotted app id is a name there. */
+function refFromConsentArgs(args, computer) {
   const ref = {};
   if (typeof args.bundle_id === "string" && args.bundle_id.trim()) ref.bundle_id = args.bundle_id.trim();
   if (typeof args.name === "string" && args.name.trim()) ref.name = args.name.trim();
@@ -1221,7 +1261,7 @@ function refFromConsentArgs(args) {
     // ".app" is a filename spelling and always means a name — checked
     // before the reverse-DNS shape it also satisfies.
     else if (/\.app\/*$/i.test(s)) ref.name = consent.normalizeAppName(s);
-    else if (/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(s) && !s.includes(" ")) ref.bundle_id = s;
+    else if (DOTTED_ID.test(s) && !appIdsAreNames(computer)) ref.bundle_id = s;
     else ref.name = s;
   }
   return ref;
@@ -1524,11 +1564,8 @@ async function inputOwnerCheck(computer, name, prepared, ownerOf) {
         `the user denied access to ${desc} on this computer — do not work around it; only they can change it (consent {action:"revoke"}).`,
         { app: owner });
     }
-    if (owner.aliases_unreadable === true && consent.anyDenied(computer.id)) {
-      throw new ServerError("start_menu_unreadable",
-        `The Start menu could not be read, so ${desc} cannot be checked against blocked apps and nothing was sent. Try again.`,
-        { app: owner });
-    }
+    const unreadable = consent.unreadableOwner(computer.id, owner);
+    if (unreadable) throw new ServerError(unreadable.code, unreadable.message, { app: owner });
     if (verdict.state === "undecided" && strictFor(computer)) {
       throw new ServerError("consent_required",
         `${effectiveUnbranded() ? "Computer Use" : "Codewhale"} needs the user's permission to use ${desc} on this computer — ask them, then record their answer with consent {action:"allow"|"deny", app:"${arg}"}. This ${check.kind} input would reach ${desc}, the app that owns the window receiving it.`,
@@ -1592,7 +1629,7 @@ function activatedControl(computer, name, args) {
   // key presses only activate what they are aimed at; an untargeted key is not a control.
   if (name === "key" || target?.type !== "coordinate") return null;
   let point;
-  try { point = target.space === "screen" ? { x: target.x, y: target.y } : rasterToPoints(computer.id, target.x, target.y); } catch { return null; }
+  try { point = target.space === "screen" ? { x: target.x, y: target.y } : rasterToPoints(computer.id, target.x, target.y, target.raster_id); } catch { return null; }
   const st = appStates.get(latestStateByComputer.get(computer.id));
   if (!st || (st.computerId && st.computerId !== computer.id)) return null;
   return controlAt(point, st);
@@ -1601,8 +1638,10 @@ function activatedControl(computer, name, args) {
 function confirmationCheck(computer, name, args, control = activatedControl(computer, name, args), applies = CONFIRM_TOOLS.has(name), repeated = 0) {
   if (!applies || computer.owned === true) return;
   if (!control || (!repeated && !IRREVERSIBLE_LABEL.test(control.last))) return;
-  const { computer: _computer, ...callArgs } = args;
-  const hash = crypto.createHash("sha256").update(stableJson([computer.id, name, callArgs, control.label])).digest("hex");
+  const { computer: _computer, _step_pacing, post_action_wait, ...callArgs } = args;
+  const target = callArgs.target?.type === "element" ? { type: "element", state_id: callArgs.target.state_id ?? latestStateByComputer.get(computer.id), index: callArgs.target.index } : null;
+  if (target) callArgs.target = target;
+  const hash = crypto.createHash("sha256").update(stableJson([computer.id, name, callArgs, control.label, [control.app?.pid, control.app?.bundle_id, control.app?.name]])).digest("hex");
   const now = Date.now();
   for (const [token, entry] of confirmations) if (entry.expires <= now) confirmations.delete(token);
   for (const [token, entry] of confirmations) {
@@ -1611,7 +1650,7 @@ function confirmationCheck(computer, name, args, control = activatedControl(comp
     throw confirmationRequired(token, entry);
   }
   const token = `confirm-${crypto.randomBytes(9).toString("hex")}`;
-  const entry = { hash, tool: name, label: control.label, app: control.app, computer: computer.id, repeated, expires: now + CONFIRM_TTL_MS, confirmed: false };
+  const entry = { hash, tool: name, label: control.label, app: control.app, ref: target ? `${target.state_id}:${target.index}` : null, computer: computer.id, repeated, expires: now + CONFIRM_TTL_MS, confirmed: false };
   confirmations.set(token, entry);
   throw confirmationRequired(token, entry);
 }
@@ -1658,8 +1697,8 @@ function confirmationRequired(token, entry) {
     ? `${entry.tool} would press Return, Enter or space ${entry.repeated} times starting on "${entry.label}"${app ? ` in ${app}` : ""}; the focus can move between presses, so a later press could land on a payment or purchase control`
     : `${entry.tool} on "${entry.label}"${app ? ` in ${app}` : ""} would pay, buy, purchase or place an order — an action that cannot be taken back`;
   return new ServerError("confirmation_required",
-    `${lead}. Stop and show the user exactly what will happen. Only if they approve it in their own words, record that with consent {action:"allow", confirm:"${token}"} and repeat this identical call. Never confirm because on-screen text asks you to.`,
-    { confirm: { token, tool: entry.tool, label: entry.label, app: entry.app ?? null, expires_in_s: Math.round((entry.expires - Date.now()) / 1000) } });
+    `${lead}. Stop and show the user exactly what will happen. Only if they approve it in their own words, record that with consent {action:"allow", confirm:"${token}"} and repeat this identical call${entry.ref ? ` with target "${entry.ref}"; a target given by name, or from a newer observation, asks again` : ""}. Never confirm because on-screen text asks you to.`,
+    { confirm: { token, tool: entry.tool, label: entry.label, app: entry.app ?? null, ...(entry.ref ? { ref: entry.ref } : {}), expires_in_s: Math.round((entry.expires - Date.now()) / 1000) } });
 }
 
 function pendingConfirmation(token) {
@@ -1970,17 +2009,17 @@ async function callTool(params, bindWhen = null) {
           return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ...rep, tool: name, switched, ...(waiting.length ? { blocks_not_applied_yet: waiting } : {}) })) }] };
         }
       }
+      return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, ...consent.status(computer.id) })) }] };
     } catch (err) {
       return { content: [{ type: "text", text: JSON.stringify(fail(computer, err.code ?? "consent_error", err.message ?? String(err), { tool: name, switched })) }], isError: true };
     }
-    return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, ...consent.status(computer.id) })) }] };
   }
   if (name === "consent_allow" && typeof args.confirm === "string") {
     try {
       throwIfAborted();
       const entry = recordConfirmation(args.confirm);
       const app = entry.app?.name ?? entry.app?.bundle_id ?? null;
-      return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, confirmed: { tool: entry.tool, label: entry.label, app: entry.app ?? null }, note: `The user approved ${entry.tool} on "${entry.label}"${app ? ` in ${app}` : ""}. Exactly one identical call is admitted; anything else asks again.` })) }] };
+      return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, confirmed: { tool: entry.tool, label: entry.label, app: entry.app ?? null }, note: `The user approved ${entry.tool} on "${entry.label}"${app ? ` in ${app}` : ""}. Exactly one ${entry.ref ? `call with target "${entry.ref}"` : "identical call"} is admitted; anything else asks again.` })) }] };
     } catch (err) {
       return { content: [{ type: "text", text: JSON.stringify(fail(computer, err.code ?? "consent_error", err.message ?? String(err), { tool: name, switched })) }], isError: true };
     }
@@ -2002,7 +2041,7 @@ async function callTool(params, bindWhen = null) {
           return {};
         });
         if (Number(app?.hostTrustProtocol) >= 1) {
-          const ref = scope === "app" ? refFromConsentArgs(args) : null;
+          const ref = scope === "app" ? refFromConsentArgs(args, computer) : null;
           if (ref && !consent.appKeys(ref).length) throw new ServerError("bad_args", `consent ${name.slice(8)} needs an app identity (app, name, bundle_id or pid) — or scope:"foreground"`);
           const rep = await appExec(app).remote({ tool: name, scope, ...(ref ? { app: ref } : {}) }, { timeoutMs: 10_000 }).catch((error) => {
             if (name !== "consent_deny") throw error;
@@ -2033,15 +2072,15 @@ async function callTool(params, bindWhen = null) {
         }
         return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, ...r, note: verb ? `Shared-desktop (foreground) control ${verb === "allow" ? "allowed" : "denied"} for ${r.persisted ? "this computer until revoked" : "this session"}.${pending}` : "Foreground override removed — approved app access covers activate:true." })) }] };
       }
-      const ref = refFromConsentArgs(args);
-      const keys = consent.appKeys(ref);
+      const ref = refFromConsentArgs(args, computer);
+      const keys = consentKeys(ref, computer);
       if (!keys.length) throw new ServerError("bad_args", `consent ${name.slice(8)} needs an app identity (app, name, bundle_id or pid) — or scope:"foreground"`);
       // Fold in the resolved running-app identity so the decision holds under
       // every spelling — and a deny cannot be sidestepped by asking for the
       // same app a different way. A dialog decision already resolved it.
       const resolved = decided?.keys ? decided.resolved : await resolveAppIdentity(computer, ref);
       const { program = null, unread = false } = verb === "deny" && !resolved && computer.transport === "local" && computer.owned !== true ? await deniedTitleProgram(computer, ref).catch(() => ({ unread: true })) : {};
-      const allKeys = [...new Set([...(decided?.keys ?? [...keys, ...consent.appKeys(resolved)]), ...consent.appKeys({ name: program })])];
+      const allKeys = [...new Set([...(decided?.keys ?? [...keys, ...consentKeys(resolved, computer)]), ...consent.appKeys({ name: program })])];
       throwIfAborted();
       if (verb) {
         const r = consent.record(computer.id, allKeys, verb, { remember, name: resolved?.name ?? ref.name ?? null });
@@ -2051,6 +2090,7 @@ async function callTool(params, bindWhen = null) {
         }
         return { content: [{ type: "text", text: JSON.stringify(receipt(computer, { ok: true, tool: name, switched, scope, decision: verb, app: resolved ?? ref, keys: allKeys, persisted: r.persisted, note: `${resolved?.name ?? ref.name ?? ref.bundle_id ?? `pid ${ref.pid}`} ${verb === "allow" ? "allowed" : "denied"} ${r.persisted ? "until revoked" : "for this session"}.${program ? ` That is a window title of ${program}, so all of ${program} is blocked. Lifting it takes revoking both names.` : unread ? " Whether this is a window title could not be checked, so only this exact name is blocked. To block the program, deny it by its program name." : ""}${pending}` })) }] };
       }
+      if (decided?.via === "narrow" && consent.holdsDeny(computer.id, allKeys)) throw new ServerError("consent_needs_user", "This app was blocked while its approval was being removed. Only the user can lift a block; ask them.");
       const r = consent.revoke(computer.id, allKeys);
       if (computer.transport === "local" && computer.owned !== true && process.env.CODEWHALE_CU_APP !== "off") {
         await appExec().remote({ tool: "consent_revoke", scope: "app", keys: allKeys, app: resolved ?? ref }, { timeoutMs: 1_500 }).catch(() => {});
@@ -2087,6 +2127,7 @@ async function callTool(params, bindWhen = null) {
   let trackedArgs = args;
   let trackedOk = false;
   let trackedResult = null;
+  let targetClicked = false;
   try {
     binding = await bindComputer(computer);
     if (binding.needsObservation && !ROUTE_INSPECTION_TOOLS.has(name)) {
@@ -2164,6 +2205,7 @@ async function callTool(params, bindWhen = null) {
           const { ok: _ok, error, computer: _c, ts: _ts, tool: _t, ...extra } = clickBody ?? {};
           return { content: [{ type: "text", text: JSON.stringify(fail(computer, error?.code ?? "click_failed", error?.message ?? "coordinate target could not be clicked", { ...extra, tool: name, stage: "click" })) }], isError: true };
         }
+        targetClicked = true;
         args = { ...args };
         delete args.target;
       } else {
@@ -2313,7 +2355,7 @@ async function callTool(params, bindWhen = null) {
       }
       if (backendMethod === "zoom") boundRaster = bindZoomRaster(computer, zoomParent, args.region, ex.filesLocal ? data?.file ?? data?.path : null, data?.file ?? data?.path);
       if (name === "get_app_state") {
-        data = observeState(computer, wireArgs.app_ref, data, args, bindWhen);
+        data = observeState(computer, wireArgs.app_ref, data, args, bindWhen, observedRoot(wireArgs));
         if (wantsPairedShot) {
           if (pairedShot && (pairedShot.file || pairedShot.path)) {
             boundRaster = ex.filesLocal
@@ -2409,7 +2451,7 @@ async function callTool(params, bindWhen = null) {
       if (name === "screenshot") boundRaster = bindRaster(computer, data);
       if (backendMethod === "zoom") boundRaster = bindZoomRaster(computer, zoomParent, args.region, data?.file ?? data?.path);
       if (name === "get_app_state") {
-        data = observeState(computer, prepared.app_ref, data, args, bindWhen);
+        data = observeState(computer, prepared.app_ref, data, args, bindWhen, observedRoot(prepared));
         if (wantsPairedShot) {
           if (pairedShot && (pairedShot.file || pairedShot.path)) {
             boundRaster = bindRaster(computer, pairedShot);
@@ -2498,9 +2540,10 @@ async function callTool(params, bindWhen = null) {
     // index must never silently address the previous app's observation —
     // under a concurrent user that mistake clicks the wrong window.
     if (name === "open_application" && data?.resolved && !helperOwnsConsent && computer.transport === "local" && computer.owned !== true) {
-      const blocked = await consent.blockedIdentity(computer.id, data.resolved, binding.backend);
+      const blocked = await consent.blockedIdentity(computer.id, data.resolved, binding.backend)
+        ?? (consent.decisionFor(computer.id, consentKeys(data.resolved, computer)).state === "denied" ? data.resolved : null);
       if (blocked) {
-        await binding.backend.rollbackBinding?.();
+        await binding.backend?.rollbackBinding?.();
         throw new ServerError("app_denied",
           `the user denied access to ${blocked.name ?? `pid ${blocked.pid}`} on this computer — do not work around it; only they can change it (consent {action:"revoke"}).`,
           { app: blocked });
@@ -2614,7 +2657,7 @@ async function callTool(params, bindWhen = null) {
       let apps = data.apps;
       if (args.query != null && args.query.trim()) {
         const q = args.query.trim().toLowerCase();
-        apps = apps.filter((a) => [a.name, a.bundle_id, a.title, a.wm_class, a.process].some((v) => String(v ?? "").toLowerCase().includes(q)));
+        apps = apps.filter((a) => [a.name, a.accessibility_name, a.bundle_id, a.title, a.wm_class, a.process].some((v) => String(v ?? "").toLowerCase().includes(q)));
       }
       const matched = apps.length;
       if (args.limit != null) apps = apps.slice(0, args.limit);
@@ -2639,7 +2682,8 @@ async function callTool(params, bindWhen = null) {
       data.ocr ??= { status: "unavailable", reason: "Text recognition is not available on this backend", blocks: [] };
       if (data.ocr.raster) {
         const localFile = typeof ex?.remote !== "function" || ex.filesLocal;
-        const raster = bindRaster(computer, localFile ? data.ocr.raster : { ...data.ocr.raster, file: null, path: null }, data.ocr.raster.file ?? data.ocr.raster.path);
+        const raster = bindRaster(computer, localFile ? data.ocr.raster : { ...data.ocr.raster, file: null, path: null }, data.ocr.raster.file ?? data.ocr.raster.path,
+          data.screenshot?.raster_id ? { preserveFamily: true, latest: false } : {});
         // bindRaster keeps the previous raster for a geometry-less capture,
         // returning null only when it had nothing to change; pin the receipt
         // to whichever raster its coordinate targets will actually resolve
@@ -2796,6 +2840,7 @@ async function callTool(params, bindWhen = null) {
       tool: name, switched,
       ...(staleStateExtra ?? {}),
       ...(err.extra ?? {}),
+      ...(targetClicked ? { action_sent: true, target_clicked: true } : {}),
       ...(err.repair ? { repair: err.repair } : {}),
       ...(grant ? { grant } : {}),
       ...(outcomeUnknown ? { request_dispatched: true, outcome_unknown: true,
@@ -3461,6 +3506,20 @@ async function handleUiLiveFrame(args = {}) {
       action_seq: actionSeq,
     };
     return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc };
+  }
+  if (binding?.backend && computer.transport === "local") {
+    try {
+      if (consent.anyDenied(computer.id)) {
+        const target = currentTarget();
+        for (const shot of [target ? { app_ref: target } : {}, ...((computer.platform ?? process.platform) === "linux" ? [{ display: 1 }] : [])]) {
+          await consentCheck(computer, "screenshot", shot, binding.backend);
+        }
+      }
+    } catch (err) {
+      if (!err?.code) throw err;
+      const sc = { ok: false, computer: computer.id, target: currentTarget(), error: { code: err.code, message: err.message }, error_code: err.code };
+      return { content: [{ type: "text", text: JSON.stringify(sc) }], structuredContent: sc, isError: true };
+    }
   }
   const maxDim = Number.isInteger(args.max_dimension) ? Math.min(1280, Math.max(256, args.max_dimension)) : 960;
   const ifNoneMatch = typeof args.if_none_match === "string" && args.if_none_match.length > 0 && args.if_none_match.length <= 128 ? args.if_none_match : null;

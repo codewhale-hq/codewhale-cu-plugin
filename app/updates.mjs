@@ -108,6 +108,11 @@ export async function prepareUpdate(update) {
   } catch(error) { fs.rmSync(stage,{recursive:true,force:true}); throw error; }
 }
 
+export function removeStagedRelease(bundle) {
+  const stage=path.dirname(path.resolve(bundle));
+  if(path.basename(stage).startsWith("codewhale-cu-release-") && path.dirname(stage)===path.resolve(os.tmpdir())) fs.rmSync(stage,{recursive:true,force:true});
+}
+
 export async function restartWithUpdate(prepared,destination) {
   assertStandaloneMacBundle(destination);
   const logDir=path.join(os.homedir(),"Library","Logs",APP_NAME); fs.mkdirSync(logDir,{recursive:true});
@@ -138,6 +143,7 @@ if(process.argv[1]===fileURLToPath(import.meta.url)&&process.argv[2]==="--apply"
     console.error(error.message); process.exitCode=1;
     result={ok:false,message:`The update could not be completed: ${String(error.message).slice(0,600)} Computer sessions remain stopped.`};
   } finally {
+    try { removeStagedRelease(source); } catch(error) { console.error(`The downloaded update could not be removed: ${error.message}`); }
     // The apply process outlives the menu app. Carry its result into the next
     // launch so a failed install is visible without hunting for update.log.
     try {

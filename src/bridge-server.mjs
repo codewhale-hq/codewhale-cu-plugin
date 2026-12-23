@@ -393,14 +393,13 @@ export function createBridgeServer({
       lease.controller.abort();
     }
     await closeAllSessions().catch(() => {});
-    const current = consent.status("local");
-    const appKeys = Object.keys(current.apps ?? {});
-    if (appKeys.length) consent.revoke("local", appKeys);
-    consent.revokeForeground("local");
-    await setControlMode("ready").catch(() => {});
-    const next = snapshot();
-    onStateChange(next);
-    return next;
+    try {
+      consent.revokeAllows("local");
+    } finally {
+      await setControlMode("ready").catch(() => {});
+      onStateChange(snapshot());
+    }
+    return snapshot();
   }
 
   function respondConsent(id, allow) {

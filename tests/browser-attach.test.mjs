@@ -18,6 +18,7 @@ after(() => fs.rmSync(dir, { recursive: true, force: true }));
 function fakeBridge(sock, { tabs = [] } = {}) {
   const calls = [];
   const targets = [...tabs];
+  const attached = new Set();
   let client = null;
   let n = 0;
   const server = net.createServer((s) => {
@@ -37,9 +38,11 @@ function fakeBridge(sock, { tabs = [] } = {}) {
           case "Browser.getVersion": reply({ product: "Chrome/150.0.7871.100" }); break;
           case "Target.getTargets": reply({ targetInfos: targets.map((t) => ({ ...t, type: "page" })) }); break;
           case "Target.createTarget": { const t = { targetId: `agent-${++n}`, url: "about:blank", title: "" }; targets.push(t); reply({ targetId: t.targetId }); break; }
-          case "Target.attachToTarget": reply({ sessionId: `s-${msg.params.targetId}` }); break;
+          case "Target.attachToTarget": if (!targets.some((x) => x.targetId === msg.params.targetId)) { send({ id: msg.id, error: { code: -32602, message: "No target with given id found" } }); break; } attached.add(`s-${msg.params.targetId}`); reply({ sessionId: `s-${msg.params.targetId}` }); break;
+          case "Target.detachFromTarget": attached.delete(msg.params.sessionId); reply({}); break;
           case "Target.getTargetInfo": { const t = targets.find((x) => x.targetId === msg.params.targetId); reply({ targetInfo: { ...t, type: "page" } }); break; }
           case "Page.navigate": {
+            if (!attached.has(msg.sessionId)) { send({ id: msg.id, error: { code: -32001, message: "Session with given id not found." } }); break; }
             const t = targets.find((x) => `s-${x.targetId}` === msg.sessionId);
             t.url = msg.params.url; t.title = "Example";
             reply({ frameId: "f" });
@@ -118,4 +121,17 @@ test("attach: a second controller gets browser_busy; a missing bridge gets brows
   const missing = createBrowser({ attach: path.join(dir, "nope.sock"), recordingsDir: () => dir });
   await assert.rejects(missing.start({}), (e) => e.code === "browser_unavailable");
   await assert.rejects(createBrowser({ recordingsDir: () => dir, attach: null }).start({ tab: "x" }), (e) => e.code === "bad_args");
+});
+
+test("attach: asking for a tab that is gone keeps the current one", UNIX_SOCKETS, async (t) => {
+  const sock = path.join(dir, "gone.sock");
+  const bridge = await fakeBridge(sock, { tabs: [{ targetId: "human-1", url: "https://news.example/", title: "News" }] });
+  t.after(() => bridge.server.close());
+  const browser = createBrowser({ attach: sock, recordingsDir: () => dir });
+  await browser.start({ url: "https://example.com/" });
+  await assert.rejects(browser.start({ tab: "closed-tab" }));
+  const after = await browser.navigate({ url: "https://example.org/" });
+  assert.equal(after.verified, true, JSON.stringify(after));
+  assert.equal(after.url, "https://example.org/");
+  await browser.stop();
 });

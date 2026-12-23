@@ -29,6 +29,38 @@ macOS, checked with a simulated Mac app and a test build of the real Mac app on 
 - **`consent` status** lists blocks the Computer Use app may not have yet as `blocks_not_applied_yet`.
 - One gap remains for blocks remembered from an earlier session. See [limitations](docs/LIMITATIONS.md).
 
+Linux, checked on X11 with Chromium and GNOME Calculator (GTK 4.8 and 4.18):
+
+- **Any app name from `list_apps` works on Linux:** `get_app_state`, clicks by name and element actions accept the window name and the process name as well as the accessibility name. `list_apps` shows the accessibility name when it differs, and an unknown name is answered with the names that work. A name shared by several processes is still refused. ([#29](https://github.com/codewhale-hq/codewhale-cu-plugin/issues/29))
+- **Clicks by name land on the right control in GTK 4 apps:** GTK 4 does not report where its controls are on the screen, so every click went to the same wrong place and was reported as done. The position is now worked out from the app's window. Where that is not possible, such as inside a pop-up menu or on Wayland, the click is refused with `element_no_geometry`, and `perform_action` still works. ([#30](https://github.com/codewhale-hq/codewhale-cu-plugin/issues/30))
+- **Clicks stay in the chosen app on Linux (X11):** A click on a control that another app's window covers went to that other app. It is now refused with `point_covered`.
+- **App blocks on Linux cover every name of an app:** An app blocked under one of its names could still be read or captured under another. While an app is blocked, an app whose names cannot be read is refused.
+- **Removing an approval never lifts a block (all platforms).** Removing an app's approval under one name could also delete a block saved under its other name, without asking you. It now asks whenever a block would be deleted. Opening an app by an approved name no longer overrides a newer block saved under its other name.
+- **App ids with dots on Linux** (`org.gnome.Nautilus`) are kept whole instead of being shortened to `org`, and approving or blocking one by that name works.
+
+All platforms:
+
+- **A blocked app stays out of scripts and the live view:** While an app is blocked, `app_script` runs only when every app the script reaches can be read from its text, and the live view no longer shows a blocked app.
+- **Blocks are not lost:** Two sessions saving blocks at the same moment could overwrite each other. Ending all access from an app that embeds Computer Use also deleted the blocks. If the list of blocked apps is damaged, work now stops with `consent_unreadable` instead of going on as if nothing were blocked.
+- **Purchase confirmation covers older screenshots and batches:** A click on "Buy now" using an earlier screenshot was not asked about after a newer capture. A purchase named in `run_actions` or `run_script` kept asking again after you approved it; the request for approval now names the exact control to press afterwards.
+- **A list that changed never moves a click to another row:** `run_actions` and `run_script` could press the remaining "Delete" button after the chosen row had gone. They now stop with `element_stale` unless only one control has that name.
+- **Results no longer hide input that was sent:** This covers scripts that time out or do not wait for a click, batches that are paused, and typing that stops part way.
+- **Scripts keep apps apart:** A `cu.app(...)` handle no longer types into another app opened later in the script (`handle_not_bound`).
+- **Reading:** Batch checks see control descriptions and controls beyond the first page. `since: "latest"` no longer compares part of a window with the whole. Asking for OCR with a screenshot keeps the screenshot's coordinates.
+- **Text in other scripts is not garbled** when a long reply arrives in pieces.
+- **`browser`:** A page that times out while loading no longer crashes the server, a cancelled start can be repeated, and asking for a tab that has closed keeps the current one.
+- **After an hour without use,** a session asks for its app to be opened again; before, it could not be used any more.
+- **Drags end where they were told to on Windows and Linux:** `pointer up` with a position released the button at the old position.
+
+More on macOS:
+
+- **Shortcuts work with every keyboard layout:** `cmd+a`, `cmd+z` and others pressed the key in the US position, which on a French keyboard is Command-Q. The key is now looked up in the current layout.
+- **Recordings are kept and have their full length:** A recording that ended early, for example when a display was unplugged, was deleted. It is now kept and marked `interrupted`. A recording of a still screen no longer ends at the last change. A recording of a region uses the display that region is on.
+- **A click whose answer was lost is not repeated.** It is reported as possibly sent.
+- **A click based on a picture of another app is refused** (`raster_wrong_app`) instead of landing in the app that is open.
+- **The clipboard keeps accents and other scripts** in every language setting, and a clipboard that cannot be read or written is reported.
+- **Updates no longer leave their download behind** in the temporary folder.
+
 ## 0.17.6 — 2026-12-21
 
 - **macOS `browser` launch handoff (`src/browser-cdp.mjs`):** Treat a clean exit (`code 0`, no signal) from macOS `open -g -n -a ...` as a LaunchServices handoff rather than an immediate browser crash while continuing to fail fast on non-zero exits, signals, or spawn errors, so `browser { action: "start" }` connects on the first call once Chromium writes `DevToolsActivePort`.

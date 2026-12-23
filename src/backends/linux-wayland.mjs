@@ -358,10 +358,10 @@ export function createWayland({ run, need, tools, keyName, fs, inputClient }) {
         .sort((a, b) => Number(b.focused) - Number(a.focused));
     },
     /** Geometry of an app's visible window and the other apps' floating windows overlapping it. */
-    async appFrame(name, sameName) {
-      const ws = await compositorWindows();
+    async appFrame(name, windowsNamed) {
+      const ws = (await compositorWindows())?.map((w) => ({ ...w, comm: procComm(fs, w.pid) }));
       if (!ws) throw Object.assign(new ExecError("this compositor does not report window geometry; capture the whole display"), { code: "no_window_manager" });
-      const owned = ws.filter((w) => sameName(w.name, name) || sameName(procComm(fs, w.pid), name));
+      const owned = await windowsNamed(ws);
       if (!owned.length) throw Object.assign(new ExecError(`no window belongs to "${name}" — call list_apps and check the name`), { code: "app_not_found" });
       const win = owned.find((w) => w.visible && w.focused) ?? owned.find((w) => w.visible);
       if (!win) throw Object.assign(new ExecError(`"${name}" has no visible window to capture`), { code: "no_window" });

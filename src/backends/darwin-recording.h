@@ -20,10 +20,17 @@ static BOOL cuRecordingOwnerClosed(void) {
 @property AVAssetWriterInput *input;
 @property NSError *failure;
 @property BOOL started;
+@property BOOL ended;
+@property CMTime last;
 @end
+static void cuFinishRecording(CURecorder *rec, CMTime end) {
+  if(CMTIME_IS_VALID(rec.last) && CMTimeCompare(end,rec.last)<0) end=rec.last;
+  [rec.writer endSessionAtSourceTime:end];
+  [rec.input markAsFinished];
+}
 @implementation CURecorder
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-  self.failure=error; cuStopRecording=1;
+  self.failure=error; self.ended=YES; cuStopRecording=1;
 }
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
   if(type!=SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
@@ -34,9 +41,9 @@ static BOOL cuRecordingOwnerClosed(void) {
     [self.writer startSessionAtSourceTime:CMSampleBufferGetPresentationTimeStamp(sample)];
     self.started=YES;
   }
-  if(self.input.readyForMoreMediaData && ![self.input appendSampleBuffer:sample]) {
-    self.failure=self.writer.error; cuStopRecording=1;
-  }
+  if(!self.input.readyForMoreMediaData) return;
+  if([self.input appendSampleBuffer:sample]) self.last=CMSampleBufferGetPresentationTimeStamp(sample);
+  else { self.failure=self.writer.error; cuStopRecording=1; }
 }
 @end
 
@@ -167,14 +174,18 @@ static id cuRecord(NSDictionary *args) {
   NSDate *deadline=duration>0?[NSDate dateWithTimeIntervalSinceNow:duration]:nil;
   while(!cuStopRecording && !cuRecordingOwnerClosed() && (!deadline || deadline.timeIntervalSinceNow>0))
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-  [stream stopCaptureWithCompletionHandler:^(NSError *e){error=e;dispatch_semaphore_signal(sem);}];cuWait(sem,15,NO);
+  CMTime stoppedAt=CMClockGetTime(CMClockGetHostTimeClock());
+  if(!rec.ended) { [stream stopCaptureWithCompletionHandler:^(NSError *e){error=e;dispatch_semaphore_signal(sem);}];cuWait(sem,15,NO); }
   dispatch_sync(queue,^{}); // Drain frames before finalizing the file.
-  if(error || rec.failure || !rec.started) {
-    [rec.writer cancelWriting];
-    @throw [NSException exceptionWithName:@"recording" reason:(error?:rec.failure).localizedDescription?:@"no complete video frames received" userInfo:nil];
+  NSError *interruption=rec.failure?:error;
+  if(!rec.started || rec.writer.status!=AVAssetWriterStatusWriting) {
+    if(!rec.started) [rec.writer cancelWriting];
+    @throw [NSException exceptionWithName:@"recording" reason:interruption.localizedDescription?:@"no complete video frames received" userInfo:nil];
   }
-  [rec.input markAsFinished];
+  cuFinishRecording(rec,stoppedAt);
   [rec.writer finishWritingWithCompletionHandler:^{dispatch_semaphore_signal(sem);}];cuWait(sem,15,NO);
   if(rec.writer.status!=AVAssetWriterStatusCompleted) @throw [NSException exceptionWithName:@"recording" reason:rec.writer.error.localizedDescription?:@"video finalization failed" userInfo:nil];
-  return @{@"finished":@YES,@"width":@(config.width),@"height":@(config.height)};
+  NSMutableDictionary *result=[@{@"finished":@YES,@"width":@(config.width),@"height":@(config.height)} mutableCopy];
+  if(interruption) result[@"interrupted"]=interruption.localizedDescription?:@"the capture stopped";
+  return result;
 }

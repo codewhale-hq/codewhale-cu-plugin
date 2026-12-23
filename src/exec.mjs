@@ -58,12 +58,14 @@ export function run(cmd, args = [], opts = {}) {
       timedOut = true;
       terminate();
     }, timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     child.stdout.on("data", (d) => {
-      if (stdout.length < maxBuffer) stdout += d.toString();
-      opts.onStdout?.(d.toString());
+      if (stdout.length < maxBuffer) stdout += d;
+      opts.onStdout?.(d);
     });
     child.stderr.on("data", (d) => {
-      if (stderr.length < maxBuffer) stderr += d.toString();
+      if (stderr.length < maxBuffer) stderr += d;
     });
     const finish = (code, exitSignal) => {
       if (settled) return;

@@ -261,6 +261,20 @@ test("named batches find fresh elements, preserve semantic revalidation and retu
   } finally { setControl(null); }
 });
 
+test("a click is refused when the control's current place is unknown, whatever was seen before", async () => {
+  const state = await tool("get_app_state", { app_ref: { name: "FakeApp" }, detail: "full" });
+  const button = state.elements.find((el) => el.index === 1);
+  const before = calls("left_click").length;
+  for (const gone of [{ position: null, size: button.size }, { position: button.position, size: null }]) {
+    setControl({ found: true, element: { role: button.role, label: button.label, ...gone } });
+    try {
+      const result = await tool("left_click", { target: { type: "element", index: 1, state_id: state.state_id } });
+      assert.equal(result.error?.code, "element_no_geometry", JSON.stringify(result));
+    } finally { setControl(null); }
+  }
+  assert.equal(calls("left_click").length, before);
+});
+
 test("batches prevalidate later steps and refuse ambiguous, missing and stale finds without input", async () => {
   const before = calls("type").length + calls("left_click").length;
   for (const tail of [

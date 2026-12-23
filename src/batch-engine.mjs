@@ -340,9 +340,9 @@ function matchesLocator(el, check) {
   if (check.query) {
     const q = String(check.query).trim().toLowerCase();
     if (check.exact) {
-      if (![el.label, el.title, el.value, el.identifier, el.help, check.role ? el.text : null].some((v) => v != null && String(v).trim().toLowerCase() === q)) return false;
+      if (![el.label, el.title, el.value, el.description, el.identifier, el.help, check.role ? el.text : null].some((v) => v != null && String(v).trim().toLowerCase() === q)) return false;
     } else {
-      if (![el.label, el.title, el.value, el.identifier, el.help, el.role, el.subrole, check.role ? el.text : null].some((v) => String(v ?? "").toLowerCase().includes(q))) return false;
+      if (![el.label, el.title, el.value, el.description, el.identifier, el.help, el.role, el.subrole, check.role ? el.text : null].some((v) => String(v ?? "").toLowerCase().includes(q))) return false;
     }
   }
   if (check.text) {
@@ -369,6 +369,7 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
   let polls = 0;
   let lastCandidates = [];
   let lastError = null;
+  let offset = 0;
   for (;;) {
     throwIfAborted();
     polls += 1;
@@ -383,6 +384,7 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
       ...(check.interactive === true ? { interactive: true } : {}),
       detail: "summary",
       limit: 200,
+      ...(offset ? { offset } : {}),
       ephemeral: true,
       ...(check.timeout_ms === DEFAULT_FIND_TIMEOUT_MS ? {} : observationBudget(effectiveDeadline)),
       computer: computer.id,
@@ -418,8 +420,12 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
         }
       } else if (fullHits.length > 0) {
         return { ok: true, phase, polls, matched_count: fullHits.length };
+      } else if (body.truncated === true && elements.length > 0) {
+        offset += elements.length;
+        if (Date.now() < effectiveDeadline) continue;
       }
     }
+    offset = 0;
     const remaining = effectiveDeadline - Date.now();
     if (remaining <= 0) {
       return {
@@ -585,6 +591,11 @@ export function lookupCachedTargetMeta(target, computerId, appStates) {
   if (!st || st.computerId !== computerId) return null;
   const el = st.elements.find((e, idx) => (e.index ?? idx) === parsed.index);
   if (!el || !el.role || typeof el.label !== "string" || !el.label.trim()) return null;
+  if (st.partial) return null;
+  const label = el.label.trim().toLowerCase();
+  const twins = st.elements.filter((other) => other.role === el.role
+    && [other.label, other.title, other.value, other.description, other.identifier, other.help].some((v) => v != null && String(v).trim().toLowerCase() === label));
+  if (twins.length > 1) return null;
   return {
     role: el.role,
     label: el.label,
@@ -594,6 +605,11 @@ export function lookupCachedTargetMeta(target, computerId, appStates) {
 }
 
 const batchInputSent = (body) => body?.action_sent === true || body?.steps?.some((step) => batchInputSent(step.receipt ?? step)) === true;
+
+const sentSoFar = (body) => ({
+  ...(batchInputSent(body) ? { action_sent: true } : {}),
+  ...(body?.outcome_unknown === true ? { outcome_unknown: true } : {}),
+});
 
 function compactStepReceipt(body) {
   if (!body || typeof body !== "object") return body;
@@ -683,15 +699,14 @@ export async function executeBatch(computer, args, switched, ctx) {
       };
     }
 
-    if (i > 0 && delayMs > 0) {
-      await wait(Math.min(delayMs, Math.max(0, batchDeadline - Date.now())));
-    }
-
     let body = null;
     let isError = false;
     let failPhase = "action";
 
     try {
+      if (i > 0 && delayMs > 0) {
+        await wait(Math.min(delayMs, Math.max(0, batchDeadline - Date.now())));
+      }
       throwIfAborted();
 
       if (step.preWait) {
@@ -760,13 +775,13 @@ export async function executeBatch(computer, args, switched, ctx) {
           const chk = await pollCheck(step.expects[ei], { computer, callTool, deadline: batchDeadline, phase: "expect" });
           if (!chk.ok) {
             failPhase = "expect";
-            const actionSentHere = body?.action_sent === true;
+            const sent = sentSoFar(body);
             body = fail(computer, chk.code ?? "condition_not_met", chk.message, {
               phase: "expect",
               expect_index: ei,
               candidates: chk.candidates,
               polls: chk.polls,
-              ...(actionSentHere ? { action_sent: true } : {}),
+              ...sent,
             });
             isError = true;
             break;
@@ -774,7 +789,7 @@ export async function executeBatch(computer, args, switched, ctx) {
         }
       }
     } catch (err) {
-      body = fail(computer, err.code === "cancelled" ? cancelledCode() : err.code ?? "step_failed", err.message, { phase: failPhase });
+      body = fail(computer, err.code === "cancelled" ? cancelledCode() : err.code ?? "step_failed", err.message, { phase: failPhase, ...sentSoFar(body) });
       isError = true;
     }
 

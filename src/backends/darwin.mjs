@@ -121,6 +121,7 @@ const SHIFTED = {
   "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
   "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "~": "`",
 };
+const CLIPBOARD_ENV = { LC_ALL: "en_US.UTF-8" };
 const MODIFIERS = {
   cmd: 1 << 20, command: 1 << 20, win: 1 << 20, meta: 1 << 20,
   shift: 1 << 17, ctrl: 1 << 18, control: 1 << 18, alt: 1 << 19, opt: 1 << 19, option: 1 << 19,
@@ -1218,7 +1219,7 @@ export function create({ exec }) {
         await withSignal(null, () => detachContainer()).catch(() => {});
       }
       const postsPress = (tool === "key_event" && safeArgs.down) || ["type", "perform_action", "click_element", "scroll_element", "set_value", "focus_element", "select_text", "bg_pointer", "hid_pointer", "bg_key", "invoke_menu"].includes(tool) || (tool === "hit_test" && safeArgs.perform);
-      error.inputMayHaveBeenSent = postsPress && r.spawned === true && (r.aborted || r.timedOut || /^drag_session_detected:/.test(r.stderr));
+      error.inputMayHaveBeenSent = postsPress && r.spawned === true && (r.aborted || r.timedOut || /^drag_session_detected:|^(?:menu )?accessibility .+ failed: -25204\b/.test(r.stderr));
       if (error.inputMayHaveBeenSent) error.message += "; input may already have been sent — observe the target before doing anything else";
       throw error;
     }
@@ -1342,6 +1343,13 @@ export function create({ exec }) {
 
   const autoBoundFields = (bound) => bound ? { auto_bound: bound.app, ...(bound.container ? { container: bound.container } : {}) } : {};
 
+  function sameApp(ref, app) {
+    if (!ref || !app) return false;
+    if (Number.isInteger(ref.pid)) return ref.pid === app.pid;
+    if (ref.bundle_id && app.bundle_id) return ref.bundle_id.toLowerCase() === app.bundle_id.toLowerCase();
+    return Boolean(ref.name && app.name) && consent.normalizeAppName(ref.name).toLowerCase() === consent.normalizeAppName(app.name).toLowerCase();
+  }
+
   function pointerBinding(target) {
     if (target?.coordinate_space === "raster" && state.lastRaster?.minimized) throw Object.assign(new ExecError("window_minimized: this raster shows a minimized window, which has no place on screen to point at. No input was sent; use element refs or keys, or ask the person to restore it."), { code: "window_minimized" });
     if (!state.inputApp) return {};
@@ -1349,6 +1357,9 @@ export function create({ exec }) {
     const observed = state.lastRaster?.observed_window;
     if (state.lastRaster && !state.lastRaster.app_ref) return {};
     if (!observed || observed.pid !== state.inputApp?.pid) {
+      if (observed && !sameApp(state.lastRaster.app_ref, state.inputApp)) {
+        throw Object.assign(new ExecError(`this screenshot shows ${observed.name ?? state.lastRaster.app_ref.name ?? `pid ${observed.pid}`}, but input goes to ${state.inputApp.name ?? `pid ${state.inputApp.pid}`}; nothing was sent. Call open_application for the app in the screenshot, or capture the app you are working in again.`), { code: "raster_wrong_app" });
+      }
       if (isStrict()) throw new ExecError("raster has no window identity for the bound application — capture its window again");
       return {};
     }
@@ -1629,8 +1640,8 @@ export function create({ exec }) {
     }
   }
 
-  async function withPressedKey(code, flags, action, opts = {}) {
-    const lease = await nativeLease("key_event", { code, flags, down: true }, opts);
+  async function withPressedKey(code, flags, char, action, opts = {}) {
+    const lease = await nativeLease("key_event", { code, flags, ...char, down: true }, opts);
     try {
       await action();
       return lease.receipt;
@@ -1649,17 +1660,25 @@ export function create({ exec }) {
     }).filter(Boolean);
     if (!parts.length) throw new ExecError("empty key text");
     let flags = 0;
-    let key = null;
+    let key = null, char = null, spelled = false;
     for (const p of parts) {
-      if (MODIFIERS[p] != null) flags |= MODIFIERS[p];
+      if (MODIFIERS[p] != null) {
+        flags |= MODIFIERS[p];
+        if (MODIFIERS[p] === MODIFIERS.shift) spelled = false;
+      }
       else if (KEY_CODES[p] != null || SHIFTED[p] != null) {
         if (key) throw new ExecError(`multiple non-modifier keys in "${text}"`);
-        if (SHIFTED[p] != null) { flags |= MODIFIERS.shift; key = SHIFTED[p]; } else key = p;
+        if ([...p].length === 1) char = p;
+        if (SHIFTED[p] != null) {
+          spelled = (flags & MODIFIERS.shift) === 0;
+          flags |= MODIFIERS.shift;
+          key = SHIFTED[p];
+        } else key = p;
       }
       else throw new ExecError(`unknown key "${p}" (supported: ${Object.keys(KEY_CODES).join(", ")}, ${Object.keys(SHIFTED).join(" ")} + modifiers cmd/ctrl/alt/shift/fn)`);
     }
     if (key == null) throw new ExecError(`no non-modifier key in "${text}"`);
-    return { flags, code: KEY_CODES[key], key };
+    return { flags, code: KEY_CODES[key], key, char: char == null ? {} : { char, ...(spelled ? { char_shift: true } : {}) } };
   }
 
   // ---------- displays ----------
@@ -1861,7 +1880,7 @@ export function create({ exec }) {
       region = [window.points.x, window.points.y, window.points.w, window.points.h];
     }
     let disp = display ?? state.activeDisplay;
-    if (window && display == null) {
+    if (region && display == null) {
       const cx = region[0] + region[2] / 2, cy = region[1] + region[3] / 2;
       const host = displays.find(d => d.points && cx >= d.points.x && cx < d.points.x + d.points.w && cy >= d.points.y && cy < d.points.y + d.points.h);
       if (host) disp = host.index;
@@ -1901,8 +1920,10 @@ export function create({ exec }) {
       child.once("close", code => resolve({ code, error: stderr.trim() }));
     });
     completion.finally(() => noteRecordingActive(id, false));
+    child.stderr.setEncoding("utf8");
+    child.stdout.setEncoding("utf8");
     child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-4000); });
-    const recording = { child, completion, pid: child.pid, file, startedAt, mode: "ScreenCaptureKit", display: disp };
+    const recording = { child, completion, pid: child.pid, file, startedAt, mode: "ScreenCaptureKit", display: disp, interrupted: null };
     rec.set(id, recording);
     const signal = currentSignal();
     let timer, abort;
@@ -1920,6 +1941,7 @@ export function create({ exec }) {
             try {
               const parsed = JSON.parse(line);
               if (parsed.ready) { ready = true; readyInfo = parsed; resolve(); }
+              if (parsed.interrupted) recording.interrupted = String(parsed.interrupted);
             } catch {}
           }
         });
@@ -1957,7 +1979,8 @@ export function create({ exec }) {
       const size = fs.existsSync(r.file) ? fs.statSync(r.file).size : 0;
       if (!size) throw new ExecError("screen recorder produced no video");
       rec.delete(id);
-      return { id, file: r.file, mp4: null, bytes: size, mode: r.mode, startedAt: r.startedAt, stoppedAt: new Date().toISOString() };
+      return { id, file: r.file, mp4: null, bytes: size, mode: r.mode, startedAt: r.startedAt, stoppedAt: new Date().toISOString(),
+        ...(r.interrupted ? { interrupted: r.interrupted, note: "The capture ended before it was stopped. The file holds everything recorded up to that point." } : {}) };
     } finally {
       noteRecordingActive(id, false);
     }
@@ -2071,10 +2094,12 @@ export function create({ exec }) {
         p = await native("app_info", { app_ref: { pid: p.pid }, activate: true }, cleanStage ? { demo_clean_stage: true } : {});
       }
       if (!p?.found) {
-        if (!rawName && !bid) throw Object.assign(new ExecError(`no running application with pid ${pid}; call list_apps for the current processes`), { code: "app_not_found" });
+        const openBid = bid ?? (rawName ? null : running?.bundle_id);
+        const openName = rawName || running?.name;
+        if (!openBid && !openName) throw Object.assign(new ExecError(`no running application with pid ${pid}; call list_apps for the current processes`), { code: "app_not_found" });
         const args = [];
         if (urlArg) args.push(urlArg);
-        if (bid) args.unshift("-b", bid); else args.unshift("-a", rawName);
+        if (openBid) args.unshift("-b", openBid); else args.unshift("-a", openName);
         if (!shouldActivate) args.unshift("-g");
         link = await agent();
         if (shouldActivate) await link?.request("intent");
@@ -2181,14 +2206,21 @@ export function create({ exec }) {
   // ---------- clipboard / cursor / waits ----------
   async function readClipboard() {
     await checkAgentSharingRevoked();
-    const r = await runL("pbpaste", [], { timeoutMs: 5_000, maxBuffer: 4 * 1024 * 1024 });
+    const r = await runL("pbpaste", [], { timeoutMs: 5_000, maxBuffer: 4 * 1024 * 1024, env: CLIPBOARD_ENV });
+    if (r.code !== 0) throw new ExecError(r.timedOut ? "the clipboard did not answer within 5 s" : `the clipboard could not be read: ${(r.stderr || "pbpaste failed").trim()}`);
     return { text: r.stdout, encoding: "utf8" };
   }
   async function writeClipboard({ text }) {
     await checkAgentSharingRevoked();
-    const child = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
+    const child = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"], env: { ...process.env, ...CLIPBOARD_ENV } });
+    child.stdin.on("error", () => {});
     child.stdin.end(String(text ?? ""));
-    await new Promise((res, rej) => { child.on("close", res); child.on("error", rej); });
+    let timer;
+    const code = await new Promise((res, rej) => {
+      timer = setTimeout(() => { child.kill("SIGKILL"); rej(new ExecError("the clipboard did not answer within 5 s, so the text may not have been written")); }, 5_000);
+      child.on("close", res); child.on("error", rej);
+    }).finally(() => clearTimeout(timer));
+    if (code !== 0) throw new ExecError("the clipboard could not be written");
     return { written: String(text ?? "").length };
   }
   async function cursorPosition() { return native("cursor_position"); }
@@ -2495,8 +2527,10 @@ export function create({ exec }) {
         { type: MOUSE.left.down, x: from.x, y: from.y, button: 0, clickState: 1, delayMs: 60 },
       ];
       let last = from;
-      for (const p of [...held.path, loc]) {
-        const n = Math.max(1, Math.min(12, Math.ceil(Math.hypot(p.x - last.x, p.y - last.y) / 20)));
+      const points = [...held.path, loc];
+      const perPoint = Math.min(12, Math.floor(390 / points.length));
+      for (const p of points) {
+        const n = Math.max(1, Math.min(perPoint, Math.ceil(Math.hypot(p.x - last.x, p.y - last.y) / 20)));
         for (let i = 1; i <= n; i++) steps.push({ type: MOUSE.left.dragged, x: last.x + ((p.x - last.x) * i) / n, y: last.y + ((p.y - last.y) * i) / n, button: 0, clickState: 1, delayMs: 30 });
         last = p;
       }
@@ -2623,7 +2657,7 @@ export function create({ exec }) {
     },
     key: async ({ text, repeat = 1, target } = {}) => {
       assertUnboundAllowed();
-      const { flags, code, key } = parseChord(text);
+      const { flags, code, key, char } = parseChord(text);
       const n = Math.max(1, Math.min(100, repeat));
       const useDemo = demoHumanize();
       const paceDemo = useDemo && shouldPaceDemo();
@@ -2633,13 +2667,13 @@ export function create({ exec }) {
         let yieldMs = 0;
         let receipt = {};
         for (let i = 0; i < n; i++) {
-          const press = await withPressedKey(code, flags, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, allow_frontmost: true }) ?? {};
+          const press = await withPressedKey(code, flags, char, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, allow_frontmost: true }) ?? {};
           receipt = press;
           if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
           if (i < n - 1) await wait(repeatGap());
         }
         if (useDemo) noteDemoActionDone();
-        return { ...receipt, action_sent: true, key, code, keyboard_delivery: "foreground-fallback", ...(useDemo ? { demo_mode: true } : {}), repeat: n, ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
+        return { ...receipt, action_sent: true, key, code: receipt.code ?? code, keyboard_delivery: "foreground-fallback", ...(useDemo ? { demo_mode: true } : {}), repeat: n, ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
       }
       const routed = target != null || (!state.foregroundInput && (flags !== 0 || !isStrict()));
       if (routed) requireFocusControl();
@@ -2662,35 +2696,35 @@ export function create({ exec }) {
         let press;
         if (routed && !usedFallback) {
           try {
-            press = await native("bg_key", { code, flags, ...(target != null ? { target } : {}) });
+            press = await native("bg_key", { code, flags, ...char, ...(target != null ? { target } : {}) });
           } catch (error) {
             if (!state.foregroundInput && canForegroundFallback() && isRecoverableBackgroundError(error)) {
               usedFallback = true;
               fallbackFrom = error.code ?? "background_unavailable";
-              press = await withPressedKey(code, flags, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
+              press = await withPressedKey(code, flags, char, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
             } else throw error;
           }
         } else {
-          press = await withPressedKey(code, flags, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), usedFallback ? { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp } : {});
+          press = await withPressedKey(code, flags, char, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), usedFallback ? { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp } : {});
         }
         receipt = press ?? {};
         if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
         if (i < n - 1) await wait(repeatGap());
       }
       if (useDemo) noteDemoActionDone();
-      return { ...receipt, action_sent: true, key, code, keyboard_delivery: usedFallback ? "foreground-fallback" : routed ? "process" : state.foregroundInput ? "foreground-guarded" : "process", ...(useDemo ? { demo_mode: true } : {}), repeat: n,
+      return { ...receipt, action_sent: true, key, code: receipt.code ?? code, keyboard_delivery: usedFallback ? "foreground-fallback" : routed ? "process" : state.foregroundInput ? "foreground-guarded" : "process", ...(useDemo ? { demo_mode: true } : {}), repeat: n,
         ...(fallbackFrom ? { fallback_from: fallbackFrom } : {}),
         ...(yieldMs > 0 ? { yield_ms: yieldMs } : {}) };
     },
     hold_key: async ({ text, duration } = {}) => {
       assertUnboundAllowed();
-      const { flags, code, key } = parseChord(text);
+      const { flags, code, key, char } = parseChord(text);
       const needsForeground = flags !== 0 && !state.foregroundInput;
       if (needsForeground && !canForegroundFallback()) requireForegroundInput();
       const d = Math.max(0.05, Math.min(30, Number(duration) || 1));
       const useFallback = needsForeground || (!state.inputApp && canForegroundFallback());
       const opts = useFallback ? { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp } : {};
-      const press = await withPressedKey(code, flags, () => wait(d * 1000), opts);
+      const press = await withPressedKey(code, flags, char, () => wait(d * 1000), opts);
       return { action_sent: true, key, keyboard_delivery: opts.foreground_input ? "foreground-fallback" : state.foregroundInput ? "foreground-guarded" : "process", heldSec: d,
         ...(Number.isFinite(press?.yield_ms) && press.yield_ms > 0 ? { yield_ms: press.yield_ms } : {}) };
     },
@@ -2716,14 +2750,14 @@ export function create({ exec }) {
                 await native("select_text", { target, text_range: [0, existing.length] });
               } catch (selErr) {
                 if (NON_FALLBACK_ELEMENT_CODES.has(selErr?.code)) throw selErr;
-                if (state.foregroundInput) await withPressedKey(KEY_CODES.a, MODIFIERS.cmd, () => wait(22));
-                else await native("bg_key", { code: KEY_CODES.a, flags: MODIFIERS.cmd, target });
+                if (state.foregroundInput) await withPressedKey(KEY_CODES.a, MODIFIERS.cmd, { char: "a" }, () => wait(22));
+                else await native("bg_key", { code: KEY_CODES.a, flags: MODIFIERS.cmd, char: "a", target });
               }
               await wait(55 + Math.floor(Math.random() * 45));
             }
             if (value.length === 0) {
               if (existing.length > 0) {
-                if (state.foregroundInput) await withPressedKey(KEY_CODES.backspace, 0, () => wait(20));
+                if (state.foregroundInput) await withPressedKey(KEY_CODES.backspace, 0, {}, () => wait(20));
                 else await native("bg_key", { code: KEY_CODES.backspace, flags: 0, target });
               }
             } else {

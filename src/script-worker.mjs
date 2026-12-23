@@ -169,36 +169,36 @@ const bootstrapSource = `(function(sendHost, onHost) {
         async click(target, cOpts) {
           const { rawTarget, baseArgs } = makeClickArgs(target, cOpts);
           const resolved = await resolveTargetArg(rawTarget, scopeRef, "click");
-          return rpc("call", { tool: "click", args: { ...baseArgs, target: resolved } });
+          return rpc("call", { tool: "click", args: { ...baseArgs, target: resolved }, ...(scopeRef ? { app: scopeRef } : {}) });
         },
         async doubleClick(target, cOpts) {
           const { rawTarget, baseArgs } = makeClickArgs(target, cOpts, { button: "left", clicks: 2 });
           const resolved = await resolveTargetArg(rawTarget, scopeRef, "double_click");
-          return rpc("call", { tool: "click", args: { ...baseArgs, target: resolved } });
+          return rpc("call", { tool: "click", args: { ...baseArgs, target: resolved }, ...(scopeRef ? { app: scopeRef } : {}) });
         },
         async rightClick(target, cOpts) {
           const { rawTarget, baseArgs } = makeClickArgs(target, cOpts, { button: "right", clicks: 1 });
           const resolved = await resolveTargetArg(rawTarget, scopeRef, "right_click");
-          return rpc("call", { tool: "click", args: { ...baseArgs, target: resolved } });
+          return rpc("call", { tool: "click", args: { ...baseArgs, target: resolved }, ...(scopeRef ? { app: scopeRef } : {}) });
         },
         async hover(target, hOpts) {
           const { rawTarget, baseArgs } = makeClickArgs(target, hOpts, { action: "move" });
           const resolved = await resolveTargetArg(rawTarget, scopeRef, "pointer");
-          return rpc("call", { tool: "pointer", args: { ...baseArgs, target: resolved } });
+          return rpc("call", { tool: "pointer", args: { ...baseArgs, target: resolved }, ...(scopeRef ? { app: scopeRef } : {}) });
         },
         async type(textOrOpts, tOpts) {
           const args = typeof textOrOpts === "string"
             ? { ...(tOpts || {}), text: textOrOpts }
             : { ...(textOrOpts || {}) };
           if (args.target !== undefined) args.target = await resolveTargetArg(args.target, scopeRef, "type");
-          return rpc("call", { tool: "type", args });
+          return rpc("call", { tool: "type", args, ...(scopeRef ? { app: scopeRef } : {}) });
         },
         async key(keyOrOpts, kOpts) {
           const args = typeof keyOrOpts === "string"
             ? { ...(kOpts || {}), text: keyOrOpts }
             : { ...(keyOrOpts || {}) };
           if (args.target !== undefined) args.target = await resolveTargetArg(args.target, scopeRef, "key");
-          return rpc("call", { tool: "key", args });
+          return rpc("call", { tool: "key", args, ...(scopeRef ? { app: scopeRef } : {}) });
         },
         async scroll(targetOrOpts, direction, amount) {
           let args;
@@ -210,7 +210,7 @@ const bootstrapSource = `(function(sendHost, onHost) {
             if (amount !== undefined) args.amount = amount;
           }
           if (args.target !== undefined) args.target = await resolveTargetArg(args.target, scopeRef, "scroll");
-          return rpc("call", { tool: "scroll", args });
+          return rpc("call", { tool: "scroll", args, ...(scopeRef ? { app: scopeRef } : {}) });
         },
         async setValue(target, value, vOpts) {
           const resolved = await resolveTargetArg(target, scopeRef, "set_value");
