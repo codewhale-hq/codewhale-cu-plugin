@@ -55,19 +55,31 @@ across restarts, with and without saved trust, saving to and removing from a
 Keychain, a block the app cannot store, and a locked Keychain. Without the fix
 a blocked app was captured.
 
-Signed build from `1ed248bd6f286febde44c3db9e5f60477610cbec`, runtime
-`8804b359f3d3113e`: [three-platform CI](https://github.com/codewhale-hq/codewhale-cu-plugin/actions/runs/51214739222)
-passed (895 tests each; macOS 860 pass / 35 skip, Linux 826 / 69, Windows 809
-/ 86 plus 12 controlled checks; zero failures). Apple accepted the app as
-`02cf33de-12a3-47c6-8f8e-bad6db5226ce`; it is stapled, universal and Gatekeeper
-`Notarized Developer ID`. Mac ZIP `9de97ebc920e…`. No disk image was made.
-Installed over 0.17.6 on macOS 27.3: the app reports 0.17.7, both permissions
-carried over and the block list was unchanged. Through the installed app and
-in the background, Calculator read back 6 × 7 = 42 by button and 12 + 30 = 42
-by key; in TextEdit select all, typing accented and Chinese text and undo gave
-the expected text, and a 5.9 second recording kept 4 seconds without movement.
+Signed build from `c72a83abdca3cc9c7b06250b0fe1fa8bf99a6b78`, runtime
+`4aa37d49453ee3de`: [three-platform CI](https://github.com/codewhale-hq/codewhale-cu-plugin/actions/runs/51245104246)
+passed (920 tests each; macOS 885 pass / 35 skip, Linux 850 / 70, Windows 832
+/ 88 plus 12 controlled checks; zero failures). Apple accepted the app as
+`02e27f04-3022-4f55-be0a-43065075c9e7`; it is stapled, universal and Gatekeeper
+`Notarized Developer ID`. Mac ZIP `99d5566878ec…`. No disk image was made.
+Installed on macOS 27.3: the app reports 0.17.7, both permissions carried over
+and the block list was unchanged. Through the installed app, on a made-up shop
+page on the same Mac in a visible browser: an ordinary button was pressed,
+"Place order" was refused with `confirmation_required` and no order arrived,
+and after the browser's only tab was closed a click gave `browser_tab_closed`
+and `start` opened a new one.
 
-Open: a block that needs Touch ID was not tried in the signed app. In the Mac
+It replaces an unpublished build from `1ed248b` (runtime `8804b359f3d3113e`,
+Apple `02cf33de-12a3-47c6-8f8e-bad6db5226ce`), in which a purchase in the
+built-in browser was not asked about, a closed browser window could not be
+recovered and a saved block could not be lifted. Checks made only on that
+build: Calculator read back 6 × 7 = 42 by button and 12 + 30 = 42 by key; in
+TextEdit select all, typing accented and Chinese text and undo gave the
+expected text; and a 5.9 second recording kept 4 seconds without movement.
+
+Open: "Remove app blocks…" was checked in automated tests and in a picture of
+the window, not by pressing it with Touch ID in the signed app.
+
+A block that needs Touch ID was not tried in the signed app. In the Mac
 check trust was seeded and restrictions were removed by a
 test hook, so the Touch ID steps and the login Keychain were not exercised;
 the ad-hoc builds had no Accessibility permission, so reads were checked by
