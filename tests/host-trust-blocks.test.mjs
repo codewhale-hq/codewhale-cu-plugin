@@ -382,3 +382,90 @@ test("a saved block holds when the Keychain was locked at start and then has no 
   await app.unlockKeychain();
   await blocked(tool, "after unlocking");
 });
+
+function saveBlocks(env, apps, foreground) {
+  fs.mkdirSync(env.CODEWHALE_CU_STATE_DIR, { recursive: true });
+  const at = "2026-12-23T00:06:43.000Z";
+  const file = path.join(env.CODEWHALE_CU_STATE_DIR, "consent.json");
+  fs.writeFileSync(file, JSON.stringify({ version: 1, computers: { local: { apps: Object.fromEntries(Object.entries(apps).map(([key, entry]) => [key, { at, ...entry }])), ...(foreground ? { foreground: { decision: "deny", at } } : {}) } } }));
+  return () => JSON.parse(fs.readFileSync(file, "utf8")).computers.local;
+}
+
+test("the person can lift saved blocks in the Mac app, and an agent cannot", { timeout: 60_000 }, async (t) => {
+  const env = setup(t);
+  const allowed = { decision: "allow", name: "Terminal", mac: "00" };
+  const saved = saveBlocks(env, { "name:notes": { decision: "deny", name: "Notes" }, "bundle:com.apple.notes": { decision: "deny", name: "Notes" }, "name:terminal": allowed }, true);
+  const app = await macApp(t, env);
+  const tool = await server(t, env);
+  await blocked(tool, "saved earlier");
+  const revoked = await tool("consent", { action: "revoke", app: "Notes" });
+  assert.match(revoked.note, /stays blocked/);
+  await tool("consent", { action: "allow", app: "Notes" });
+  await blocked(tool, "after the agent tried");
+  assert.deepEqual((await app.send("status")).savedBlocks, { count: 2, foreground: true, names: ["Notes"] });
+  const lifted = await app.send("clear_saved_blocks");
+  assert.deepEqual(lifted.savedBlocks, { count: 0, foreground: false, names: [] });
+  await open(tool, "right after lifting");
+  assert.deepEqual(Object.keys(saved().apps), ["name:terminal"]);
+  assert.equal(saved().foreground, undefined);
+  await app.restart();
+  await open(tool, "after a restart");
+});
+
+test("lifting saved blocks leaves a trusted connection's own restrictions in place", { timeout: 60_000 }, async (t) => {
+  const env = setup(t);
+  saveBlocks(env, { "name:foo": { decision: "deny", name: "foo" } });
+  const app = await macApp(t, env, { trusted: true });
+  const tool = await server(t, env);
+  await deny(tool);
+  await app.send("clear_saved_blocks");
+  await blocked(tool, "own restriction");
+  assert.equal(app.exclusions().includes("name:notes"), true);
+});
+
+test("a damaged block list is reported when lifting and is not replaced", { timeout: 60_000 }, async (t) => {
+  const env = setup(t);
+  const app = await macApp(t, env);
+  const file = path.join(env.CODEWHALE_CU_STATE_DIR, "consent.json");
+  fs.writeFileSync(file, "{");
+  const reply = await app.send("clear_saved_blocks");
+  assert.match(reply.error, /damaged/);
+  assert.equal(reply.savedBlocks, null);
+  assert.equal(fs.readFileSync(file, "utf8"), "{");
+});
+
+test("a block made in an open session is listed for the person and can be lifted", { timeout: 60_000 }, async (t) => {
+  const env = setup(t);
+  const app = await macApp(t, env);
+  const tool = await server(t, env);
+  await deny(tool);
+  assert.deepEqual((await app.send("status")).savedBlocks, { count: 1, foreground: false, names: ["notes"] });
+  assert.equal((await app.send("clear_saved_blocks")).savedBlocks.count, 0);
+  await open(tool, "after lifting");
+});
+
+test("a block with a broken character in its name does not break the Mac app's status", { timeout: 60_000 }, async (t) => {
+  const env = setup(t);
+  saveBlocks(env, { "name:\ud800evil": { decision: "deny", name: "\ud800Evil" } });
+  const app = await macApp(t, env);
+  const { savedBlocks } = await app.send("status");
+  assert.deepEqual(savedBlocks.names, ["\ufffdEvil"]);
+  assert.equal((await app.send("clear_saved_blocks")).savedBlocks.count, 0);
+});
+
+test("the built-in browser asks before a purchase through the desktop helper", { timeout: 60_000 }, async (t) => {
+  const env = { ...setup(t), CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "slow-backend.mjs"), SHOP_PAGE: "1" };
+  env.FAKE_BACKEND_STATE = `${env.FAKE_BACKEND_CALLS}.state`;
+  fs.writeFileSync(env.FAKE_BACKEND_CONTROL, JSON.stringify({ page: { names: ["Pay now"], url: "https://shop.example/", document: "D", tab: "T" } }));
+  await macApp(t, env);
+  const tool = await server(t, env);
+  const sent = () => fs.readFileSync(env.FAKE_BACKEND_CALLS, "utf8").split("\n").filter((line) => line && JSON.parse(line).method === "browser_click").length;
+  const press = () => tool("browser", { action: "click", selector: "#pay" });
+  const asked = await press();
+  assert.equal(asked.error?.code, "confirmation_required", JSON.stringify(asked));
+  assert.equal(sent(), 0);
+  await tool("consent", { action: "allow", confirm: asked.confirm.token });
+  assert.equal((await press()).ok, true);
+  assert.equal((await press()).error?.code, "confirmation_required");
+  assert.equal(sent(), 1);
+});

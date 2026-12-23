@@ -135,3 +135,21 @@ test("attach: asking for a tab that is gone keeps the current one", UNIX_SOCKETS
   assert.equal(after.url, "https://example.org/");
   await browser.stop();
 });
+
+test("start in attach mode opens a new tab when the agent's tab was closed, and leaves the person's alone", UNIX_SOCKETS, async (t) => {
+  const sock = path.join(dir, "closed.sock");
+  const { server, targets } = await fakeBridge(sock, { tabs: [{ targetId: "person", url: "https://example.org/", title: "Theirs" }] });
+  t.after(() => server.close());
+  const b = createBrowser({ attach: sock });
+  t.after(() => b.stop());
+  const first = await b.start({ url: "https://example.com/" });
+  targets[0].url = "chrome://newtab/";
+  targets.splice(targets.findIndex((target) => target.targetId === first.tab.id), 1);
+  assert.equal((await b.status()).activeTab, null);
+  await assert.rejects(b.start({ tab: first.tab.id }), { code: "bad_target" });
+  const again = await b.start({ url: "https://example.com/next" });
+  assert.equal(again.reopened_tab, true);
+  assert.notEqual(again.activeTab.id, "person");
+  assert.equal(again.activeTab.url, "https://example.com/next");
+  assert.equal(targets.find((target) => target.targetId === "person").url, "chrome://newtab/");
+});

@@ -29,7 +29,9 @@ function fakeExecFile(file, args, options, callback) {
     finish(Object.assign(new Error("execution error: User canceled. (-128)"), { code: 1 }), "", "execution error: User canceled. (-128)");
     return {};
   }
-  fs.writeFileSync(path.join(dir, `prompt-${n}.json`), JSON.stringify({ file, args, timeout: options?.timeout ?? null }));
+  const shown = path.join(dir, `prompt-${n}.json`);
+  fs.writeFileSync(`${shown}.part`, JSON.stringify({ file, args, timeout: options?.timeout ?? null }));
+  fs.renameSync(`${shown}.part`, shown);
   const answerFile = path.join(dir, `answer-${n}.json`);
   timer = setInterval(() => {
     let answer;

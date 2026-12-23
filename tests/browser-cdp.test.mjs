@@ -668,3 +668,23 @@ test("a browser start that fails half way can be started again", async (t) => {
   assert.ok((await browser.start({})).tab.id);
   assert.equal((await browser.navigate({ url: "about:blank" })).verified, true);
 });
+
+test("start reconnects after the browser quit, and errors name the command that failed", async (t) => {
+  const { browser, sockets, page } = harness(t);
+  process.env.CODEWHALE_CU_BROWSER_LOAD_TIMEOUT_MS = "50";
+  t.after(() => { delete process.env.CODEWHALE_CU_BROWSER_LOAD_TIMEOUT_MS; });
+  await browser.start({});
+  sockets[0].ws.emit("close", {});
+  const again = await browser.start({ url: "https://example.com/" });
+  assert.equal(again.running, true);
+  assert.equal(sockets.length, 2);
+  assert.equal(page.url, "https://example.com/");
+  const { ws } = sockets[1];
+  const send = ws.send.bind(ws);
+  ws.send = (raw) => {
+    const msg = JSON.parse(raw);
+    if (msg.method !== "DOM.getDocument") return send(raw);
+    queueMicrotask(() => ws.emit("message", { data: JSON.stringify({ id: msg.id, error: { code: -32000, message: "broken" } }) }));
+  };
+  await assert.rejects(browser.click({ selector: "#a" }), { code: "cdp_error", message: "CDP DOM.getDocument failed: broken" });
+});

@@ -247,6 +247,37 @@ export function legacyExclusions(computerId) {
   return [...new Set(keys)];
 }
 
+export const savedBlocks = (computerId) => blockNames([
+  ...Object.entries(persistedEntries(computerId)),
+  ["scope:foreground", load().computers[computerId]?.foreground ?? {}],
+]);
+export const sessionBlockNames = (computerId) => blockNames(session.get(sessionKey(computerId)) ?? []);
+function blockNames(entries) {
+  const blocks = new Map();
+  for (const [key, entry] of entries) {
+    if (entry.decision !== "deny") continue;
+    const id = key === "scope:foreground" ? key : JSON.stringify([entry.at, entry.name ?? null]);
+    const keys = blocks.get(id)?.keys ?? [];
+    blocks.set(id, { name: entry.name, keys: [...keys, key] });
+  }
+  return [...blocks.values()].map(({ name, keys }) => {
+    if (keys[0] === "scope:foreground") return null;
+    if (typeof name === "string" && name.trim()) return name.trim();
+    const pick = ["name:", "bundle:"].map((kind) => keys.find((key) => key.startsWith(kind))).find(Boolean);
+    return pick ? pick.slice(pick.indexOf(":") + 1) : keys[0].replace(/^pid:/, "process ");
+  });
+}
+export function clearSavedBlocks(computerId) {
+  let removed = 0;
+  update((data) => {
+    const saved = data.computers[computerId];
+    for (const [key, entry] of Object.entries(saved?.apps ?? {})) if (entry?.decision === "deny") { delete saved.apps[key]; removed++; }
+    if (saved?.foreground?.decision === "deny") { delete saved.foreground; removed++; }
+    if (!removed) return false;
+  });
+  return { removed };
+}
+
 /**
  * The newest decision among matching keys wins — session entries are checked
  * alongside persisted ones, so "always deny" followed by "allow once" yields

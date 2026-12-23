@@ -1641,7 +1641,7 @@ function confirmationCheck(computer, name, args, control = activatedControl(comp
   const { computer: _computer, _step_pacing, post_action_wait, ...callArgs } = args;
   const target = callArgs.target?.type === "element" ? { type: "element", state_id: callArgs.target.state_id ?? latestStateByComputer.get(computer.id), index: callArgs.target.index } : null;
   if (target) callArgs.target = target;
-  const hash = crypto.createHash("sha256").update(stableJson([computer.id, name, callArgs, control.label, [control.app?.pid, control.app?.bundle_id, control.app?.name]])).digest("hex");
+  const hash = crypto.createHash("sha256").update(stableJson([computer.id, name, callArgs, control.label, [control.app?.pid, control.app?.bundle_id, control.app?.name], control.page ?? null])).digest("hex");
   const now = Date.now();
   for (const [token, entry] of confirmations) if (entry.expires <= now) confirmations.delete(token);
   for (const [token, entry] of confirmations) {
@@ -1679,6 +1679,30 @@ async function focusedControlCheck(computer, name, args, focusedOf) {
   if (presses > 1 && isStrict()) return confirmationCheck(computer, name, args, { label: label ?? (role || "the focused control"), last: label ?? role, app: ctl.app ?? null }, true, presses);
   if (!label) return;
   confirmationCheck(computer, name, args, { label, last: label, app: ctl.app ?? null }, true);
+}
+
+async function browserControlCheck(computer, name, args, controlOf) {
+  if (computer.owned === true) return;
+  const presses = name === "browser_click" || (name === "browser_type" && Boolean(args.enter))
+    || (name === "browser_key" && String(args.key ?? "").split("+").some(activatingKey));
+  if (!presses) return;
+  const { selector, point, key } = args;
+  const pressed = await controlOf({ tool: name, ...(selector !== undefined ? { selector } : {}), ...(point !== undefined ? { point } : {}), ...(key !== undefined ? { key } : {}) });
+  const label = pressed?.names?.find((text) => IRREVERSIBLE_LABEL.test(text));
+  if (!label) return;
+  let site = null;
+  try { site = new URL(pressed.url).host || null; } catch {}
+  confirmationCheck(computer, name, args, { label: label.slice(0, 200), last: label, app: { name: site ? `the built-in browser (${site})` : "the built-in browser" }, page: [pressed.tab, pressed.document, pressed.url] }, true);
+}
+
+function remoteBrowserControl(remoteCall, sink) {
+  return async (args) => {
+    const r = await remoteCall({ tool: "browser_control", args }, { timeoutMs: 30_000 });
+    if (r?.ok) return r.data ?? null;
+    const code = r?.error?.code ?? "remote_error";
+    if (code === "unsupported_on_platform" || code === "tool_not_allowed") { sink.focusGate = "unavailable"; return null; }
+    throw new ServerError(code, r?.error?.message ?? "the control on the page could not be read");
+  };
 }
 
 function remoteFocusedControl(remoteCall, sink) {
@@ -2291,6 +2315,7 @@ async function callTool(params, bindWhen = null) {
       if (name === "app_script" && decided?.approvalToken) wireArgs.approvalToken = decided.approvalToken;
       if (!helperOwnsConsent && (computer.transport === "local" || computer.transport === "ssh")) await inputOwnerCheck(computer, name, wireArgs, remoteInputOwner(computer, remoteCall));
       await focusedControlCheck(computer, name, wireArgs, remoteFocusedControl(remoteCall, sink));
+      await browserControlCheck(computer, name, wireArgs, remoteBrowserControl(remoteCall, sink));
       throwIfAborted();
       await assertCurrentRoute(computer, binding);
       // Re-check the kill switch: a stop that arrived while the executor was
@@ -2404,6 +2429,7 @@ async function callTool(params, bindWhen = null) {
       if (computer.transport === "local" && typeof backend.input_owner === "function") await inputOwnerCheck(computer, name, prepared, (query) => backend.input_owner(query));
       if (typeof backend.focused_control === "function") await focusedControlCheck(computer, name, prepared, () => backend.focused_control());
       else if (prepared.target == null && activationCount(name, prepared)) sink.focusGate = "unavailable";
+      if (typeof backend.browser_control === "function") await browserControlCheck(computer, name, prepared, (query) => backend.browser_control(query));
       throwIfAborted();
       await assertCurrentRoute(computer, binding);
       if (controlStopped && !READ_ONLY_TOOLS.has(name)) throw new ServerError("control_stopped", "stop_computer_control is active; no further actions are permitted this session");

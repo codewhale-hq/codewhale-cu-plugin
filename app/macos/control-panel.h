@@ -700,11 +700,29 @@ static BOOL cuStateUnbranded(NSDictionary *state) {
   NSDictionary *snapshot=cuTrustSnapshot();
   BOOL showHistory=self.historyButton.state==NSControlStateValueOn;
   NSArray *records=[(cuHostTrustRecords?:@[]) filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *record, NSDictionary *bindings) { return showHistory || [record[@"decision"] isEqual:@"allow"]; }]];
-  NSDictionary *viewState=@{@"snapshot":snapshot,@"records":records,@"authenticating":@(self.trustAuthContext!=nil),@"actionError":self.trustActionError?:@"",@"connected":@(cuControlFD>=0),@"unbranded":@(self.unbrandedEnabled)};
+  NSDictionary *blocks=[self.state[@"savedBlocks"] isKindOfClass:NSDictionary.class]?self.state[@"savedBlocks"]:@{};
+  BOOL hasBlocks=[blocks[@"count"] isKindOfClass:NSNumber.class] && [blocks[@"count"] integerValue]>0;
+  NSDictionary *viewState=@{@"savedBlocks":blocks,@"snapshot":snapshot,@"records":records,@"authenticating":@(self.trustAuthContext!=nil),@"actionError":self.trustActionError?:@"",@"connected":@(cuControlFD>=0),@"unbranded":@(self.unbrandedEnabled)};
   if([self.renderedHosts isEqual:viewState]) return;
-  BOOL recordsChanged=![self.renderedHosts[@"records"] isEqual:records];
+  BOOL recordsChanged=![self.renderedHosts[@"records"] isEqual:records] || ![self.renderedHosts[@"savedBlocks"] isEqual:blocks];
   self.renderedHosts=viewState;
   for(NSView *row in [[self.hostRows.arrangedSubviews copy] autorelease]) { [self.hostRows removeArrangedSubview:row]; [row removeFromSuperview]; }
+  if(hasBlocks) {
+    NSMutableArray *names=[NSMutableArray array];
+    for(id name in [blocks[@"names"] isKindOfClass:NSArray.class]?blocks[@"names"]:@[]) if([name isKindOfClass:NSString.class]) [names addObject:cuConsentClean(name,80)];
+    if([blocks[@"foreground"] isKindOfClass:NSNumber.class] && [blocks[@"foreground"] boolValue]) [names addObject:@"foreground control"];
+    NSInteger more=[blocks[@"count"] integerValue]-(NSInteger)names.count;
+    NSString *listed=[names componentsJoinedByString:@", "];
+    if(more>0) listed=[listed stringByAppendingFormat:@" and %ld more",(long)more];
+    NSTextField *title=cuLabel(@"Blocked apps",13,NSFontWeightMedium);
+    NSTextField *detail=cuLabel(listed,11,NSFontWeightRegular); detail.textColor=NSColor.secondaryLabelColor;
+    detail.toolTip=@"Blocks for connections without their own entry in this list.";
+    for(NSView *label in @[title,detail]) [label.widthAnchor constraintEqualToConstant:412].active=YES;
+    NSButton *lift=cuButton(@"Remove app blocks…",self,@selector(clearSavedBlocks:)); lift.enabled=self.trustAuthContext==nil && cuControlFD>=0;
+    lift.toolTip=@"Remove these blocks after Touch ID or your Mac password.";
+    lift.accessibilityLabel=[@"Remove app blocks for " stringByAppendingString:listed];
+    [self.hostRows addArrangedSubview:cuStack(@[title,detail,lift],NSUserInterfaceLayoutOrientationVertical,6)];
+  }
   if(!records.count) {
     NSTextField *empty=cuLabel([self.state[@"approval"] isEqual:@"strict"]?@"No trusted hosts.\nYour agent will ask the first time it needs to use this Mac.":@"Your agent can use apps you have not excluded. Pause or Stop ends access at any time, and macOS Accessibility and Screen Recording stay yours to grant.",12,NSFontWeightRegular);
     [empty.widthAnchor constraintEqualToConstant:412].active=YES;
@@ -776,6 +794,21 @@ static BOOL cuStateUnbranded(NSDictionary *state) {
       if(success) { if(clearExclusions) cuClearHostExclusions(host[@"publicKey"]); else cuTrustHost(host); cuSendJSON(cuTrustSnapshot()); cuSend(@"status"); }
       else self.trustActionError=@"Nothing was approved. Changing host access requires Touch ID or your Mac password.";
       [self renderHosts]; [host release]; [context release];
+    });
+  }];
+}
+- (void)clearSavedBlocks:(id)sender {
+  if(self.trustAuthContext) return;
+  self.trustActionError=nil;
+  LAContext *context=[LAContext new]; self.trustAuthContext=context; context.localizedFallbackTitle=@"Use Password";
+  [self renderHosts];
+  [context evaluatePolicy:LAPolicyDeviceOwnerAuthentication localizedReason:@"remove the app blocks, allowing connected agents to operate those apps" reply:^(BOOL success,NSError *error) {
+    dispatch_async(dispatch_get_main_queue(),^{
+      if(self.trustAuthContext!=context) { [context release]; return; }
+      self.trustAuthContext=nil;
+      if(success) { cuSend(@"clear_saved_blocks"); cuSend(@"status"); }
+      else self.trustActionError=@"Nothing was removed. Lifting a block requires Touch ID or your Mac password.";
+      [self renderHosts]; [context release];
     });
   }];
 }

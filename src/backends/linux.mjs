@@ -1406,6 +1406,7 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
     browser_navigate: browser.navigate,
     browser_snapshot: browser.snapshot,
     browser_click: browser.click,
+    browser_control: browser.control,
     browser_type: browser.type,
     browser_key: browser.key,
     browser_scroll: browser.scroll,

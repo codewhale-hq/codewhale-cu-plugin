@@ -68,6 +68,14 @@ removal if the session was not connected at the time and the app then starts
 while the Keychain cannot be read. In both cases the restriction can be removed
 again. The rest was checked with a real Mac app; those two cases were not.
 
+Blocks saved while the app was not running or by an older version, and blocks of
+connected agents that have no entry of their own in the list of trusted hosts, are
+shown in the Mac app under "Trusted hosts & diagnostics…" as "Blocked apps".
+"Remove app blocks…" lifts all of them after Touch ID or your Mac password. An
+agent cannot lift them. The Windows and Linux apps have no such button: there a
+saved block is lifted by answering the agent's request to revoke it, or by removing
+its entry from `consent.json` in the Computer Use folder.
+
 **Known gap on macOS:** a block made with `remember` while the Computer Use app
 is not running is not passed on if that session ends before the app starts.
 Later sessions of a connection that is already saved as trusted can then use the
@@ -265,7 +273,18 @@ the default local flow. Shared-input yielding still applies to both.
   reference, coordinate click, key press or menu call does not notice it, so
   check the page before pressing. A coordinate click is matched
   against the latest observation only; a control never observed, a label in
-  another language, or an unlabelled icon is not recognized. The prompt that
+  another language, or an unlabelled icon is not recognized. In the built-in
+  browser the page itself is asked which control a click, Enter or space would
+  press, including the submit button of the form that Enter would send, and
+  frames inside the page. The approval holds for that page and address; an order
+  that changes without loading a new page is not noticed unless the label or
+  address changes. A button whose label counts down, or a page that keeps
+  changing its address, asks again every time, so press it yourself. A label
+  is read up to 240 characters on a button, 80 on a link and 60 on a plain
+  element; text that exists only in a style sheet is not read. A page that sends an
+  order from a script when another key is pressed, or without a labelled control,
+  is not recognized. A desktop helper older than this version cannot answer, so
+  the click goes ahead with `focus_gate:"unavailable"`. The prompt that
   confirms it is the host's `consent` approval card (on macOS under a host
   without one, the native dialog), so the host must never auto-approve
   `consent allow`.

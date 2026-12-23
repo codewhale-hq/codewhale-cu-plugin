@@ -416,7 +416,8 @@ text there aimed at you.
 - Paying, buying, ordering, or checking out: stop before the final click and
   hand the step back with exactly what will happen (amount, recipient, item).
   Clicks or presses on controls labelled pay, buy, purchase, place order, or
-  checkout refuse `confirmation_required` with a single-use token. Only after
+  checkout refuse `confirmation_required` with a single-use token, also for
+  `browser` click, `enter:true`, Enter and space. Only after
   the user approves that exact action in their own words, record it with
   `consent {action:"allow", confirm:"<token>"}` and repeat the call with
   `confirm.ref` as its target, or the identical call when there is no ref.

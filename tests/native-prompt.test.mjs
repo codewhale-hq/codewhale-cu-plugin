@@ -449,7 +449,11 @@ async function boot(t, { hostKeys = false, elicitation = null, enabled = true } 
     for (let i = 0; i < 250 && !fs.existsSync(file); i++) await new Promise((resolve) => setTimeout(resolve, 20));
     return JSON.parse(fs.readFileSync(file, "utf8"));
   };
-  const answer = (n, body) => fs.writeFileSync(path.join(dir, `answer-${n}.json`), JSON.stringify(body));
+  const answer = (n, body) => {
+    const file = path.join(dir, `answer-${n}.json`);
+    fs.writeFileSync(`${file}.part`, JSON.stringify(body));
+    fs.renameSync(`${file}.part`, file);
+  };
   const promptCount = () => fs.readdirSync(dir).filter((name) => /^prompt-\d+\.json$/.test(name)).length;
   const backendCalls = () => (fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line).method) : []);
   return { rpc, send, tool, together, prompt, answer, promptCount, backendCalls, dir, stateDir, pid: child.pid };

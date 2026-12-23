@@ -25,6 +25,7 @@ macOS, checked with a simulated Mac app and a test build of the real Mac app on 
 
 - **A blocked app stays blocked on a Mac:** An app blocked before the Computer Use app was running, or before it restarted, could be read and captured again with no warning. The connection now sends its blocks again before it asks for anything else. This also covers blocks made while Computer Use is stopped or has quit, and blocks the Mac app could not save.
 - **Removing app restrictions in the Mac app is final:** Blocks from before the removal are not sent again by a connected session, or once the Mac app has saved them. Removal now also works when the connection had done nothing but block an app.
+- **Saved app blocks can be lifted in the Mac app:** Blocks saved from an earlier session had no way to be removed. "Trusted hosts & diagnostics…" now lists them as "Blocked apps", with "Remove app blocks…" behind Touch ID or your Mac password. An agent that tries to revoke a block is told that it stays.
 - **A block the Mac app cannot store** (a name with invisible characters, an unusual bundle id, or more than 128 exclusions) is kept for the session instead of shutting a trusted connection out of every app. This needs the updated Mac app: with 0.17.6 or earlier, such a block now shuts every trusted connection out until the session that made it ends, not only until the app restarts.
 - **`consent` status** lists blocks the Computer Use app may not have yet as `blocks_not_applied_yet`.
 - One gap remains for blocks remembered from an earlier session. See [limitations](docs/LIMITATIONS.md).
@@ -48,6 +49,8 @@ All platforms:
 - **Scripts keep apps apart:** A `cu.app(...)` handle no longer types into another app opened later in the script (`handle_not_bound`).
 - **Reading:** Batch checks see control descriptions and controls beyond the first page. `since: "latest"` no longer compares part of a window with the whole. Asking for OCR with a screenshot keeps the screenshot's coordinates.
 - **Text in other scripts is not garbled** when a long reply arrives in pieces.
+- **The built-in browser asks before a purchase:** A click, Enter or space on "Buy now", "Place order" and similar now needs your approval in `browser` too, as it already did in desktop apps. This includes sending a form with Enter, and buttons inside frames such as payment widgets. Update the desktop app and the plugin together for this.
+- **Closing the built-in browser's window no longer leaves it stuck:** `browser start` opens a new tab. Other actions say the tab was closed (`browser_tab_closed`) instead of showing an internal error.
 - **`browser`:** A page that times out while loading no longer crashes the server, a cancelled start can be repeated, and asking for a tab that has closed keeps the current one.
 - **After an hour without use,** a session asks for its app to be opened again; before, it could not be used any more.
 - **Drags end where they were told to on Windows and Linux:** `pointer up` with a position released the button at the old position.

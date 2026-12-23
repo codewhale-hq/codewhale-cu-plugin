@@ -25,6 +25,11 @@ export function create() {
       return element ? { found: true, element } : { found: false, element: null, reason: "not_found" };
     };
   }
+  if (process.env.SHOP_PAGE) {
+    const note = (method, args) => fs.appendFileSync(process.env.FAKE_BACKEND_CALLS, JSON.stringify({ method, args }) + "\n");
+    backend.browser_control = async (args) => { note("browser_control", args); return JSON.parse(fs.readFileSync(process.env.FAKE_BACKEND_CONTROL, "utf8")).page; };
+    for (const name of ["browser_click", "browser_type", "browser_key"]) backend[name] = async (args) => { note(name, args); return { action_sent: true }; };
+  }
   if (process.env.SCOPE_ROOT) {
     const observe = backend.get_app_state.bind(backend);
     backend.get_app_state = async (args) => {

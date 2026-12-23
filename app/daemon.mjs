@@ -199,8 +199,28 @@ function updateHostTrust(message) {
     else if (pending.keys.every(key => saved.exclusions.includes(key))) pending.finish();
   }
 }
+const wire = (value) => JSON.stringify(value, (_key, item) => typeof item === "string" ? item.toWellFormed() : item);
+function savedBlockNames() {
+  try {
+    const all = [...consent.savedBlocks("local"), ...[...leases].filter(([, lease]) => !hasOwnRestrictions(lease)).flatMap(([sessionId]) => consent.withSession(sessionId, () => consent.sessionBlockNames("local")))];
+    const names = [...new Map(all.map((name) => [name?.toLowerCase() ?? null, name]).reverse()).values()].reverse();
+    return { count: names.length, foreground: names.includes(null), names: names.filter((name) => name !== null).slice(0, 12).map((name) => [...name].slice(0, 80).join("")) };
+  } catch { return null; }
+}
+const hasOwnRestrictions = (lease) => Boolean(lease.host?.persistent) && trustedHosts.get(lease.host.publicKey)?.decision === "allow";
+function clearSavedBlocks() {
+  consent.clearSavedBlocks("local");
+  for (const [sessionId, lease] of leases) {
+    if (hasOwnRestrictions(lease)) continue;
+    consent.withSession(sessionId, () => consent.clearSessionDenials("local"));
+    lease.lifts += 1;
+    if (!lease.socket.destroyed) lease.socket.write(JSON.stringify({ lifts: lease.lifts }) + "\n");
+    lease.exclusions = [];
+    if (lease.approved) consent.setHostAccess(sessionId, { persisted: false, exclusions: [] });
+  }
+}
 function storableExclusions(publicKey, keys) {
-  const storable = keys.filter(key => [...key].length <= 240 && !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(key) && /^(?:scope:foreground$|name:.*\S|bundle:[a-z0-9._-]+$)/.test(key));
+  const storable = keys.filter(key => [...key].length <= 240 && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(key) && /^(?:scope:foreground$|name:.*\S|bundle:[a-z0-9._-]+$)/.test(key));
   const exclusions = [...new Set([...trustedHosts.get(publicKey).exclusions, ...storable])];
   const hosts = [...trustedHosts.values()].map(host => host.publicKey === publicKey ? { ...host, exclusions } : host);
   return exclusions.length <= 128 && Buffer.byteLength(JSON.stringify({ version: 1, hosts }).replaceAll("/", "\\/")) <= 49152 ? storable : [];
@@ -372,7 +392,7 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
     const demoMode = effectiveDemoMode();
     const unbranded = effectiveUnbranded();
     return { ...controlStatus(), approval: approvalMode(), settings: { ...readSettings(), unbranded, demoMode }, unbranded, demoMode, version: APP_VERSION, checking, backgroundCheck, error: controlError,
-      consent: consentController.activePromptPayload(),
+      consent: consentController.activePromptPayload(), savedBlocks: savedBlockNames(),
       update: update ? { available: update.available, version: update.version, message: update.message, busy: updating } : null };
   };
   let lastPushedStatus = null;
@@ -380,7 +400,7 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
     if (error) controlError = String(error.message ?? error).slice(0, 400);
     if (!canWrite()) return;
     const payload = status();
-    const serialized = JSON.stringify(payload);
+    const serialized = wire(payload);
     if (id === undefined) {
       if (serialized === lastPushedStatus) return;
       lastPushedStatus = serialized;
@@ -388,7 +408,7 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
       return;
     }
     lastPushedStatus = serialized;
-    controlOut.write(JSON.stringify({ id, ...payload }) + "\n");
+    controlOut.write(wire({ id, ...payload }) + "\n");
   };
   notifyControlState = () => send(undefined);
   notifyHostExclusion = (publicKey, keys) => {
@@ -440,6 +460,9 @@ if (controlChannelMode === "3" || controlChannelMode === "stdio") {
         } catch (error) {
           send(id, error);
         }
+      }
+      else if (command === "clear_saved_blocks") {
+        try { clearSavedBlocks(); controlError = null; send(id); } catch (error) { send(id, error); }
       }
       else if (command === "set_approval_mode") {
         try {
@@ -705,6 +728,7 @@ async function serve(conn) {
             ? consentController.request(req, { signal: AbortSignal.any([controller.signal, lease.controller.signal]) })
             : req.tool === "consent_deny" || hostTrustEnabled ? consentController.deny(req) : consentController.revoke(req));
           const host = lease.host;
+          if (req.tool === "consent_revoke" && hostTrustEnabled && reply.ok) reply.note = "This stays blocked. Only the person can lift a block, in the Computer Use app under Trusted hosts & diagnostics.";
           if (leases.get(req.sessionId) !== lease || controller.signal.aborted) reply = { ok: false, error: { code: "cancelled", message: "The connection ended before the permission change completed." } };
           if (["consent_deny", "consent_revoke"].includes(req.tool) && reply.ok && host?.persistent && lease.authenticated && trustedHosts.get(host.publicKey)?.decision === "allow") {
             const keys = req.scope === "foreground" ? ["scope:foreground"] : (reply.keys ?? []).filter(key => !key.startsWith("pid:"));

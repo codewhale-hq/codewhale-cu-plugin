@@ -293,3 +293,54 @@ test("the live view of a blocked app is refused without the helper app", async (
   assert.equal(refused.structuredContent.error_code, "app_denied", JSON.stringify(refused));
   assert.doesNotMatch(JSON.stringify(refused), /AA==/);
 });
+
+const SHOP = { names: ["→", "Place your order"], url: "https://shop.example/pay", document: "D1", tab: "T1" };
+const PRESSES = {
+  click: { action: "click", selector: "#buy" },
+  point: { action: "click", point: { x: 10, y: 20 } },
+  enter: { action: "type", selector: "#card", text: "4", enter: true },
+  key: { action: "key", key: "Return" },
+  space: { action: "key", key: "space" },
+};
+for (const [how, args] of Object.entries(PRESSES)) {
+  test(`the built-in browser asks before a purchase and admits it once: ${how}`, async (t) => {
+    const s = await start(t, { SHOP_PAGE: "1" });
+    const page = (change = {}) => fs.writeFileSync(s.control, JSON.stringify({ page: { ...SHOP, ...change } }));
+    const sent = () => s.calls().filter((call) => ["browser_click", "browser_type", "browser_key"].includes(call.method)).length;
+    const press = () => s.tool("browser", args);
+    page();
+    const asked = await press();
+    assert.equal(asked.error?.code, "confirmation_required", JSON.stringify(asked));
+    assert.match(asked.error.message, /Place your order.*shop\.example/);
+    assert.equal(sent(), 0);
+    await s.tool("consent", { action: "allow", confirm: asked.confirm.token });
+    page({ document: "D2" });
+    assert.equal((await press()).error?.code, "confirmation_required", "another page asks again");
+    page();
+    assert.equal((await press()).ok, true);
+    assert.equal(sent(), 1);
+    assert.equal((await press()).error?.code, "confirmation_required", "one approval admits one purchase");
+    assert.equal(sent(), 1);
+    page({ names: ["Continue shopping"] });
+    assert.equal((await press()).ok, true);
+    assert.equal(sent(), 2);
+  });
+}
+
+test("batches and scripts ask before a purchase in the built-in browser", async (t) => {
+  const s = await start(t, { SHOP_PAGE: "1" });
+  fs.writeFileSync(s.control, JSON.stringify({ page: SHOP }));
+  const batch = await s.tool("run_actions", { steps: [{ tool: "browser", args: PRESSES.click }] });
+  assert.match(JSON.stringify(batch), /confirmation_required/);
+  const script = await s.tool("run_script", { code: `return await cu.call("browser", ${JSON.stringify(PRESSES.click)})` });
+  assert.match(JSON.stringify(script), /confirmation_required/);
+  assert.equal(s.calls().filter((call) => call.method === "browser_click").length, 0);
+});
+
+test("typing and other keys in the built-in browser are not held up", async (t) => {
+  const s = await start(t, { SHOP_PAGE: "1" });
+  fs.writeFileSync(s.control, JSON.stringify({ page: SHOP }));
+  assert.equal((await s.tool("browser", { action: "type", text: "4242" })).ok, true);
+  assert.equal((await s.tool("browser", { action: "key", key: "Tab" })).ok, true);
+  assert.equal(s.calls().filter((call) => call.method === "browser_control").length, 0);
+});
