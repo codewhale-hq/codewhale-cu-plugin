@@ -94,7 +94,7 @@ function desktop(t, engine, { apps, windows }) {
     run: async (cmd, args) => cmd === "python3" && args[0] === "-c" ? python(args) : (input.push(cmd), { code: 1, stdout: "", stderr: "" }),
     startAgent: () => link,
   } });
-  return { backend, input, sent: () => fs.existsSync(actions) ? fs.readFileSync(actions, "utf8").trim().split("\n") : [] };
+  return { backend, input, sent: () => fs.existsSync(actions) ? fs.readFileSync(actions, "utf8").trim().split(/\r?\n/) : [] };
 }
 
 function win({ id, pid, name, comm = name, title = name, client, shadow = null, viewable = true }) {
