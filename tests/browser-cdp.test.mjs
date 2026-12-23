@@ -747,3 +747,22 @@ test("start listens for the page load before it navigates, and reopens a tab tha
   assert.equal(started.verified, true);
   assert.equal(started.activeTab.id, "T2");
 });
+
+test("navigate leaves a page that no longer answers without waiting for it", { timeout: 10_000 }, async (t) => {
+  const page = pageState();
+  let ws, enabled = 0;
+  const { browser, sockets } = harness(t, { script: {
+    ...defaultScript(page),
+    "Page.enable": () => (enabled++ ? undefined : {}),
+    "Page.navigate": (p) => {
+      page.url = p.url;
+      setTimeout(() => ws.event("Page.loadEventFired", {}, "S1"), 5);
+      return { frameId: "F1" };
+    },
+  } });
+  await browser.start({});
+  ws = sockets[0].ws;
+  assert.equal((await browser.navigate({ url: "https://example.com/frozen" })).verified, true);
+  assert.equal((await browser.navigate({ url: "https://example.com/next" })).verified, true);
+  assert.equal(ws.sentOf("Page.navigate").length, 2);
+});

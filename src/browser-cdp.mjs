@@ -454,8 +454,10 @@ export function createBrowser({
     }
   }
   async function waitLoad(timeoutMs) {
-    await state.channel.send("Page.enable", {}, state.sessionId).catch((error) => { if (error?.code === "browser_tab_closed") throw error; });
-    state.pageEnabled = true;
+    if (!state.pageEnabled) {
+      try { await state.channel.send("Page.enable", {}, state.sessionId); state.pageEnabled = true; }
+      catch (error) { if (error?.code === "browser_tab_closed") throw error; }
+    }
     const promise = state.channel.waitFor("Page.loadEventFired", { sessionId: state.sessionId, timeoutMs });
     promise.catch(() => {});
     return { promise };
