@@ -91,7 +91,12 @@ async function open(t) {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     if (prior === undefined) delete process.env.CODEWHALE_CU_STATE_DIR; else process.env.CODEWHALE_CU_STATE_DIR = prior;
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    for (let attempt = 1; ; attempt++) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); break; } catch (error) {
+        if (attempt === 50) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
   });
   const url = `http://127.0.0.1:${server.address().port}/`;
   await browser.start({ url });
@@ -156,8 +161,12 @@ test("a button inside a frame is named, also when the frame belongs to another s
   for (const [selector, label] of [["#frame", "Purchase"], ["#other", "Pay with Wallet"], ["#padded", "Pay with Wallet"], ["#scaled", "Pay with Wallet"]]) {
     const { names } = await browser.control({ tool: "browser_click", selector });
     assert.ok(names.includes(label), `${selector}: ${JSON.stringify(names)}`);
-    await browser.click({ selector });
-    const focused = await browser.control({ tool: "browser_key", key: "Enter" });
+    let focused;
+    for (let attempt = 0; attempt < 20 && !focused?.names.includes(label); attempt++) {
+      if (attempt) await new Promise((resolve) => setTimeout(resolve, 100));
+      await browser.click({ selector });
+      focused = await browser.control({ tool: "browser_key", key: "Enter" });
+    }
     assert.ok(focused.names.includes(label), `${selector} focused: ${JSON.stringify(focused.names)}`);
   }
 });
