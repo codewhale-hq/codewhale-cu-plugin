@@ -14,7 +14,8 @@ publication verdict.
 
 ### 0.17.7 — candidate, 2026-12-22
 
-Not signed, tagged or published. Contents: the Windows work in pull request
+Signed, notarized and installed on the maintainer Mac; not tagged or
+published. Contents: the Windows work in pull request
 26, the macOS app-block fix in pull request 28, the Linux fixes for issues 29
 and 30, the fixes from a review of the server, helper and platform code listed
 in the changelog, and this version change.
@@ -54,8 +55,20 @@ across restarts, with and without saved trust, saving to and removing from a
 Keychain, a block the app cannot store, and a locked Keychain. Without the fix
 a blocked app was captured.
 
-Open: the macOS app has not been signed, notarized or installed for this
-version. In the Mac check trust was seeded and restrictions were removed by a
+Signed build from `1ed248bd6f286febde44c3db9e5f60477610cbec`, runtime
+`8804b359f3d3113e`: [three-platform CI](https://github.com/codewhale-hq/codewhale-cu-plugin/actions/runs/51214739222)
+passed (895 tests each; macOS 860 pass / 35 skip, Linux 826 / 69, Windows 809
+/ 86 plus 12 controlled checks; zero failures). Apple accepted the app as
+`02cf33de-12a3-47c6-8f8e-bad6db5226ce`; it is stapled, universal and Gatekeeper
+`Notarized Developer ID`. Mac ZIP `9de97ebc920e…`. No disk image was made.
+Installed over 0.17.6 on macOS 27.3: the app reports 0.17.7, both permissions
+carried over and the block list was unchanged. Through the installed app and
+in the background, Calculator read back 6 × 7 = 42 by button and 12 + 30 = 42
+by key; in TextEdit select all, typing accented and Chinese text and undo gave
+the expected text, and a 5.9 second recording kept 4 seconds without movement.
+
+Open: a block that needs Touch ID was not tried in the signed app. In the Mac
+check trust was seeded and restrictions were removed by a
 test hook, so the Touch ID steps and the login Keychain were not exercised;
 the ad-hoc builds had no Accessibility permission, so reads were checked by
 screenshot. A block made with `remember` while the app is closed can still be
