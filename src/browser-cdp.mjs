@@ -303,6 +303,7 @@ export function makeChannel(ws) {
   const pending = new Map();
   const listeners = new Map();
   let closed = false;
+  const tabClosed = (extra) => Object.assign(new ExecError("the tab this session was using was closed — run browser {action:\"start\"} to open a new one"), { code: "browser_tab_closed", ...extra });
   const failAll = (reason) => {
     closed = true;
     for (const entry of [...pending.values()]) entry.reject(Object.assign(new ExecError(reason), { code: "browser_not_running" }));
@@ -314,10 +315,13 @@ export function makeChannel(ws) {
     if (msg.id != null && pending.has(msg.id)) {
       const entry = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.error && entry.inPage && /Session with given id not found/i.test(String(msg.error.message))) entry.reject(Object.assign(new ExecError("the tab this session was using was closed — run browser {action:\"start\"} to open a new one"), { code: "browser_tab_closed", cdp: msg.error }));
+      if (msg.error && entry.inPage && /Session with given id not found/i.test(String(msg.error.message))) entry.reject(tabClosed({ cdp: msg.error }));
       else if (msg.error) entry.reject(Object.assign(new ExecError(`CDP ${entry.method} failed: ${msg.error.message}`), { code: "cdp_error", cdp: msg.error }));
       else entry.resolve(msg.result ?? {});
       return;
+    }
+    if (msg.method === "Target.detachedFromTarget" && msg.params?.sessionId) {
+      for (const entry of [...pending.values()]) if (entry.sessionId === msg.params.sessionId) entry.reject(tabClosed({ requestDispatched: true }));
     }
     if (msg.method) for (const fn of listeners.get(msg.method) ?? []) fn(msg);
   });
@@ -344,7 +348,7 @@ export function makeChannel(ws) {
         const finish = () => { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); pending.delete(id); };
         const onAbort = () => { finish(); reject(Object.assign(new ExecError("computer request cancelled"), { code: "cancelled", requestDispatched: true })); };
         pending.set(id, {
-          method, inPage: Boolean(sessionId),
+          method, sessionId, inPage: Boolean(sessionId),
           resolve: (value) => { finish(); resolve(value); },
           reject: (error) => { finish(); reject(error); },
         });
@@ -364,6 +368,7 @@ export function makeChannel(ws) {
           signal?.removeEventListener("abort", onAbort);
           const list = listeners.get(method) ?? [];
           listeners.set(method, list.filter((fn) => fn !== handler));
+          stopWatching();
         };
         const onAbort = () => { done(); reject(Object.assign(new ExecError("computer request cancelled"), { code: "cancelled" })); };
         const handler = (msg) => {
@@ -371,6 +376,11 @@ export function makeChannel(ws) {
           done();
           resolve(msg.params ?? {});
         };
+        const stopWatching = sessionId ? this.on("Target.detachedFromTarget", (msg) => {
+          if (msg.params?.sessionId !== sessionId) return;
+          done();
+          reject(tabClosed());
+        }) : () => {};
         const timer = setTimeout(() => {
           done();
           reject(Object.assign(new ExecError(`timed out waiting for ${method}`), { code: "timeout" }));
@@ -444,9 +454,11 @@ export function createBrowser({
     }
   }
   async function waitLoad(timeoutMs) {
-    await state.channel.send("Page.enable", {}, state.sessionId).catch(() => {});
+    await state.channel.send("Page.enable", {}, state.sessionId).catch((error) => { if (error?.code === "browser_tab_closed") throw error; });
     state.pageEnabled = true;
-    return state.channel.waitFor("Page.loadEventFired", { sessionId: state.sessionId, timeoutMs });
+    const promise = state.channel.waitFor("Page.loadEventFired", { sessionId: state.sessionId, timeoutMs });
+    promise.catch(() => {});
+    return { promise };
   }
   async function bindTab(url, reused, { adopt = true } = {}) {
     // A fresh launch already came with one about:blank tab — adopt it instead
@@ -465,8 +477,7 @@ export function createBrowser({
     state.domEnabled = false;
     let verified = true;
     if (url && url !== "about:blank") {
-      const load = waitLoad(loadTimeout());
-      load.catch(() => {});
+      const { promise: load } = await waitLoad(loadTimeout());
       await state.channel.send("Page.navigate", { url }, sessionId);
       verified = await load.then(() => true).catch(() => false);
     }
@@ -498,8 +509,7 @@ export function createBrowser({
     state.domEnabled = false;
     let verified = true;
     if (url && url !== "about:blank") {
-      const load = waitLoad(loadTimeout());
-      load.catch(() => {});
+      const { promise: load } = await waitLoad(loadTimeout());
       await state.channel.send("Page.navigate", { url }, sessionId);
       verified = await load.then(() => true).catch(() => false);
     }
@@ -725,7 +735,7 @@ export function createBrowser({
         }
         if (url) {
           try { await this.navigate({ url: target }); } catch (error) {
-            if (error?.code !== "browser_tab_closed") throw error;
+            if (error?.code !== "browser_tab_closed" && await tabIsOpen()) throw error;
             return reopen();
           }
         }
@@ -834,12 +844,14 @@ export function createBrowser({
     async navigate({ url } = {}) {
       requireRunning();
       const target = checkBrowserUrl(url);
-      const loadPromise = target === "about:blank" ? null : waitLoad(loadTimeout());
-      loadPromise?.catch(() => {});
+      const loadPromise = target === "about:blank" ? null : (await waitLoad(loadTimeout())).promise;
       await state.channel.send("Page.navigate", { url: target }, state.sessionId);
       let verified = true;
       if (loadPromise) {
-        try { await loadPromise; } catch (error) { verified = false; void error; }
+        try { await loadPromise; } catch (error) {
+          if (error?.code === "browser_tab_closed") throw Object.assign(error, { requestDispatched: true });
+          verified = false;
+        }
       }
       const info = await targetInfo(state.targetId).catch(() => ({ url: target, title: "" }));
       return {

@@ -95,10 +95,11 @@ async function open(t) {
   });
   const url = `http://127.0.0.1:${server.address().port}/`;
   await browser.start({ url });
-  const closeTab = async (targetId) => {
+  const closeTab = async (targetId, { wait = true } = {}) => {
     const ws = await defaultConnect(socketUrl);
     const extra = await cdp(ws, "Target.createTarget", { url: "about:blank" });
     await cdp(ws, "Target.closeTarget", { targetId });
+    while (wait && (await cdp(ws, "Target.getTargets")).targetInfos.some((target) => target.targetId === targetId)) await new Promise((resolve) => setTimeout(resolve, 20));
     ws.close();
     return extra;
   };
@@ -176,7 +177,7 @@ test("start opens a new tab after the only tab was closed", { skip, timeout: 60_
 test("a new tab is opened even when another session's blank tab is the only one left", { skip, timeout: 60_000 }, async (t) => {
   const { browser, url, closeTab } = await open(t);
   const { activeTab } = await browser.status();
-  const other = await closeTab(activeTab.id);
+  const other = await closeTab(activeTab.id, { wait: false });
   const started = await browser.start({ url });
   assert.notEqual(started.activeTab.id, other.targetId);
   assert.equal(started.tabs.find((tab) => tab.id === other.targetId).url, "about:blank");

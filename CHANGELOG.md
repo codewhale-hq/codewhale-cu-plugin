@@ -50,7 +50,7 @@ All platforms:
 - **Reading:** Batch checks see control descriptions and controls beyond the first page. `since: "latest"` no longer compares part of a window with the whole. Asking for OCR with a screenshot keeps the screenshot's coordinates.
 - **Text in other scripts is not garbled** when a long reply arrives in pieces.
 - **The built-in browser asks before a purchase:** A click, Enter or space on "Buy now", "Place order" and similar now needs your approval in `browser` too, as it already did in desktop apps. This includes sending a form with Enter, and buttons inside frames such as payment widgets. Update the desktop app and the plugin together for this.
-- **Closing the built-in browser's window no longer leaves it stuck:** `browser start` opens a new tab. Other actions say the tab was closed (`browser_tab_closed`) instead of showing an internal error.
+- **Closing the built-in browser's window no longer leaves it stuck:** `browser start` opens a new tab, also when the old one closes while a page is loading. Other actions say the tab was closed (`browser_tab_closed`) instead of showing an internal error.
 - **`browser`:** A page that times out while loading no longer crashes the server, a cancelled start can be repeated, and asking for a tab that has closed keeps the current one.
 - **After an hour without use,** a session asks for its app to be opened again; before, it could not be used any more.
 - **Drags end where they were told to on Windows and Linux:** `pointer up` with a position released the button at the old position.

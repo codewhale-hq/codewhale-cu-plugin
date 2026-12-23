@@ -688,3 +688,62 @@ test("start reconnects after the browser quit, and errors name the command that 
   };
   await assert.rejects(browser.click({ selector: "#a" }), { code: "cdp_error", message: "CDP DOM.getDocument failed: broken" });
 });
+
+for (const answered of [true, false]) {
+  test(`start opens a new tab when its tab closes while loading (navigation ${answered ? "answered" : "unanswered"})`, { timeout: 10_000 }, async (t) => {
+    const page = pageState();
+    let ws, session = 0, closing = true;
+    const { browser, sockets } = harness(t, { script: {
+      ...defaultScript(page),
+      "Target.attachToTarget": () => ({ sessionId: `S${++session}` }),
+      "Page.navigate": (p) => {
+        page.url = p.url;
+        const first = closing;
+        closing = false;
+        setTimeout(() => {
+          if (!first) return ws.event("Page.loadEventFired", {}, "S2");
+          page.tabs = ["OTHER"];
+          ws.event("Target.detachedFromTarget", { sessionId: "S1", targetId: "T1" });
+        }, 5);
+        return first && !answered ? undefined : { frameId: "F1" };
+      },
+    } });
+    await browser.start({});
+    ws = sockets[0].ws;
+    const started = await browser.start({ url: "https://example.com/" });
+    assert.equal(started.reopened_tab, true);
+    assert.equal(started.verified, true);
+    assert.equal(started.activeTab.id, "T2");
+    assert.equal(ws.sentOf("Page.navigate").length, 2);
+  });
+}
+
+test("start listens for the page load before it navigates, and reopens a tab that closes before that", { timeout: 10_000 }, async (t) => {
+  const page = pageState();
+  let ws, session = 0, armed = false;
+  const { browser, sockets } = harness(t, { script: {
+    ...defaultScript(page),
+    "Target.attachToTarget": () => ({ sessionId: `S${++session}` }),
+    "Page.enable": () => {
+      if (!armed) return {};
+      armed = false;
+      setTimeout(() => {
+        page.tabs = ["OTHER"];
+        ws.event("Target.detachedFromTarget", { sessionId: "S1", targetId: "T1" });
+      }, 5);
+      return undefined;
+    },
+    "Page.navigate": (p) => {
+      page.url = p.url;
+      if (page.tabs.includes("OTHER")) ws.event("Page.loadEventFired", {}, "S2");
+      return { frameId: "F1" };
+    },
+  } });
+  await browser.start({});
+  ws = sockets[0].ws;
+  armed = true;
+  const started = await browser.start({ url: "https://example.com/" });
+  assert.equal(started.reopened_tab, true);
+  assert.equal(started.verified, true);
+  assert.equal(started.activeTab.id, "T2");
+});
