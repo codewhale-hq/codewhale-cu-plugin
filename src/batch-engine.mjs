@@ -620,6 +620,34 @@ function compactStepReceipt(body) {
   return out;
 }
 
+export function sameApp(ref, bound) {
+  if (Number.isInteger(ref.pid) && Number.isInteger(bound.pid)) return ref.pid === bound.pid;
+  for (const field of ["bundle_id", "name"]) {
+    if (ref[field] && bound[field]) return String(ref[field]).trim().toLowerCase() === String(bound[field]).trim().toLowerCase();
+  }
+  return true;
+}
+
+const KEYBOARD_TOOLS = new Set(["type", "key", "hold_key"]);
+
+/**
+ * Keys without a target go to the open application, or to whatever window is
+ * in front when none is open. A batch that names an app must not type into
+ * another one, so say why nothing can be sent, or return null when it can.
+ */
+async function misdirectedKeys(computer, scope, { boundApp, resolveAppIdentity }) {
+  const bound = boundApp(computer.id);
+  const { app_ref: ref } = scope;
+  const label = (app) => app.name ?? app.bundle_id ?? `pid ${app.pid}`;
+  if (bound && (!ref || sameApp(ref, bound))) return null;
+  if (bound) {
+    const named = await resolveAppIdentity(computer, ref);
+    if (named && sameApp(named, bound)) return null;
+  }
+  const where = bound ? `keys now go to ${label(bound)}` : "no application is open for input, so keys would go to whatever window is in front";
+  return `this batch names ${ref ? label(ref) : `window ${scope.window_id}`}, but ${where}; nothing was sent for this step. Call open_application for that app first, or pass an element as target.`;
+}
+
 export async function executeBatch(computer, args, switched, ctx) {
   const {
     callTool, filterElements, appStates, parseObserveOption, prepareArgs,
@@ -727,6 +755,14 @@ export async function executeBatch(computer, args, switched, ctx) {
           isError = true;
         } else {
           Object.assign(input, found.resolvedTargets);
+        }
+      }
+
+      if (!body && plan.defaultScope && KEYBOARD_TOOLS.has(step.resolvedName) && input.target == null) {
+        const refusal = await misdirectedKeys(computer, plan.defaultScope, ctx);
+        if (refusal) {
+          body = fail(computer, "app_not_bound", refusal, { phase: "action", action_sent: false });
+          isError = true;
         }
       }
 

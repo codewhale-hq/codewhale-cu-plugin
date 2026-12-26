@@ -1104,6 +1104,7 @@ function batchCtx() {
   return {
     childSignal,
     boundApp: (computerId) => boundApps.get(computerId) ?? null,
+    resolveAppIdentity,
     callTool,
     filterElements,
     appStates,

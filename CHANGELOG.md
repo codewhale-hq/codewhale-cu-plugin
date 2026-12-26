@@ -1,5 +1,9 @@
 # Release notes
 
+## Unreleased
+
+- **Batches no longer type into the wrong app:** A `run_actions` batch that named an app could send `type`, `key` and `hold_key` steps to whichever window was in front and still report success. Such a step is now refused with `app_not_bound` unless that app is the one opened for input, or the step has an element target.
+
 ## 0.17.7 — 2026-12-22
 
 Windows, checked in Calculator, Notepad, File Explorer, Settings, Paint, Chrome, Edge, VS Code and WinForms and Tk test apps on Windows 11 (one display at 100% scaling):

@@ -5,6 +5,7 @@ import {
   lookupCachedTargetMeta,
   pollCheck,
   pollFindFields,
+  sameApp,
   STALE_RECOVERY_TIMEOUT_MS,
   validateCheckSpec,
   validateFindSelector,
@@ -52,14 +53,6 @@ function summarizeFindForTrace(selector, matched) {
   if (selector?.role) parts.push(`role=${selector.role}`);
   if (selector?.query ?? selector?.name) parts.push(`query="${String(selector.query ?? selector.name).slice(0, 40)}"`);
   return parts.length ? parts.join(" ") : undefined;
-}
-
-function sameApp(ref, bound) {
-  if (Number.isInteger(ref.pid) && Number.isInteger(bound.pid)) return ref.pid === bound.pid;
-  for (const field of ["bundle_id", "name"]) {
-    if (ref[field] && bound[field]) return String(ref[field]).trim().toLowerCase() === String(bound[field]).trim().toLowerCase();
-  }
-  return true;
 }
 
 const namesElement = (target) => typeof target === "string" || target?.type === "element";
