@@ -252,8 +252,32 @@ export function buildLinux(out) {
 }
 
 // ---------- Windows ----------
-const WIN_LAUNCHER = `$ErrorActionPreference = "Stop"
-$Here = Split-Path -Parent $MyInvocation.MyCommand.Path
+// Runs first in launch.ps1. Started from PowerShell 7 through cmd.exe or Node,
+// Windows PowerShell inherits PowerShell 7's module folders, finds that copy of
+// Microsoft.PowerShell.Security first and cannot load it, which stopped the
+// launcher at its signature check. Windows PowerShell gets its own module path
+// back, and the helper and everything it starts inherit it. A signature that
+// cannot be checked counts as not valid.
+export const WIN_LAUNCHER_PRELUDE = `$ErrorActionPreference = "Stop"
+if ($PSVersionTable.PSEdition -ne 'Core') {
+  $candidates = @()
+  $docs = [Environment]::GetFolderPath('MyDocuments')
+  if ($docs) { $candidates += [IO.Path]::Combine($docs, 'WindowsPowerShell', 'Modules') }
+  if ($env:ProgramFiles) { $candidates += [IO.Path]::Combine($env:ProgramFiles, 'WindowsPowerShell', 'Modules') }
+  $candidates += [IO.Path]::Combine($PSHOME, 'Modules')
+  foreach ($scope in @('User', 'Machine')) {
+    $candidates += @(([string][Environment]::GetEnvironmentVariable('PSModulePath', $scope)) -split ';')
+  }
+  $modulePaths = @()
+  foreach ($p in $candidates) { if ($p -and ($modulePaths -notcontains $p)) { $modulePaths += $p } }
+  $env:PSModulePath = $modulePaths -join ';'
+}
+function Test-ValidSignature($Path) {
+  try { return ((Get-AuthenticodeSignature -FilePath $Path -ErrorAction Stop).Status -eq 'Valid') } catch { return $false }
+}
+`;
+
+const WIN_LAUNCHER = `${WIN_LAUNCHER_PRELUDE}$Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LogDir = Join-Path $env:LOCALAPPDATA "${APP_NAME}"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $Node = Join-Path $Here "node.exe"
@@ -278,19 +302,13 @@ if (-not $Node) {
 $env:CODEWHALE_CU_APP_BUNDLE = $Here
 $env:CODEWHALE_CU_NODE = $Node
 $AgentExe = Join-Path $Here "win32-agent.exe"
-if (Test-Path $AgentExe) {
-  $agentSig = Get-AuthenticodeSignature -FilePath $AgentExe -ErrorAction SilentlyContinue
-  if ($agentSig -and $agentSig.Status -eq 'Valid') {
-    $env:CODEWHALE_CU_WIN32_AGENT_BIN = $AgentExe
-  }
+if ((Test-Path $AgentExe) -and (Test-ValidSignature $AgentExe)) {
+  $env:CODEWHALE_CU_WIN32_AGENT_BIN = $AgentExe
 }
 $NativeApp = Join-Path $Here "${APP_NAME}.exe"
-if (Test-Path $NativeApp) {
-  $sig = Get-AuthenticodeSignature -FilePath $NativeApp -ErrorAction SilentlyContinue
-  if ($sig -and $sig.Status -eq 'Valid') {
-    Start-Process -FilePath $NativeApp -WorkingDirectory $Here
-    exit 0
-  }
+if ((Test-Path $NativeApp) -and (Test-ValidSignature $NativeApp)) {
+  Start-Process -FilePath $NativeApp -WorkingDirectory $Here
+  exit 0
 }
 $LauncherCs = Join-Path $Here "plugin\\app\\windows\\launcher.cs"
 if (Test-Path $LauncherCs) {
