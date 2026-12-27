@@ -106,3 +106,18 @@ print(json.dumps(agent["atspi_walk"](json.loads(sys.argv[2]))))
   const fallback = await backend.get_app_state({ ...opts, app_ref: { name: "Sheet" } });
   assert.deepEqual(fallback.elements, result.elements);
 });
+
+test("a hidden row and hidden column do not mask the remaining visible cells", { skip }, () => {
+  const visible = JSON.parse(python(`
+import json, runpy
+agent = runpy.run_path(sys.argv[1])
+original = Cell.contains
+Cell.contains = lambda self, state: original(self, state) and self.row != 1001 and self.col != 4
+result = agent["atspi_walk"]({"root_path": [1,0], "detail": "full"})
+print(json.dumps([e["label"] for e in result["elements"] if e["role"] == "table cell"]))
+`, script));
+  assert.equal(visible.length, 11 * 9);
+  assert.ok(visible.includes("G1004"));
+  assert.ok(!visible.includes("E1004"));
+  assert.ok(!visible.includes("G1002"));
+});

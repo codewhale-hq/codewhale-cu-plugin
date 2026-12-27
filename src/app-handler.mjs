@@ -1342,7 +1342,10 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
           if (granted.state === "allowed" && granted.via !== "scope:host") consent.alias(computerId, consent.appKeys(data.resolved), { persisted: false, name: data.resolved.name ?? null });
         }
       }
-      if (data?.auto_bound?.pid && !session.target) {
+      // X11 observations pin the MCP keyboard target, not a helper-owned
+      // background window. Keep checking the live input owner on every action.
+      const observedPid = data?.auto_bound?.x11_window ? data.auto_bound.pid : data?.pid;
+      if (data?.auto_bound?.pid && !data.auto_bound.x11_window && !session.target) {
         clearObserveTimer(session);
         const windowId = data.container?.window_id || data.window?.id || 0;
         session.target = {
@@ -1355,12 +1358,12 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         session.targetRef = data.auto_bound;
         session.mode = "background";
       }
-      if (tool === "get_app_state" && data?.found && Number.isInteger(data.pid) && data.pid > 0) {
-        const carry = session.target?.pid === data.pid ? session.target : null;
+      if (tool === "get_app_state" && data?.found && Number.isInteger(observedPid) && observedPid > 0) {
+        const carry = session.target?.pid === observedPid ? session.target : null;
         const containerEnabled = carry?.containerEnabled !== undefined ? carry.containerEnabled : isContainerModeEnabled();
         session.displayTarget = {
           name: String(data.name ?? "Application").slice(0, 128),
-          pid: data.pid,
+          pid: observedPid,
           containerEnabled,
           ...(!session.target ? { observedOnly: true } : {}),
           ...(carry?.windowId ? { windowId: carry.windowId } : {}),

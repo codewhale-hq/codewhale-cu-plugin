@@ -334,3 +334,25 @@ test("channelRequest correlates replies and survives out-of-order completion", a
   ch.proc.kill("SIGKILL");
   await assert.rejects(channelRequest(ch, { tool: "platform" }, 500), (e) => e.code === "remote_session_lost");
 });
+
+test("a failed ephemeral wait cannot rebind X11, and both explicit and synthetic Return keep the window pin", async t => {
+  t.after(() => setControl(null));
+  const observe = (pid) => setControl({ observation: {
+    auto_bound: { pid, name: "FakeApp", x11_window: String(pid) }, elements: [],
+  } });
+  observe(4242);
+  const st = await tool("get_app_state", { app_ref: { name: "FakeApp" } });
+  assert.ok(st.state_id, JSON.stringify(st));
+  observe(5050);
+  const result = await tool("wait_for", { query: "never-present", timeout: 0.5, interval: 100 });
+  assert.equal(result.timed_out, true, JSON.stringify(result));
+  const before = calls("key").length;
+  const typed = await tool("type", { text: "first\nlast", press_enter: true });
+  assert.equal(typed.ok, true, JSON.stringify(typed));
+  const expected = { pid: 4242, x11_window: "4242" };
+  assert.deepEqual(calls("key").slice(before).map(c => c.args.expected), [expected, expected]);
+  assert.deepEqual(calls("type").slice(-2).map(c => c.args.expected), [expected, expected]);
+  assert.ok((await tool("get_app_state", { app_ref: { name: "FakeApp" } })).state_id);
+  assert.equal((await tool("key", { text: "return" })).ok, true);
+  assert.deepEqual(calls("key").at(-1).args.expected, { pid: 5050, x11_window: "5050" });
+});

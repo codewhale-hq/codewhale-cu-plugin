@@ -689,3 +689,35 @@ test("X11 binds the observed foreground window only with independent tree and wi
   await assert.rejects(backend.get_app_state(), { code: "input_owner_unknown" });
   assert.equal(keys, 1);
 });
+
+test("the helper displays the latest X11 observation without making it an input grant", async t => {
+  const { handle, closeSession, controlStatus } = await import("../src/app-handler.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-observe-x11-"));
+  const sessionId = "observed-x11";
+  const settings = {
+    CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "fake-backend.mjs"),
+    CODEWHALE_CU_CONSENT: "standard",
+    FAKE_BACKEND_CONTROL: path.join(dir, "control.json"),
+    FAKE_BACKEND_CALLS: path.join(dir, "calls.jsonl"),
+    FAKE_BACKEND_OWNER: "unknown",
+  };
+  const saved = Object.fromEntries(Object.keys(settings).map(k => [k, process.env[k]]));
+  Object.assign(process.env, settings);
+  t.after(async () => {
+    await closeSession(sessionId, "local");
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  for (const pid of [4242, 5050]) {
+    const name = "Fixture" + pid;
+    const observation = { name, auto_bound: { pid, name, x11_window: String(pid) }, elements: [] };
+    fs.writeFileSync(settings.FAKE_BACKEND_CONTROL, JSON.stringify({ observation }));
+    const r = await handle({ tool: "get_app_state", args: { app_ref: { name } } }, { sessionId });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const session = controlStatus().sessions.find(s => s.sessionId === sessionId);
+    assert.equal(session.target.pid, pid);
+    assert.equal(session.target.observedOnly, true);
+  }
+  const key = await handle({ tool: "key", args: { text: "return" } }, { sessionId });
+  assert.equal(key.error?.code, "input_owner_unknown", JSON.stringify(key));
+});

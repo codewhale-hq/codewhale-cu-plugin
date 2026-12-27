@@ -1159,8 +1159,11 @@ def visible_cells(node, count, query):
             requested = cell(preferred)
             yield requested
         # Visit a useful span of rows before spending the budget on wide
-        # empty columns. Stop each strip when its first cell leaves the view.
+        # empty columns. One hidden row or column is not a viewport edge.
+        # Every probe, including a gap, still consumes the outer visit budget.
         for left in range(first_col, cols, 8):
+            strip_visible = False
+            missing_rows = 0
             for base in range(first_row * cols, count, cols):
                 any_visible = False
                 for c in range(left, min(left + 8, cols, count - base)):
@@ -1170,13 +1173,13 @@ def visible_cells(node, count, query):
                     else:
                         current = cell(i)
                         yield current
-                    if current[0] is None:
-                        break
-                    any_visible = True
-                if not any_visible:
-                    if base == first_row * cols:
-                        return
+                    if current[0] is not None:
+                        any_visible = strip_visible = True
+                missing_rows = 0 if any_visible else missing_rows + 1
+                if missing_rows >= 3:
                     break
+            if not strip_visible:
+                return
 
     return visible()
 

@@ -877,7 +877,7 @@ async function invokeType(invoke, prepared, { whole = false, keepTarget = false 
         }
       }
       if (i < parts.length - 1 || (pressEnter && i === parts.length - 1)) {
-        const key = await invoke("key", { text: "return", ...(keepTarget && rest.target ? { target: rest.target } : {}), ...(editor ? { expected_editor: editor } : {}) });
+        const key = await invoke("key", { text: "return", ...(rest.expected ? { expected: rest.expected } : {}), ...(keepTarget && rest.target ? { target: rest.target } : {}), ...(editor ? { expected_editor: editor } : {}) });
         steps.push(key);
         if (editor && (key.editor_closed !== true || key.verified !== true)) {
           return { ...key, verified: false, verification_scope: "editor-closed", verification_required: "observation", text_verified: textVerified, newlines_as_return: true, typed_parts: steps.length };
@@ -917,6 +917,12 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null, roo
     ? " This app draws web content but published no page to accessibility, so the page is not listed here; use screenshot, or observe again if it is still loading."
     : "";
   const ephemeral = args.ephemeral === true || (bindWhen && (result.found === false || !bindWhen({ matched: filteredPublic.matched, tree_truncated: result.truncated === true })));
+  // Only a published state may pin a new X11 keyboard target. A failed
+  // wait or an intermediate check must leave the previous window intact.
+  if (ephemeral && result.auto_bound?.x11_window) {
+    result = { ...result };
+    delete result.auto_bound;
+  }
   const compact = args.detail === "compact" || args.compact === true;
   const detail = args.detail === "full" ? "full" : compact ? "compact" : "summary";
   const format = args.format === "markdown" ? "markdown" : "json";
@@ -3001,7 +3007,7 @@ async function prepareArgs(computer, name, args, resolve, sink) {
   if (KEYBOARD_INPUT_TOOLS.has(name)) {
     delete out.expected;
     const bound = boundApps.get(computer.id);
-    if (out.target == null && bound?.x11_window && computerPlatform(computer) === "linux") {
+    if (out.target == null && bound?.x11_window) {
       out.expected = { pid: bound.pid, x11_window: bound.x11_window };
     }
   }
