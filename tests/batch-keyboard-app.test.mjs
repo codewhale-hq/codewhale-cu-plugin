@@ -61,6 +61,19 @@ test("an unconfirmed identity or a matching name on another process cannot direc
   assert.deepEqual(ok.sent, ["key"]);
 });
 
+test("a bound Mac app accepts its .app names without discovery, respecting stronger identities", async () => {
+  const bound = { name: "Notes", pid: 7, bundle_id: "example.notes" };
+  const steps = [{ key: { text: "return" } }];
+  for (const name of ["Notes.app", " /Applications/NOTES.app/ "]) {
+    assert.deepEqual((await run({ app_ref: { name }, steps }, { bound })).sent, ["key"]);
+    for (const conflict of [{ pid: 8 }, { bundle_id: "another.app" }]) {
+      const result = await run({ app_ref: { name, ...conflict }, steps }, { bound });
+      assert.equal(result.body.error.code, "app_not_bound");
+      assert.deepEqual(result.sent, []);
+    }
+  }
+});
+
 test("a batch that names no app, and a step with its own target, are unchanged", async () => {
   assert.deepEqual((await run({ steps: [{ tool: "type", args: { text: "hello" } }] })).sent, ["type"]);
   assert.deepEqual((await run({ ...named, steps: [{ tool: "type", args: { text: "hello", target: { type: "element", state_id: "s", index: 1 } } }] })).sent, ["type"]);

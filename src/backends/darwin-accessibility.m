@@ -1591,25 +1591,32 @@ static BOOL cuWalkExpired(double deadline, NSUInteger visited) {
   double now=cuNow();
   return now>=deadline && (visited>=120 || now>=cuSlowAppDeadline);
 }
-// On first accessibility access an embedded WebKit view can appear as an
-// anonymous window-sized group with no AXChildren value. Its remote subtree
-// arrives shortly afterwards. Re-read only this group's children, keeping the
-// original window, path and snapshot. An actual empty array is definitive.
-static NSArray *cuInitialGroupChildren(AXUIElementRef group, double deadline) {
+// WebKit can initially expose an anonymous window-sized group with no
+// AXChildren value. Poll siblings together so a permanently empty group
+// cannot consume the other views' wait budget. Empty arrays are definitive.
+static void cuInitialGroupChildren(NSArray *groups, double deadline) {
   double until=MIN(deadline,cuNow()+0.080);
-  for(int i=0;i<8 && cuNow()+0.008<until;i++) {
+  NSUInteger pending=groups.count;
+  for(int i=0;pending && i<8 && cuNow()+0.008<until;i++) {
     cuCheckCancelled();
     usleep(8000);
-    cuCheckCancelled();
-    id kids=attr(group,@"AXChildren");
-    if(kids) return [kids isKindOfClass:NSArray.class]?kids:nil;
+    for(NSMutableDictionary *group in groups) {
+      if(group[@"kids"]) continue;
+      cuCheckCancelled();
+      if(cuNow()>=until) return;
+      id kids=attr((__bridge AXUIElementRef)group[@"el"],@"AXChildren");
+      if(kids) {
+        group[@"kids"]=[kids isKindOfClass:NSArray.class]?kids:@[];
+        pending--;
+      }
+    }
   }
-  return nil;
 }
 static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger depth, NSInteger limit, NSInteger max, NSUInteger maxVisited, double deadline, BOOL depthIsTruncation, BOOL interactiveOnly, BOOL skipCollapsed, NSMutableArray *out, BOOL *truncated, NSMutableDictionary *refs, NSString *snapshotId, NSSet<NSNumber *> *skipChildIndices, BOOL firstLook) {
   // Breadth first keeps a long file listing from hiding its dialog buttons.
   NSMutableArray *queue=[NSMutableArray arrayWithObject:@{@"el":(__bridge id)el,@"path":path,@"depth":@(depth)}];
   NSDictionary *windowSize=nil;
+  NSMutableArray *groups=nil;
   NSUInteger visited = 0, reread = 0;
   for(NSUInteger cursor=0;cursor<queue.count;cursor++) {
     if(out.count>=(NSUInteger)max || visited>=maxVisited){ *truncated=YES; break; }
@@ -1646,8 +1653,8 @@ static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger dept
        !row[@"subrole"] && !row[@"identifier"] && ![row[@"actions"] count] && cuIsPassiveWrapperMeta(row) &&
        [row[@"size"][@"w"] doubleValue]>1 && [row[@"size"][@"w"] isEqual:windowSize[@"w"]] &&
        [row[@"size"][@"h"] doubleValue]>=[windowSize[@"h"] doubleValue]*0.5) {
-      windowSize=nil;
-      kids=cuInitialGroupChildren(current,deadline);
+      if(!groups) groups=[NSMutableArray array];
+      [groups addObject:[@{@"el":(__bridge id)current,@"path":currentPath,@"slot":@(queue.count)} mutableCopy]];
     }
     BOOL skipEmit = skippedEarly || (interactiveOnly && cuIsPassiveWrapper(row, kids.count > 0)) || (skipCollapsed && cuIsCollapsedNode(row));
     NSMutableDictionary *holder=[row[@"role"] isEqual:@"AXRow"] && !skipEmit?row:item[@"holder"];
@@ -1682,6 +1689,22 @@ static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger dept
         next[@"rowPath"]=[row[@"role"] isEqual:@"AXRow"]?currentPath:item[@"rowPath"];
       }
       [queue addObject:next];
+    }
+    // At the end of the first level, fill the original breadth-first slots.
+    // The parent was already visited. Only its newly published children enter
+    // the queue, with the same paths and references as a synchronous walk.
+    if(groups && (cursor+1==queue.count || [queue[cursor+1][@"depth"] integerValue]>1)) {
+      cuInitialGroupChildren(groups,deadline);
+      NSUInteger added=0;
+      for(NSDictionary *group in groups) {
+        NSArray *children=group[@"kids"];
+        for(NSUInteger i=0;i<children.count;i++) {
+          if(queue.count-cursor>=maxVisited){ *truncated=YES; break; }
+          NSDictionary *child=@{@"el":children[i],@"path":[group[@"path"] arrayByAddingObject:@(i)],@"depth":@2,@"parent":group[@"el"]};
+          [queue insertObject:child atIndex:[group[@"slot"] unsignedIntegerValue]+added++];
+        }
+      }
+      groups=nil;
     }
   }
 }

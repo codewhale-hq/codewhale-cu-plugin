@@ -21,7 +21,6 @@ const elementTargetSchema = {
   type: "string",
   pattern: ELEMENT_REF_PATTERN,
   maxLength: 128,
-  description: "Element ref.",
 };
 
 const targetSchema = {
@@ -29,13 +28,13 @@ const targetSchema = {
     elementTargetSchema,
     {
       type: "object",
-      description: "Raster px (or screen pts).",
+      description: "Raster px/screen pt.",
       required: ["type", "x", "y"],
       properties: {
         type: { const: "coordinate" },
         x: { type: "integer" },
         y: { type: "integer" },
-        raster_id: { type: "string", minLength: 1, maxLength: 128, description: "Capture id." },
+        raster_id: { type: "string", minLength: 1, maxLength: 128 },
         space: { enum: ["raster", "screen"] },
       },
       additionalProperties: false,
@@ -130,6 +129,17 @@ const ACTION_WIRES = {
 // action, or stand alone. A sibling find can supply an otherwise missing target.
 const required = (key) => ({ required: [key] });
 const batchTarget = { type: ["string", "object"] };
+const batchClickTarget = {
+  oneOf: [...targetSchema.oneOf, {
+    type: "object",
+    required: ["type", "index"],
+    properties: {
+      type: { const: "element" },
+      index: { type: "integer", minimum: 0 },
+      state_id: { type: "string", minLength: 1 },
+    },
+  }],
+};
 const textStep = { type: "object", properties: { text: { type: "string" } }, ...required("text") };
 const shorthands = {
   click: { type: "object", properties: { target: batchTarget, name: { type: "string" }, role: { type: "string" }, query: { type: "string" } } },
@@ -160,6 +170,14 @@ export function batchStepSchema(names) {
     rules.push({
       if: { ...required("tool"), properties: { tool: { enum: enabled } } },
       then: { anyOf: choices },
+    });
+  }
+  if (available.includes("click")) {
+    // A missing tool means shorthand. Share this constraint across all three
+    // spellings without applying it to unrelated tools with a target field.
+    rules.push({
+      if: { properties: { tool: { const: "click" } } },
+      then: { patternProperties: { "^(click|args|arguments)$": { properties: { target: batchClickTarget } } } },
     });
   }
   if (canRead && available.includes("click")) {

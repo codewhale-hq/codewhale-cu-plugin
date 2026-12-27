@@ -122,6 +122,14 @@ test("batch discovery narrows the shorthand choices, examples and explicit tool 
   assert.doesNotMatch(batch.description, /"key"/);
   assert.deepEqual(item.not.required, ["args", "arguments"]);
   assert.ok(item.allOf.some((rule) => rule.anyOf?.some((choice) => choice.required?.includes("find"))));
+  const clicks = item.allOf.find((rule) => rule.if?.properties.tool.const === "click");
+  const [[fields, constraint]] = Object.entries(clicks.then.patternProperties);
+  for (const field of ["click", "args", "arguments"]) assert.match(field, new RegExp(fields));
+  const [ref, coordinate, legacy] = constraint.properties.target.oneOf;
+  assert.match("s-0011223344556677-1:0", new RegExp(ref.pattern));
+  assert.doesNotMatch("invalid", new RegExp(ref.pattern));
+  assert.deepEqual(coordinate.required, ["type", "x", "y"]);
+  assert.deepEqual(legacy.required, ["type", "index"]);
 });
 
 test("a final observation outside the grant is refused before the first key", async (t) => {

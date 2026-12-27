@@ -339,6 +339,25 @@ test("a click is refused when the control's current place is unknown, whatever w
   assert.equal(calls("left_click").length, before);
 });
 
+test("invalid click targets anywhere in a batch stop before an earlier key is sent", async () => {
+  const before = calls("key").length;
+  for (const target of [
+    {}, "not a ref", { type: "coordinate" }, { type: "coordinate", x: 1, y: "2" },
+    { type: "coordinate", x: 1, y: 2, space: "screen", raster_id: "r" },
+    { type: "element" }, { type: "element", index: -1 },
+  ]) {
+    for (const tail of [{ click: { target } }, { tool: "click", args: { target } }, { tool: "right_click", arguments: { target } }]) {
+      const result = await tool("run_actions", { steps: [{ key: { text: "tab" } }, tail] });
+      assert.equal(result.error?.code, "bad_args");
+      assert.equal(result.action_sent, false);
+      assert.equal(result.attempted_steps, 0);
+    }
+  }
+  assert.equal(calls("key").length, before);
+  const target = { type: "coordinate", space: "screen", x: -10, y: 4 };
+  assert.equal((await tool("run_actions", { steps: [{ click: { target } }] })).ok, true);
+});
+
 test("batches prevalidate later steps and refuse ambiguous, missing and stale finds without input", async () => {
   const before = calls("type").length + calls("left_click").length;
   for (const tail of [

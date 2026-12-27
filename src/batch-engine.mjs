@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { throwIfAborted, wait } from "./exec.mjs";
-import { elementRefTarget, SHORTHAND_ACTIONS } from "./tools.mjs";
+import { elementRefTarget, SHORTHAND_ACTIONS, MERGED_EXPANSION } from "./tools.mjs";
+import { normalizeAppName } from "./consent.mjs";
 import { roleMatches } from "./observation-format.mjs";
 
 export const MAX_BATCH_STEPS = 64;
@@ -32,7 +33,7 @@ const CLICKABLE_FIND_ROLES = new Set([
   "Button", "MenuItem", "CheckBox", "RadioButton", "Hyperlink", "TabItem", "ListItem", "TreeItem",
 ]);
 const EDIT_FIND_TOOLS = new Set(["type", "set_value", "select_text"]);
-const CLICK_FIND_TOOLS = new Set(["click", "left_click", "double_click", "triple_click", "right_click", "middle_click", "perform_action"]);
+const CLICK_FIND_TOOLS = new Set(["click", ...MERGED_EXPANSION.click, "perform_action"]);
 const CHECK_KEYS = new Set([
   "query", "name", "role", "text", "gone", "value", "value_contains",
   "enabled", "focused", "exact", "interactive", "app_ref", "window_id",
@@ -46,6 +47,20 @@ const FATAL_POLL_CODES = new Set([
 
 function isPlainObject(v) {
   return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
+// Validate syntax only. A preceding step may create the raster or observation.
+function validClickTarget(target) {
+  if (typeof target === "string") return elementRefTarget(target) !== null;
+  if (!isPlainObject(target)) return false;
+  if (target.type === "element") {
+    return Number.isSafeInteger(target.index) && target.index >= 0 &&
+      (target.state_id === undefined || (typeof target.state_id === "string" && target.state_id.length > 0));
+  }
+  if (target.type !== "coordinate" || !Number.isFinite(target.x) || !Number.isFinite(target.y)) return false;
+  if (target.space === "screen") return target.raster_id === undefined;
+  return (target.space === undefined || target.space === "raster") && target.x >= 0 && target.y >= 0 &&
+    (target.raster_id === undefined || (typeof target.raster_id === "string" && target.raster_id.length > 0 && target.raster_id.length <= 128));
 }
 
 function actionCompatibleHits(hits, toolName) {
@@ -323,6 +338,9 @@ export function validateBatchPlan(args, ctx) {
       if (resolved.args[field] == null && !Object.hasOwn(finds, field)) {
         throw new ServerError("bad_args", `step ${i} ${tool} requires "${field}"`);
       }
+    }
+    if (MERGED_EXPANSION.click.includes(resolved.name) && !finds.target && !validClickTarget(resolved.args.target)) {
+      throw new ServerError("bad_args", `step ${i} ${tool} needs a returned element ref, an element index or a coordinate target with x and y`);
     }
     return { tool, resolvedName: resolved.name, arguments: stepInput, finds, preWait, expects };
   });
@@ -621,10 +639,11 @@ function compactStepReceipt(body) {
 
 export function sameApp(ref, bound) {
   if (Number.isInteger(ref.pid) && Number.isInteger(bound.pid)) return ref.pid === bound.pid;
-  for (const field of ["bundle_id", "name"]) {
-    if (ref[field] && bound[field]) return String(ref[field]).trim().toLowerCase() === String(bound[field]).trim().toLowerCase();
+  if (ref.bundle_id && bound.bundle_id) {
+    return String(ref.bundle_id).trim().toLowerCase() === String(bound.bundle_id).trim().toLowerCase();
   }
-  return false;
+  const name = normalizeAppName(ref.name);
+  return name !== "" && name.toLowerCase() === normalizeAppName(bound.name).toLowerCase();
 }
 
 const KEYBOARD_TOOLS = new Set(["type", "key", "hold_key"]);

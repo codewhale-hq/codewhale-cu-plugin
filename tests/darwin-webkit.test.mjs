@@ -72,6 +72,21 @@ int main(int argc, const char **argv) { @autoreleasepool {
     [{ ...group, AXSize:{ w:28, h:20 } }], [{ ...group, AXTitle:"Preferences" }], [{ ...group, actions:["AXPress"] }]]) {
     assert.equal(run({}, children).waits, 0);
   }
-  assert.equal(run({}, [{ ...group, AXChildrenLater:undefined }, group]).waits, 8);
+  const empty = { AXRole:"AXGroup", ...frame };
+  const ready = { ...empty, AXChildren:group.AXChildrenLater };
+  const sibling = { ...empty, AXChildren:[{ AXRole:"AXButton", AXTitle:"Back" }] };
+  for (const options of [{}, { interactive:true }]) {
+    const delayed = run(options, [empty, group, sibling, title]);
+    assert.equal(delayed.waits, 8, "all pending groups share a single wait budget");
+    assert.equal(delayed.writes, 1);
+    const buttons = delayed.rows.filter(row => row.role === "AXButton");
+    assert.deepEqual(buttons.map(row => [row.label, row.path]), [["Back", [2, 0]], ["Continue", [1, 0, 0, 0]]]);
+    assert.deepEqual(delayed.rows, run(options, [empty, ready, sibling, title]).rows,
+      "the delayed group keeps its original paths and breadth-first indices");
+  }
+  const pair = run({}, [group, sibling, group, title]);
+  assert.equal(pair.waits, 1, "one poll resolves both groups");
+  assert.deepEqual(pair.rows, run({}, [ready, sibling, ready, title]).rows);
+  assert.deepEqual(run({ cancel:true }, [empty, group]), { error:"cancelled", waits:1 });
   assert.deepEqual(run({ cancel:true }), { error:"cancelled", waits:1 });
 });
