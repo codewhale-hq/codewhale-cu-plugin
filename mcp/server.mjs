@@ -1413,7 +1413,7 @@ async function consentCheck(computer, name, args, backend = null) {
     const bound = boundApps.get(computer.id);
     // An unnamed X11 read must go through the same consent checks as
     // an explicitly named app. Never select the first AT-SPI application.
-    if (name === "get_app_state" && args.app_ref === undefined && rootRefArg == null && backend?.focused_app_ref) {
+    if (name === "get_app_state" && args.app_ref === undefined && args.window_id === undefined && rootRefArg == null && backend?.focused_app_ref) {
       implicit = await backend.focused_app_ref();
       if (implicit) refs.push(implicit);
     }

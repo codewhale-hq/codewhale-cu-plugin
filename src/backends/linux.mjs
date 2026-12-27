@@ -187,6 +187,7 @@ export function create({ exec } = {}) {
     const res = await link.request(cmd, body, timeoutMs, { signal: currentSignal() });
     throwIfAborted();
     if (res === null) {
+      try { link.close(); } catch {}
       agentLink = null;
       agentCaps = { x11: false, xtest: false, pyatspi: false, atspi_ready: false };
     }
@@ -497,10 +498,13 @@ export function create({ exec } = {}) {
 
   // Resolve unnamed reads before the consent check. The first application
   // on the AT-SPI bus is often the shell, independent of desktop focus.
-  async function focusedAppRef() {
+  async function focusedAppRef({ allowUnmanaged = false } = {}) {
     await probeSession();
     if (session !== "x11") return null;
     const { windows, win } = await activeX11Window();
+    // Preserve raw AT-SPI inspection without a window manager. This
+    // compatibility path never establishes keyboard ownership.
+    if (!windows && allowUnmanaged) return null;
     if (!win?.viewable || !win.frame || !(win.pid > 0) || !win.name) {
       throw ownerUnknown("No focused X11 application can be identified. Pass app_ref.name from list_apps.");
     }
@@ -1591,11 +1595,11 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       return { launched: true, name: target, url: urlArg ?? null, activate: activate === true, ...(activate === true ? {} : { focus_restored: focusRestored }) };
     },
     get_app_state: async ({ app_ref, window_id, detail, compact, interactive, query, role, root_path, root_window_index, max_elements, max_depth, timeout_ms, include_hidden } = {}) => {
-      const name = appName(app_ref === undefined ? await focusedAppRef() ?? undefined : app_ref);
       if (window_id !== undefined) throw Object.assign(new ExecError("Linux app-state window_id selection is unavailable"), { code: "unsupported_selector" });
       if (root_window_index !== undefined && root_window_index !== 0) {
         throw Object.assign(new ExecError("Linux accessibility paths start at the app root; window selectors are unavailable"), { code: "unsupported_selector" });
       }
+      const name = appName(app_ref === undefined ? await focusedAppRef({ allowUnmanaged: true }) ?? undefined : app_ref);
       const walkOpts = {
         ...(detail ? { detail } : {}),
         ...(compact === true ? { compact: true } : {}),

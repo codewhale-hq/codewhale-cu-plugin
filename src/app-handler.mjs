@@ -1175,7 +1175,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       const instance = await backend(computerId, sessionId, persistentInputOwner);
       throwIfAborted();
       let rawArgs = req.args ?? {};
-      if (tool === "get_app_state" && rawArgs.app_ref === undefined && instance.focused_app_ref) {
+      if (tool === "get_app_state" && rawArgs.app_ref === undefined && rawArgs.window_id === undefined && instance.focused_app_ref) {
         const ref = await instance.focused_app_ref();
         if (ref) rawArgs = { ...rawArgs, app_ref: ref };
       }
