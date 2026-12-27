@@ -726,7 +726,19 @@ class X11Client:
         shift_sym = self.xlib.XStringToKeysym(b"Shift_L")
         self.shift_kc = int(self.xlib.XKeysymToKeycode(self.display, shift_sym)) if shift_sym else 0
 
-    def send_key(self, text, repeat=1, delay_ms=25, down_only=False, up_only=False):
+    def _key_window_active(self, expected):
+        # Check after pacing, immediately before XTest. The backend also
+        # verifies the PID via XRes for clients without _NET_WM_PID.
+        active, fmt = self._get_prop(self.root, "_NET_ACTIVE_WINDOW", 4)
+        if fmt != 32 or not active or norm_win_id(active[0]) != expected["x11_window"]:
+            return False
+        pid, fmt = self._get_prop(active[0], "_NET_WM_PID", 4)
+        if fmt == 32 and pid and pid[0] and pid[0] != expected["pid"]:
+            return False
+        geom = self._window_geometry(active[0])
+        return bool(geom and geom["viewable"])
+
+    def send_key(self, text, repeat=1, delay_ms=25, down_only=False, up_only=False, expected=None):
         if not self.ready() or not self.xtst:
             return {"ok": False, "fallback": True}
         self._ensure_keymap()
@@ -766,6 +778,8 @@ class X11Client:
         for i in range(n):
             if i > 0 and delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
+            if expected and not self._key_window_active(expected):
+                return {"ok": False, "code": "window_not_active", "completed_repeats": i}
             for kc in keycodes:
                 self.xtst.XTestFakeKeyEvent(self.display, kc, 1, 0)
             self.xlib.XFlush(self.display)
@@ -1119,17 +1133,50 @@ def visible_cells(node, count, query):
     cols = table.nColumns
     if cols <= 0:
         raise ValueError("table has no column stride")
-    origin = 0
     try:
         component = node.queryComponent()
         bounds = component.getExtents(pyatspi.DESKTOP_COORDS)
-        hit = component.getAccessibleAtPoint(bounds.x, bounds.y, pyatspi.DESKTOP_COORDS)
-        if hit and hit.parent == node:
-            index = hit.getIndexInParent()
-            if 0 <= index < count:
-                origin = index
     except Exception:
-        pass
+        bounds = None
+
+    def hit_cell(x, y):
+        if not bounds or not (bounds.x <= x < bounds.x + bounds.width and bounds.y <= y < bounds.y + bounds.height):
+            return None
+        try:
+            hit = component.getAccessibleAtPoint(x, y, pyatspi.DESKTOP_COORDS)
+            if hit is not None and hit.parent == node and hit.getRoleName() == "table cell":
+                index = hit.getIndexInParent()
+                if 0 <= index < count and hit.getState().contains(pyatspi.STATE_SHOWING):
+                    return index
+        except Exception:
+            pass
+        return None
+
+    # The exact corner can belong to a border, row header or scrollbar.
+    # Only trust hits owned by this table. Keep the number of AT-SPI calls
+    # fixed even if this toolkit never implements hit testing.
+    origin = 0
+    if bounds:
+        for dx, dy in ((0, 0), (1, 1), (4, 4), (16, 8), (48, 8), (8, 24),
+                       (48, 24), (80, 36), (bounds.width // 2, bounds.height // 2)):
+            found = hit_cell(bounds.x + dx, bounds.y + dy)
+            if found is not None:
+                origin = found
+                break
+
+    def beyond(previous, across):
+        # Hidden rows/columns occupy no screen space. The next visible
+        # cell can therefore have a very distant native index.
+        if previous is None or bounds is None:
+            return None
+        rect = extents(previous, "DESKTOP_COORDS")
+        if rect is None or rect.width <= 0 or rect.height <= 0:
+            return None
+        index = hit_cell(rect.x + (rect.width if across else rect.width // 2),
+                         rect.y + (rect.height // 2 if across else rect.height))
+        if index is not None:
+            return index % cols if across else index // cols
+        return None
 
     # An explicit address may be far down the viewport. Probe it first, but
     # only publish it if the native cell reports that it is actually showing.
@@ -1158,28 +1205,36 @@ def visible_cells(node, count, query):
         if preferred is not None and preferred < count:
             requested = cell(preferred)
             yield requested
-        # Visit a useful span of rows before spending the budget on wide
-        # empty columns. One hidden row or column is not a viewport edge.
-        # Every probe, including a gap, still consumes the outer visit budget.
-        for left in range(first_col, cols, 8):
-            strip_visible = False
+        # Read narrow strips so a wide table does not consume the whole
+        # budget on its first row. A merged header can hide cells on one
+        # row without hiding their entire column, so sample the full strip.
+        left = first_col
+        right_edge = bottom_edge = None
+        missing_strips = 0
+        while left < cols and missing_strips < 2:
+            rightmost = -1
+            row = first_row
             missing_rows = 0
-            for base in range(first_row * cols, count, cols):
-                any_visible = False
-                for c in range(left, min(left + 8, cols, count - base)):
-                    i = base + c
+            while row * cols + left < count and missing_rows < 8:
+                visible_row = False
+                for col in range(left, min(left + 8, cols, count - row * cols)):
+                    i = row * cols + col
                     if i == preferred:
                         current = requested
                     else:
                         current = cell(i)
                         yield current
                     if current[0] is not None:
-                        any_visible = strip_visible = True
-                missing_rows = 0 if any_visible else missing_rows + 1
-                if missing_rows >= 3:
-                    break
-            if not strip_visible:
-                return
+                        visible_row = True
+                        bottom_edge = current[0]
+                        if col > rightmost:
+                            rightmost, right_edge = col, current[0]
+                missing_rows = 0 if visible_row else missing_rows + 1
+                jump = beyond(bottom_edge, False) if missing_rows == 1 and rightmost >= 0 else None
+                row = jump if jump is not None and jump > row else row + 1
+            missing_strips = 0 if rightmost >= 0 else missing_strips + 1
+            jump = beyond(right_edge, True) if missing_strips == 1 else None
+            left = jump if jump is not None and jump >= left + 8 else left + 8
 
     return visible()
 
@@ -1679,6 +1734,7 @@ def main():
                     delay_ms=req.get("delay_ms", 25),
                     down_only=bool(req.get("down_only")),
                     up_only=bool(req.get("up_only")),
+                    expected=req.get("expected"),
                 )
             elif cmd == "x11_type_ascii":
                 reply = x11.type_ascii(

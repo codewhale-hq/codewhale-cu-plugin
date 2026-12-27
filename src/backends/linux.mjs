@@ -607,13 +607,23 @@ export function create({ exec } = {}) {
     return tryJson(r.stdout.trim().split("\n").pop() ?? "", null)?.pid === owner.pid;
   }
 
-  /** Refuse keystrokes when an open menu would take them, or when the element's window is not the active one. */
-  function checkBinding(win, expected) {
+  function focusLost(completed = 0) {
+    const message = completed
+      ? `Stopped after sending ${completed} key presses. Check the application before sending any more input.`
+      : "Nothing was sent. Read the focused application again.";
+    return Object.assign(new ExecError(`The observed X11 window no longer has keyboard focus. ${message}`), {
+      code: "window_not_active",
+      ...(completed ? { requestDispatched: true, extra: { action_sent: true, completed_repeats: completed } } : {}),
+    });
+  }
+
+  function checkBinding(win, expected, completed = 0) {
     if (expected && (win?.id !== expected.x11_window || win.pid !== expected.pid || !win.viewable || !win.frame)) {
-      throw Object.assign(new ExecError("The observed X11 window no longer has keyboard focus. Nothing was sent. Read the focused application again."), { code: "window_not_active" });
+      throw focusLost(completed);
     }
   }
 
+  /** Refuse keystrokes when an open menu would take them, or when the element's window is not the active one. */
   async function assertKeyboardReady({ target, allowEscape = false, expected } = {}) {
     let activeWin = null;
     let owner = null;
@@ -632,11 +642,17 @@ export function create({ exec } = {}) {
         throw Object.assign(new ExecError(`the keystrokes would go to "${owner.name}", not "${target.app_ref.name}" — the element is focused but its window is not the active one. Bring the app forward (open_application activate:true needs foreground consent) or ask the user to focus it, then retry.`), { code: "window_not_active" });
       }
     }
-    if (allowEscape || !tools.pyatspi) return { owner, activeWin };
-    // Without an owner the server already refused this keystroke, so there
-    // is no menu to probe for.
-    owner = owner ?? await keyboardOwner().catch(() => null);
-    if (!owner) return { owner: null, activeWin };
+    if (!allowEscape && tools.pyatspi) {
+      owner = owner ?? await keyboardOwner().catch(() => null);
+      if (owner) await assertNoPopup(owner);
+    }
+    // Both the dialog and menu probes can outlive the original focus.
+    const pin = expected ?? (target?.app_ref?.name && activeWin ? { pid: activeWin.pid, x11_window: activeWin.id } : null);
+    if (pin) checkBinding((await activeX11Window()).win, pin);
+    return { owner, activeWin, pin };
+  }
+
+  async function assertNoPopup(owner) {
     let out = null;
     if (agentCaps.pyatspi) {
       const res = await agentCall("atspi_popup", { app_name: owner.name, pid: owner.pid > 0 ? owner.pid : 0 }, 10_000);
@@ -653,9 +669,6 @@ export function create({ exec } = {}) {
     if (out.popup) {
       throw Object.assign(new ExecError(`a ${out.popup.role}${out.popup.label ? ` "${out.popup.label}"` : ""} is open in ${owner.name}, and keystrokes would go into it. Send key Escape (allowed while a menu is open), observe the app, then retry.`), { code: "popup_open" });
     }
-    // A popup check can take long enough for someone to change windows.
-    if (expected) checkBinding((await activeX11Window()).win, expected);
-    return { owner, activeWin };
   }
 
   async function shotTool() {
@@ -1933,32 +1946,45 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
     key: async ({ text, repeat = 1, target, expected }) => {
       await probeSession();
       const k = xdotoolKey(text);
-      const n = Math.max(1, Math.min(100, Number(repeat) || 1));
+      const n = Math.max(1, Math.min(100, Math.trunc(Number(repeat)) || 1));
       // Check the receiving window after GTK has had time to open a popup.
       if (session === "x11" && /^(Return|KP_Enter)$/.test(k)) await settleAfterTyping();
-      await assertKeyboardReady({ target, allowEscape: k === "Escape", expected });
+      const { pin } = await assertKeyboardReady({ target, allowEscape: k === "Escape", expected });
       if (session === "x11") {
         throwIfAborted();
         if (agentCaps.xtest) {
           const fast = currentStepPacing().batched && !isDemoPacing();
           heldKeys.set(k, "agent");
           try {
-            const res = await agentCall("x11_key", { text: k, repeat: n, delay_ms: fast ? 12 : 35 }, 10_000 + n * 100);
-            if (res?.ok) {
-              heldKeys.delete(k);
-              return { action_sent: true, key: k };
-            }
+            const res = await agentCall("x11_key", { text: k, repeat: n, delay_ms: fast ? 12 : 35, ...(pin ? { expected: pin } : {}) }, 10_000 + n * 100);
             heldKeys.delete(k);
+            if (res?.ok) return { action_sent: true, key: k };
+            if (res?.code === "window_not_active") throw focusLost(res.completed_repeats);
+            // Fallback is safe only when key mapping failed before dispatch.
+            if (!res?.fallback) throw Object.assign(new ExecError("Key input was not confirmed. Check the application before retrying."), {
+              code: "input_outcome_unknown", requestDispatched: true,
+            });
           } catch (err) {
             await releaseKey(k);
             throw err;
           }
         }
-        heldKeys.set(k, "xdotool");
-        try {
-          await xdotool(["key", "--repeat", String(n), "--delay", currentStepPacing().batched && !isDemoPacing() ? "20" : "60", k]);
-          heldKeys.delete(k);
-        } finally { await releaseKey(k); }
+        // xdotool --repeat cannot check whether the previous key closed the
+        // pinned window. Send one at a time when an identity is required.
+        const delay = currentStepPacing().batched && !isDemoPacing() ? 20 : 60;
+        for (let i = 0; i < (pin ? n : 1); i++) {
+          try {
+            if (i) await wait(delay);
+            if (pin) checkBinding((await activeX11Window()).win, pin, i);
+            heldKeys.set(k, "xdotool");
+            await xdotool(["key", "--repeat", String(pin ? 1 : n), "--delay", String(delay), k]);
+            heldKeys.delete(k);
+          } catch (err) {
+            if (i) err.requestDispatched = true;
+            await releaseKey(k);
+            throw err;
+          }
+        }
       } else await wl.key(text, { repeat: n });
       return { action_sent: true, key: k };
     },

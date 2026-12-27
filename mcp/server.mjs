@@ -627,6 +627,7 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
       }
     }
     if (kind === "semantic") {
+      if (sink) sink.keyboardWindow = state.keyboardWindow;
       return {
         app_ref: state.app_ref, windowIndex: element.windowIndex ?? 0, path: element.path,
         strategy: "a11y", role: element.role, label: element.label, reacquired: false,
@@ -704,7 +705,10 @@ function rememberState(computer, app_ref, result) {
   // process, not re-run a loose match that could pick a different one.
   const resolved = { ...app_ref };
   for (const key of ["pid", "bundle_id", "name"]) if (result[key] != null && result[key] !== "") resolved[key] = result[key];
-  appStates.set(id, { computerId: computer.id, app_ref: resolved, elements: result.elements ?? [], ts: Date.now() });
+  // Linux app refs are name-only. Keep the observed window separately so
+  // an older element ref never inherits a newer observation's keyboard pin.
+  const keyboardWindow = result.auto_bound?.x11_window ? result.auto_bound : null;
+  appStates.set(id, { computerId: computer.id, app_ref: resolved, keyboardWindow, elements: result.elements ?? [], ts: Date.now() });
   latestStateByComputer.set(computer.id, id);
   if (appStates.size > 24) {
     for (const k of appStates.keys()) { appStates.delete(k); break; }
@@ -846,8 +850,9 @@ function fitStatePayload(data, budget) {
 }
 
 function typingRoute(computer, current, backend) {
-  const windows = computerPlatform(computer, backend) === "win32";
-  return { whole: windows && current, keepTarget: windows };
+  const platform = computerPlatform(computer, backend);
+  // Linux revalidates the target app after waiting for typed input to settle.
+  return { whole: platform === "win32" && current, keepTarget: platform === "win32" || platform === "linux" };
 }
 
 async function invokeType(invoke, prepared, { whole = false, keepTarget = false } = {}) {
@@ -3004,13 +3009,6 @@ async function prepareArgs(computer, name, args, resolve, sink) {
   const out = { ...args };
   delete out.computer;
   delete out.ephemeral; // server-internal: never reaches a backend
-  if (KEYBOARD_INPUT_TOOLS.has(name)) {
-    delete out.expected;
-    const bound = boundApps.get(computer.id);
-    if (out.target == null && bound?.x11_window) {
-      out.expected = { pid: bound.pid, x11_window: bound.x11_window };
-    }
-  }
   // Ignore caller-named source files. Zoom forwards only the parent file
   // selected from this computer's server-bound capture below.
   if (name === "screenshot" || name === "zoom") delete out.source;
@@ -3038,6 +3036,11 @@ async function prepareArgs(computer, name, args, resolve, sink) {
     const kind = key === "target" && semantic.has(name) ? "semantic" : "pointer";
     out[key] = { ...given, ...(await normalizeTarget(computer, given, kind, resolve, sink)) };
     delete out[key].raster_id;
+  }
+  if (KEYBOARD_INPUT_TOOLS.has(name)) {
+    delete out.expected;
+    const bound = out.target == null ? boundApps.get(computer.id) : sink?.keyboardWindow;
+    if (bound?.x11_window) out.expected = { pid: bound.pid, x11_window: bound.x11_window };
   }
   validateToolArgs(computer, name, out);
   if (name === "get_app_state") {

@@ -121,3 +121,75 @@ print(json.dumps([e["label"] for e in result["elements"] if e["role"] == "table 
   assert.ok(!visible.includes("E1004"));
   assert.ok(!visible.includes("G1002"));
 });
+
+test("Linux grids find a showing cell inside a header and bridge whole hidden strips", { skip }, () => {
+  const result = JSON.parse(python(`
+import json, runpy
+agent = runpy.run_path(sys.argv[1])
+probes = []
+def inside(self, x, y, coords):
+    probes.append([x, y])
+    if len(probes) > 9: raise SystemExit("unbounded hit testing")
+    if x == 12: raise RuntimeError("border")
+    if y == 10: return None
+    if y < 17:
+        header = Cell(self, 0)
+        header.role = "column header"
+        header.contains = lambda _: True
+        return header
+    return Cell(self, 1000*cols+2)
+Grid.getAccessibleAtPoint = inside
+Cell.contains = lambda self, state: (
+    1000 <= self.row < 1012 and not 1001 <= self.row <= 1004 and
+    2 <= self.col < 22 and not 10 <= self.col <= 17
+)
+result = agent["atspi_walk"]({"root_path": [1,0], "detail": "full", "query": "Revenue"})
+print(json.dumps({"probes": len(probes), "visible": [
+    [e["label"], e["value"]] for e in result["elements"] if e["role"] == "table cell"
+]}))
+`, script));
+  assert.ok(result.probes > 1 && result.probes <= 9);
+  assert.deepEqual(result.visible[0], ["C1001", "Revenue"]);
+  assert.equal(result.visible.length, 8 * 12);
+  assert.ok(result.visible.some(([label]) => label === "V1012"));
+  assert.ok(!result.visible.some(([label]) => label === "M1012" || label === "V1003"));
+});
+
+test("Linux grids use adjacent screen coordinates to skip large hidden ranges", { skip }, () => {
+  const result = JSON.parse(python(`
+import json, runpy
+agent = runpy.run_path(sys.argv[1])
+rows, columns = [1000, 1070], [2, 25]
+Cell.contains = lambda self, state: self.row in rows and self.col in columns
+Cell.queryComponent = lambda self: self
+Cell.getExtents = lambda self, coords: types.SimpleNamespace(
+    x=12+columns.index(self.col)*80, y=9+rows.index(self.row)*20, width=80, height=20)
+def hit(self, x, y, coords):
+    if 12 <= x < 172 and 9 <= y < 49:
+        return Cell(self, rows[(y-9)//20]*cols + columns[(x-12)//80])
+Grid.getAccessibleAtPoint = hit
+result = agent["atspi_walk"]({"root_path": [1,0], "query": "42"})
+print(json.dumps({"visited": result["visited"], "visible": [
+    [e["label"], e["path"][-1]] for e in result["elements"] if e["role"] == "table cell"
+]}))
+`, script));
+  assert.deepEqual(result.visible, [
+    ["C1001", 1000 * 1024 + 2], ["C1071", 1070 * 1024 + 2],
+    ["Z1001", 1000 * 1024 + 25], ["Z1071", 1070 * 1024 + 25],
+  ]);
+  assert.ok(result.visited < 400);
+});
+
+test("a merged heading does not conceal the data beneath its covered columns", { skip }, () => {
+  const cells = JSON.parse(python(`
+import json, runpy
+agent = runpy.run_path(sys.argv[1])
+original = Cell.contains
+Cell.contains = lambda self, state: original(self, state) and not (self.row == 1000 and 3 <= self.col < 8)
+result = agent["atspi_walk"]({"root_path": [1,0], "detail": "full"})
+print(json.dumps([e["label"] for e in result["elements"] if e["role"] == "table cell"]))
+`, script));
+  assert.equal(cells.length, 12 * 10 - 5);
+  assert.ok(!cells.includes("D1001"));
+  assert.ok(cells.includes("D1002"));
+});
