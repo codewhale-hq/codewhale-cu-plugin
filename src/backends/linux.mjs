@@ -179,10 +179,21 @@ export function create({ exec } = {}) {
     return agentInit;
   }
 
+  function notDispatched() {
+    const cancelled = currentSignal()?.aborted;
+    return Object.assign(new ExecError(cancelled ? "Cancelled before dispatch" : "AT-SPI request did not start"), {
+      code: cancelled ? "cancelled" : "atspi_unavailable", requestDispatched: false,
+    });
+  }
+
   async function agentCall(cmd, body = {}, timeoutMs = 10_000) {
     const link = await ensureAgent();
-    if (!link?.alive) return null;
+    if (!link?.alive) {
+      if (cmd === "atspi_action") throw notDispatched();
+      return null;
+    }
     const res = await link.request(cmd, body, timeoutMs, { signal: currentSignal() });
+    if (cmd === "atspi_action" && res?.request_dispatched === false) throw notDispatched();
     // Closing the input pipe stops further repeats/characters and restores the Unicode keymap.
     const input = cmd === "x11_key" || cmd === "x11_type_ascii" || cmd === "x11_type_unicode";
     const cancelled = currentSignal()?.aborted;
@@ -950,6 +961,7 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
         if (agentCaps.pyatspi) out = await agentCall(command, request, 30_000);
         else {
           const r = await run(pythonBin, ["-c", PYATSPI_CALL, command, JSON.stringify(request)], { timeoutMs: 30_000 });
+          if (r.spawned === false) throw notDispatched();
           throwIfAborted();
           out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
         }
@@ -958,7 +970,7 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
         }
       } catch (err) {
         // A lost reply cannot safely be retried against the same control.
-        if (mutation) err.requestDispatched = true;
+        if (mutation) err.requestDispatched ??= true;
         throw err;
       }
       if (!out.ok && out.sent) {

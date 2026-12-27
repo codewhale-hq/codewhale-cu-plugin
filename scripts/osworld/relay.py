@@ -10,6 +10,14 @@ BASE = Path("/tmp/cu-bench")
 SOCKET = str(BASE / "cu.sock")
 
 
+def _deliver(client, reply):
+    try:
+        client.sendall(reply)
+    except (BrokenPipeError, ConnectionResetError):
+        # CU already handled this request. Keep serving shutdown for grading.
+        pass
+
+
 def serve(grant):
     env = dict(os.environ, CODEWHALE_CU_APP="off", CODEWHALE_CU_DISABLE_RUN_SCRIPT="1",
                CODEWHALE_CU_STATE_DIR=str(BASE / "state"), CODEWHALE_CU_GRANT=grant)
@@ -26,14 +34,14 @@ def serve(grant):
                 if request.get("method") == "close":
                     cu.stdin.close()
                     cu.wait(timeout=10)
-                    client.sendall(b"closed\n")
+                    _deliver(client, b"closed\n")
                     return
                 cu.stdin.write(line)
                 cu.stdin.flush()
                 if "id" in request:
                     for reply in cu.stdout:
                         if json.loads(reply).get("id") == request["id"]:
-                            client.sendall(reply)
+                            _deliver(client, reply)
                             break
 
 

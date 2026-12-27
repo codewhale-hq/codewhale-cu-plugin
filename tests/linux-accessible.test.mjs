@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { create } from "../src/backends/linux.mjs";
+import { withSignal } from "../src/exec.mjs";
 
 const script = fileURLToPath(new URL("../src/backends/linux-agent.py", import.meta.url));
 const skip = spawnSync("python3", ["--version"]).status !== 0;
@@ -82,10 +83,15 @@ for (const resident of [false, true]) {
     t.after(() => keys.forEach((k, i) => { if (initial[i] === undefined) delete process.env[k]; else process.env[k] = initial[i]; }));
     Object.assign(process.env, { DISPLAY: ":fixture", XDG_SESSION_TYPE: "x11", CODEWHALE_CU_AGENT: "on" });
     let mode = "", actions = 0;
+    const abort = new AbortController();
     const link = { alive: true, close() {}, async request(cmd, body) {
       if (cmd === "ping") return { ok: true, pyatspi: resident, atspi_ready: resident };
       assert.equal(cmd, "atspi_action");
       actions++;
+      if (mode === "cancel") {
+        abort.abort();
+        return { ok: false, aborted: true, request_dispatched: false };
+      }
       if (mode === "lost") return null;
       const code = 'print(json.dumps(runpy.run_path(sys.argv[1])["atspi_action"](json.loads(sys.argv[2]))))';
       return JSON.parse(python(["-c", code, script, JSON.stringify(body)], mode).stdout);
@@ -96,6 +102,7 @@ for (const resident of [false, true]) {
         if (args[2] !== "atspi_action") return { code: 0, stdout: "", stderr: "" };
         assert.equal(resident, false, "never retry a lost agent action via subprocess");
         actions++;
+        if (mode === "cancel") return { code: -1, stdout: "", stderr: "", spawned: false };
         if (mode === "lost") return { code: 1, stdout: "", stderr: "" };
         return python(args, mode);
       },
@@ -127,6 +134,10 @@ for (const resident of [false, true]) {
       await assert.rejects(press(), e => e.code === "input_outcome_unknown" && e.requestDispatched);
       assert.equal(actions, before + 1);
     }
+    mode = "cancel";
+    await assert.rejects(withSignal(abort.signal, press), {
+      code: resident ? "cancelled" : "atspi_unavailable", requestDispatched: false,
+    });
   });
 }
 

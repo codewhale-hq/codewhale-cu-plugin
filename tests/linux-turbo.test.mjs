@@ -799,6 +799,15 @@ events.clear()
 reply = x.send_key("a", repeat=3, delay_ms=0)
 assert reply["code"] == "cancelled" and reply["completed_repeats"] == 1
 assert events == [1, 0], events
+# No queued press after cancellation. Releasing a previously held key is always safe.
+assert x.send_key("a", down_only=True)["action_sent"] is False
+assert events == [1, 0], events
+assert x.send_key("a", up_only=True)["ok"]
+assert events == [1, 0, 0], events
+# Disconnect as soon as the down event lands. The owner cleans up itself.
+events.clear()
+assert x.send_key("a", down_only=True)["action_sent"] is True
+assert events == [1, 0], events
 `, LINUX_AGENT], { encoding: "utf8", timeout: 5000 });
   assert.equal(result.status, 0, result.stderr);
 });

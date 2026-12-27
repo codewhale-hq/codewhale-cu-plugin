@@ -14,10 +14,19 @@ from types import SimpleNamespace
 from .metrics import aggregate
 from .stage import fixture
 from .tasks import KEYS, _grade, _window, finish, preflight, regrade, task
-from . import runner
+from . import relay, runner
 
 
 class TraceControls(unittest.TestCase):
+    def test_disconnected_client_does_not_replay_or_prevent_shutdown(self):
+        dropped = Mock()
+        dropped.sendall.side_effect = BrokenPipeError()
+        relay._deliver(dropped, b"reply")
+        dropped.sendall.assert_called_once_with(b"reply")
+        shutdown = Mock()
+        relay._deliver(shutdown, b"closed\n")
+        shutdown.sendall.assert_called_once_with(b"closed\n")
+
     def test_repeat_counts(self):
         repeated = {"repeat": 5, "text": "Right"}
         for step in ({"key": repeated}, {"tool": "key", "args": repeated}, {"tool": "key", "arguments": repeated}):

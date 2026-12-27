@@ -784,18 +784,23 @@ class X11Client:
                 if not kc:
                     return {"ok": False, "fallback": True}
                 keycodes.append(kc)
-        if down_only:
-            if expected and not self.check_pin(expected)["ok"]:
-                return {"ok": False, "code": "window_not_active"}
-            for kc in keycodes:
-                self.xtst.XTestFakeKeyEvent(self.display, kc, 1, 0)
-            self.xlib.XSync(self.display, 0)
-            return {"ok": True}
-        if up_only:
+        if down_only or up_only:
+            if down_only:
+                if expected and not self.check_pin(expected)["ok"]:
+                    return {"ok": False, "code": "window_not_active"}
+                pipe = input_pipe()
+                if pipe.poll(0):
+                    return {"ok": False, "code": "cancelled", "action_sent": False}
+                for kc in keycodes:
+                    self.xtst.XTestFakeKeyEvent(self.display, kc, 1, 0)
+                self.xlib.XSync(self.display, 0)
+                if not pipe.poll(0):
+                    return {"ok": True}
+                # A replacement owner may have released before this press.
             for kc in reversed(keycodes):
                 self.xtst.XTestFakeKeyEvent(self.display, kc, 0, 0)
             self.xlib.XSync(self.display, 0)
-            return {"ok": True}
+            return {"ok": True} if up_only else {"ok": False, "code": "cancelled", "action_sent": True}
         n = max(1, min(100, int(repeat)))
         pipe = input_pipe()
         for i in range(n):
