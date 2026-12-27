@@ -28,7 +28,6 @@ const targetSchema = {
     elementTargetSchema,
     {
       type: "object",
-      description: "Raster px/screen pt.",
       required: ["type", "x", "y"],
       properties: {
         type: { const: "coordinate" },
@@ -57,11 +56,9 @@ const recordingIdInput = { type: "object", required: ["id"], properties: { id: {
 
 const batchSelector = {
   type: "object",
-  anyOf: ["name", "query", "role"].map((key) => ({ required: [key] })),
-  not: { required: ["name", "query"] },
+  anyOf: ["query", "role"].map(requiredKey => ({ required: [requiredKey] })),
   properties: {
     query: { type: "string", minLength: 1 },
-    name: { type: "string", minLength: 1 },
     role: { type: "string", minLength: 1 },
     exact: { type: "boolean" },
     interactive: { type: "boolean" },
@@ -78,9 +75,9 @@ const batchCheck = {
   type: "object",
   properties: {
     query: { type: "string", minLength: 1 },
-    name: { type: "string", minLength: 1 },
     role: { type: "string", minLength: 1 },
     text: { type: "string", minLength: 1 },
+    active_cell: { type: "string", description: "Require a single focused Calc address, e.g. C2." },
     gone: { type: "boolean" },
     value: { type: "string" },
     value_contains: { type: "string" },
@@ -143,15 +140,16 @@ const batchClickTarget = {
 const textStep = { type: "object", properties: { text: { type: "string" } }, ...required("text") };
 const shorthands = {
   click: { type: "object", properties: { target: batchTarget, name: { type: "string" }, role: { type: "string" }, query: { type: "string" } } },
+  drag: { type: "object", properties: { from_target: batchTarget, to: batchTarget } },
   type: textStep,
   pointer: { type: "object", properties: { action: { enum: Object.keys(ACTION_WIRES.pointer) } }, ...required("action") },
-  key: textStep,
+  key: { ...textStep, properties: { ...textStep.properties, repeat: { type: "integer", minimum: 1, maximum: 100 } } },
 };
 export const SHORTHAND_ACTIONS = Object.keys(shorthands);
 
 export function batchDescription(grant = null) {
-  const example = !grant || grant.has("key") ? ' such as {"tool":"key","args":{"text":"tab"}}' : ' with tool and args';
-  const checks = !grant || grant.has("get_app_state") ? " Supports find, wait_for, expect and final observe." : "";
+  const example = !grant || grant.has("key") ? ' such as {"key":{"text":"right","repeat":3}}' : ' with tool and args';
+  const checks = !grant || grant.has("get_app_state") ? " Use find, wait_for, expect and observe." : "";
   return `Batch 1..64 steps${example}. Use one form per step.${checks} On failure check completed_steps and action_sent.`;
 }
 
@@ -215,10 +213,10 @@ export function batchStepSchema(names, { selector = batchSelector, observation }
 }
 
 export const TOOLS = [
-  { name: "preview", description: "Show/hide the live Computer Use viewport (empty args opens the container pane; enabled toggles the macOS floating panel).", _meta: VIEWPORT_PANE_META, inputSchema: { type: "object", properties: { enabled: { type: "boolean" }, computer: computerParam }, additionalProperties: false } },
+  { name: "preview", description: "Open the viewport. enabled toggles the Mac floating panel.", _meta: VIEWPORT_PANE_META, inputSchema: { type: "object", properties: { enabled: { type: "boolean" }, computer: computerParam }, additionalProperties: false } },
   // ---- computers (switching is a default) ----
   {
-    name: "computer", description: "List, switch, register (local/ssh/hdc), spawn (isolated Docker desktop) or remove. Supplying a computer id to any tool switches the active computer.",
+    name: "computer", description: "Manage local/SSH/HDC or disposable Docker desktops. Any tool switches by computer ID.",
     inputSchema: { type: "object", required: ["action"], properties: { action: { enum: Object.keys(ACTION_WIRES.computer) }, id: { type: "string", description: "Short id (letters, digits, dot, dash)." }, transport: { enum: ["local", "ssh", "hdc", "docker"] }, label: { type: "string" }, image: { type: "string", description: "spawn/docker image (default: bundled Linux desktop)." }, host: { type: "string" }, port: { type: "integer" }, user: { type: "string" }, knownHosts: { type: "string", description: "ssh: path to trusted host-key file." }, target: { type: "string", description: "hdc: device key (omit if only one)." }, installAgent: { type: "boolean", description: "ssh: push agent on first use (default true)." } }, additionalProperties: false },
   },
   {
@@ -273,7 +271,7 @@ export const TOOLS = [
   },
   {
     name: "consent",
-    description: "App blocklist and confirmation: status | allow | deny | revoke. Standard mode allows all non-denied apps automatically; pass confirm after user approves a payment/purchase action.",
+    description: "Manage app consent. Standard permits unblocked apps. Confirm purchases only after user approval.",
     inputSchema: {
       type: "object",
       required: ["action"],
@@ -327,12 +325,12 @@ export const TOOLS = [
   },
   {
     name: "list_apps",
-    description: "List running user-facing apps (supports query/limit; all:true includes helpers; installed:true scans Applications).",
+    description: "List apps. all includes helpers. installed scans Applications.",
     inputSchema: { type: "object", properties: { all: { type: "boolean" }, installed: { type: "boolean" }, query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 200 }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "list_windows",
-    description: "List windows with window_id indices (defaults to bound or frontmost app on macOS; supports query).",
+    description: "List window IDs. Mac defaults to bound or frontmost app.",
     inputSchema: {
       type: "object",
       properties: {
@@ -345,12 +343,11 @@ export const TOOLS = [
   },
   {
     name: "wait_for",
-    description: "Poll accessibility state until query/role matches appear (present) or disappear (absent). Returns matched elements with fresh refs.",
+    description: "Wait for controls to appear or disappear. Returns fresh refs.",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string" },
-        name: { type: "string" },
+        query: { type: "string", description: "Literal text. Select apps via app_ref.name." },
         role: { type: "string" },
         exact: { type: "boolean" },
         state: { enum: ["present", "absent"], default: "present" },
@@ -366,17 +363,18 @@ export const TOOLS = [
   },
   {
     name: "get_app_state",
-    description: "Read app controls, text, actions, and refs. Prefer query/role/interactive/limit/since over unfiltered dumps.",
+    description: "Read controls, text and refs. Narrow with query, role, limit or since.",
     inputSchema: {
       type: "object",
       properties: {
         app_ref: appRefSchema,
         window_id: { type: "integer" },
+        cell_range: { type: "string", description: "Visible Calc cells, e.g. C2:E8 (Linux, up to 1024). Omitted cells are unknown." },
+        include_formatting: { type: "boolean", description: "Include bounded text formatting ranges on Linux." },
         detail: { enum: ["summary", "compact", "full"], default: "summary" },
         format: { enum: ["json", "markdown"], default: "json" },
         since: { type: "string", minLength: 1, maxLength: 128, description: "Diff against a state_id or 'latest'." },
-        query: { type: "string" },
-        name: { type: "string" },
+        query: { type: "string", description: "Literal text. Select apps via app_ref.name." },
         exact: { type: "boolean" },
         role: { type: "string" },
         interactive: { type: "boolean", description: "Actionable/focused controls only." },
@@ -432,7 +430,7 @@ export const TOOLS = [
   },
   {
     name: "list_sessions",
-    description: "List live computer sessions on this machine (bound targets, modes, held pointers/writers, owner PIDs; content-free).",
+    description: "List local session owners, modes, targets and held inputs.",
     inputSchema: computerInput,
   },
   {
@@ -442,7 +440,7 @@ export const TOOLS = [
   },
   {
     name: "browser",
-    description: "Self-owned Chromium via CDP (user's browser untouched): start | status | navigate | snapshot | click | type | key | scroll | wait | screenshot | stop.",
+    description: "Control a separate Chromium instance via CDP.",
     inputSchema: {
       type: "object", required: ["action"],
       properties: {
@@ -525,7 +523,7 @@ export const TOOLS = [
   },
   {
     name: "trajectory",
-    description: "Record tool calls to local owner-only JSONL (entered text redacted): start | stop | status | replay {id?, dry_run?}. Review dry_run before replay.",
+    description: "Record local calls with entered text redacted. Review dry_run before replay.",
     inputSchema: { type: "object", required: ["action"], properties: { action: { enum: Object.keys(ACTION_WIRES.trajectory) }, id: { type: "string" }, dry_run: { type: "boolean" }, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -562,6 +560,7 @@ export const TOOLS = [
       properties: {
         name: { type: "string" }, bundle_id: { type: "string" }, url: { type: "string", description: "URL or file:/// (local absolute path on macOS)." },
         pid: { type: "integer", description: "Exact PID (overrides name/bundle_id; never launches)." },
+        window_id: { type: "integer", minimum: 2, description: "X11 only. Activate an existing list_windows ID with name and activate:true. Never launches." },
         activate: { type: "boolean", description: "Bring to foreground (default false = background)." },
         observe: { oneOf: [{ type: "boolean" }, { type: "object" }], description: "Observe app after binding (true = compact limit 20, or get_app_state args)." },
         post_action_wait: postActionWaitParam,
@@ -576,7 +575,7 @@ export const TOOLS = [
     inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, button: { enum: ["left", "right", "middle"], default: "left" }, clicks: { type: "integer", minimum: 1, maximum: 3, default: 1 }, strategy: strategyParam, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "pointer", description: "Raw pointer primitives: move (hover), down, or up (target optional on up). Background window input by default; foreground HID requires activate:true.",
+    name: "pointer", description: "Move, press or release. Foreground HID requires activate:true.",
     inputSchema: { type: "object", required: ["action"], properties: { action: { enum: Object.keys(ACTION_WIRES.pointer) }, target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -604,7 +603,7 @@ export const TOOLS = [
     inputSchema: targetInput,
   },
   {
-    name: "left_click_drag", description: "Drag from from_target to to (background-safe on macOS standard mode).",
+    name: "left_click_drag", description: "Drag with from_target and to. Use live element refs or {type:\"coordinate\",x,y,space:\"screen\"} for accessibility bounds.",
     inputSchema: { type: "object", required: ["from_target", "to"], properties: { from_target: targetSchema, to: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -621,11 +620,11 @@ export const TOOLS = [
   },
   // ---- text & keyboard ----
   {
-    name: "type", description: "Insert Unicode text at selection (use set_value to replace). Newlines send Return; prefer press_enter:true to send. Pass an element ref or coordinate target to focus/click first.",
+    name: "type", description: "Insert at selection or target. Newlines send Return. Use set_value to replace.",
     inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, delivery: { enum: ["auto", "events"], description: "auto (default) or macOS window-routed events." }, press_enter: { type: "boolean", description: "Press Return after typing." }, target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "key", description: "Press a key or chord (e.g. return, escape, tab, cmd+c on Mac, ctrl+c on Linux/Win). Optional target; `duration` holds instead of tapping.",
+    name: "key", description: "Press a key or chord (cmd+c on Mac, ctrl+c on Linux/Win). duration holds it.",
     inputSchema: { type: "object", required: ["text"], properties: { text: { type: "string" }, repeat: { type: "integer", minimum: 1, maximum: 100 }, duration: { type: "number", minimum: 0.05, maximum: 30, description: "Hold seconds (incompatible with repeat/target)." }, target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
@@ -642,7 +641,7 @@ export const TOOLS = [
   },
   {
     name: "get_value", description: "Read the live accessibility value of an element.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, include_formatting: { type: "boolean", description: "Linux text styles" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "find_elements", description: "Search the latest get_app_state (or take a fresh one) for elements matching query/role without returning the full dump.",
@@ -671,6 +670,7 @@ export const TOOLS = [
           maxItems: 64,
           // Filled from the final visible tool list below.
         },
+        timeout_ms: { type: "integer", minimum: 1, maximum: 60000, description: "Batch budget. Reserve time for the reply." },
         delay_ms: { type: "integer", minimum: 0, maximum: 2000 },
         app_ref: appRefSchema,
         window_id: { type: "integer", minimum: 0 },
@@ -681,7 +681,7 @@ export const TOOLS = [
     },
   },
   {
-    name: "run_script", description: "Run sandboxed async JS with cu.* (app/open/state/screenshot/find/waitFor/click/hover/type/key/scroll/setValue/getValue/sleep/call/log/record). All calls enforce normal gates.",
+    name: "run_script", description: "Run sandboxed async JS with cu.* under the same permissions.",
     inputSchema: {
       type: "object",
       required: ["code"],
@@ -703,7 +703,7 @@ export const TOOLS = [
     inputSchema: { type: "object", required: ["target", "action"], properties: { target: elementTargetSchema, action: { type: "string" }, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
-    name: "invoke_menu", description: "Invoke an app menu item by title path (e.g. [\"File\",\"New\"]) on macOS and Windows. For Save prefer key cmd+s (macOS) or ctrl+s (Windows) on a window ref; for Close use the window close button.",
+    name: "invoke_menu", description: "Invoke a menu path like [\"File\",\"New\"] on Mac or Windows.",
     inputSchema: {
       type: "object", required: ["path"],
       properties: {
@@ -768,7 +768,7 @@ export const TOOLS = [
   // ---- programmatic interface ----
   {
     name: "app_script",
-    description: "macOS local only: run AppleScript or JXA via osascript for scriptable apps (returns stdout as `result`). Respects the app blocklist and macOS Automation permissions.",
+    description: "Local Mac AppleScript or JXA. App blocklist and Automation permissions apply.",
     inputSchema: {
       type: "object", required: ["script"],
       properties: {
@@ -1017,7 +1017,9 @@ TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.ite
 
 
 const linuxAppRef = {
-  type: "object", required: ["name"], properties: { name: { type: "string", pattern: "\\S" } }, additionalProperties: false,
+  type: "object", required: ["name"], properties: {
+    name: { type: "string", pattern: "^.*\\S.*$", description: "Full accessibility or application name." },
+  }, additionalProperties: false,
 };
 
 // Discovery is a projection. Keep TOOLS intact for server-side validation and
@@ -1043,10 +1045,12 @@ export function listedTools({ grant, scriptsDisabled, platform, hasRemotes }) {
   if (linuxOnly) {
     selector = structuredClone(batchSelector);
     selector.properties.app_ref = linuxAppRef;
-    delete selector.properties.window_id;
+    const xid = { type: "integer", minimum: 2, description: "Exact X11 window_id from list_windows. Also supply app_ref.name." };
+    selector.properties.window_id = xid;
     for (const { name, inputSchema: { properties } } of tools) {
       if (properties.app_ref) properties.app_ref = linuxAppRef;
-      if (properties.app_ref && name !== "set_window_frame") delete properties.window_id;
+      if (["get_app_state", "wait_for", "run_actions"].includes(name)) properties.window_id = xid;
+      else if (properties.app_ref && name !== "set_window_frame") delete properties.window_id;
       if (name === "get_app_state") {
         delete properties.include_ocr;
         delete properties.ocr_region;
@@ -1055,7 +1059,7 @@ export function listedTools({ grant, scriptsDisabled, platform, hasRemotes }) {
       if (name === "type") delete properties.delivery;
       if (name === "open_application") delete properties.pid;
     }
-    if (state) state.description += " Use app_ref.name for a specific Linux app. Omit interactive to read static text.";
+    if (state) state.description += " Omit app_ref for the focused app. Otherwise use app_ref.name. Omit interactive to read static text.";
     const key = byName.get("key");
     if (key) key.description = "Press a Linux key or chord such as ctrl+c. Prefer shortcuts when pointer input is unavailable.";
   }

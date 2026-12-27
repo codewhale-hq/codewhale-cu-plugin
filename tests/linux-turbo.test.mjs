@@ -773,22 +773,100 @@ from types import SimpleNamespace
 client = runpy.run_path(sys.argv[1])["X11Client"]
 x = object.__new__(client)
 events = []
+# spawnSync supplies closed stdin. Simulate a live owner, then drop the
+# pipe between repetitions and ensure the key has already been released.
+closed = False
+client.send_key.__globals__["input_pipe"] = lambda: SimpleNamespace(poll=lambda _: closed and events)
 x.display = x.root = 1
 x.ready = lambda: True
 x._ensure_keymap = lambda: None
 x.keymap = {97: (38, False)}
 x.xlib = SimpleNamespace(XStringToKeysym=lambda s: 97, XFlush=lambda *_: None, XSync=lambda *_: None)
 x.xtst = SimpleNamespace(XTestFakeKeyEvent=lambda d,k,v,t: events.append(v))
-x._window_geometry = lambda wid: {"viewable": True}
+x._window_geometry = lambda wid: {"viewable": True, "w": 300, "h": 200}
 for new_id, new_pid in ((17, 5), (16, 6)):
     events.clear()
-    def prop(wid, name, length):
+    def prop(wid, name, length=4096):
+        if name == "_NET_CLIENT_LIST_STACKING": return [16], 32
         if name == "_NET_ACTIVE_WINDOW": return [new_id if events else 16], 32
         return [new_pid if events else 5], 32
     x._get_prop = prop
     reply = x.send_key("a", repeat=3, delay_ms=0, expected={"x11_window": "0x00000010", "pid": 5})
     assert reply == {"ok": False, "code": "window_not_active", "completed_repeats": 1}, reply
     assert events == [1, 0], events
+closed = True
+events.clear()
+reply = x.send_key("a", repeat=3, delay_ms=0)
+assert reply["code"] == "cancelled" and reply["completed_repeats"] == 1
+assert events == [1, 0], events
+# No queued press after cancellation. Releasing a previously held key is always safe.
+assert x.send_key("a", down_only=True)["action_sent"] is False
+assert events == [1, 0], events
+assert x.send_key("a", up_only=True)["ok"]
+assert events == [1, 0, 0], events
+# Disconnect as soon as the down event lands. The owner cleans up itself.
+events.clear()
+assert x.send_key("a", down_only=True)["action_sent"] is True
+assert events == [1, 0], events
 `, LINUX_AGENT], { encoding: "utf8", timeout: 5000 });
   assert.equal(result.status, 0, result.stderr);
+});
+
+test("X11 document selection verifies a unique live window and activates it only once", async t => {
+  x11Env(t);
+  const first = { id: "0x0000002a", pid: 99, name: "editor", title: "One", viewable: true, frame: { x: 0, y: 0, w: 320, h: 300 }, transient_for: null };
+  const second = { ...first, id: "0x0000002b", title: "Two" };
+  const windows = [first, second];
+  let active = first, pending = 0;
+  const agent = makeFakeAgent((cmd, args) => {
+    if (cmd === "ping") return { ok: true, x11: true, pyatspi: true, atspi_ready: true };
+    if (cmd === "x11_snapshot") {
+      if (pending && --pending === 0) active = second;
+      return { ok: true, has_ewmh: true, windows, active: active.id };
+    }
+    if (cmd === "x11_activate_window") { pending = 2; return { ok: true }; }
+    if (cmd === "atspi_walk") {
+      assert.equal(args.window_title, second.title);
+      assert.equal(args.pid, first.pid);
+      return { ok: true, found: true, name: "editor", elements: [], tree_pid: args.pid };
+    }
+    if (cmd === "atspi_resolve") return { ok: true, found: true, element: { label: "Title" } };
+    if (cmd === "atspi_action") {
+      assert.equal(args.window_title, "Two");
+      assert.equal(args.op, "get_value");
+      return { ok: true, kind: "text", value: "Background" };
+    }
+    if (cmd === "atspi_apps") return { ok: true, apps: [{ name: "editor", pid: 99 }] };
+    throw Error(cmd);
+  });
+  const backend = create({ exec: {
+    have: async cmd => cmd === "python3", run: async () => ({ code: 0, stdout: "", stderr: "" }),
+    startAgent: () => agent.link,
+  } });
+  t.after(() => backend.closeSession());
+  const target = { app_ref: { name: "editor" }, window_id: 43 };
+  const state = await backend.get_app_state(target);
+  assert.equal(state.auto_bound, undefined);
+  assert.equal(state.window_pin.title, "Two");
+  const pinned = { ...target, window_pin: state.window_pin, path: [1], read_only: true };
+  assert.equal((await backend.resolve_element(pinned)).element.label, "Title");
+  assert.equal((await backend.get_value({ target: pinned })).value, "Background");
+  await assert.rejects(backend.resolve_element({ ...pinned, read_only: false }), { code: "window_not_active" });
+  await assert.rejects(backend.set_value({ target: pinned, value: "Changed" }), { code: "window_not_active" });
+  assert.equal(active, first);
+  await assert.rejects(backend.open_application({ name: "editor", window_id: 43 }), { code: "bad_args" });
+  const opened = await backend.open_application({ name: "editor", window_id: 43, activate: true });
+  assert.equal(opened.launched, false);
+  assert.equal(opened.resolved.x11_window, second.id);
+  assert.equal(agent.requests.filter(r => r.cmd === "x11_activate_window").length, 1);
+  assert.equal((await backend.get_app_state(target)).auto_bound.pid, 99);
+  windows.push({ ...second, id: "0x0000002c", title: "Confirm", transient_for: second.id, is_dialog: true });
+  await assert.rejects(backend.get_app_state(target), { code: "window_blocked_by_dialog" });
+  windows.pop();
+  second.title = first.title;
+  await assert.rejects(backend.get_app_state(target), { code: "window_not_found" });
+  second.title = "Another";
+  await assert.rejects(backend.get_app_state({ ...target, window_pin: state.window_pin }), { code: "window_not_found" });
+  windows.pop();
+  await assert.rejects(backend.get_app_state(target), { code: "window_not_found" });
 });

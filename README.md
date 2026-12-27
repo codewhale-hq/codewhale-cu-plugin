@@ -621,6 +621,26 @@ receipts keep working; `tools/list` advertises the merged set only.
   name the missing grant; receipts on every call naming the computer it
   happened on.
 
+### Bounded desktop actions
+
+Use `run_actions.timeout_ms` to fit input, checks and observation into one
+budget (default and maximum 60 seconds). A step such as
+`{"key":{"text":"Right","repeat":4}}` avoids four separate requests.
+After `batch_timeout`, check `completed_steps`, `action_sent` and
+`outcome_unknown`. Observe the target before continuing. Replaying a
+whole batch can duplicate work.
+
+On Linux, use `get_app_state` with `cell_range:"C2:E8"` to read visible
+cells in a bounded region. A cell appearing in the grid does not mean it
+has focus. Check `{"expect":{"active_cell":"C2"}}` before editing C2.
+Use `include_formatting:true` for text attributes where supported. On
+X11, use the numeric `window_id` from `list_windows` with `app_ref.name`
+to observe a particular document. To switch to an existing window, call
+`open_application` with its `name`, `window_id` and `activate:true`.
+
+The source checkout includes an optional OSWorld runner and offline
+controls in `scripts/osworld`. See its README for setup and grading.
+
 ## Requirements
 
 Tools and permissions are probed at call time; `request_access` reports what is

@@ -91,6 +91,13 @@ export function recoveryHint(code, context = {}) {
       break;
     case "no_raster":
     case "raster_stale":
+      if (context.textOnly) {
+        entry = {
+          hint: 'Use a live element ref or {type:"coordinate",x,y,space:"screen"} for accessibility points. For drag, supply both from_target and to.',
+          next_call: observeCall(appRef?.name ? { name: appRef.name } : null),
+        };
+        break;
+      }
       entry = {
         hint: "Take a fresh screenshot before clicking raster coordinates; keep the returned raster_id.",
         next_call: { tool: "screenshot", arguments: appRef ? { app_ref: appRef } : {} },

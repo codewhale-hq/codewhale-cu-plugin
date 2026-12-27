@@ -87,6 +87,7 @@ class Node:
     def doAction(self, index):
         with open(os.environ["CU_ATSPI_ACTIONS"], "a", encoding="utf-8") as output:
             output.write(json.dumps({"name": self.name, "action": "click"}) + "\n")
+        return True
 
 
 class Registry:

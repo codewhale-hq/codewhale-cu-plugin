@@ -88,11 +88,16 @@ test("Linux-only discovery scopes observations by name and keeps real window con
   const state = props("get_app_state");
   const find = batch.steps.items.properties.find.oneOf[0].properties;
   for (const scope of [state, batch, find, props("screenshot"), props("wait_for")]) {
-    assert.equal(scope.window_id, undefined);
+    if (scope === props("screenshot")) assert.equal(scope.window_id, undefined);
+    else assert.equal(scope.window_id.minimum, 2);
     assert.deepEqual(Object.keys(scope.app_ref.properties), ["name"]);
     assert.deepEqual(scope.app_ref.required, ["name"]);
     assert.equal(scope.app_ref.additionalProperties, false);
-    assert.doesNotMatch(" ", new RegExp(scope.app_ref.properties.name.pattern));
+    const name = scope.app_ref.properties.name;
+    assert.doesNotMatch(" ", new RegExp(name.pattern));
+    // Clients that use a full-string match must still be able to send complete names.
+    const fullMatch = new RegExp(`^(?:${name.pattern})$`);
+    for (const app of ["soffice", "LibreOffice Writer", "文書"]) assert.match(app, fullMatch);
   }
   assert.deepEqual(batch.observe.oneOf[1].properties.app_ref, state.app_ref);
   assert.deepEqual(props("open_application").observe.oneOf[1].properties.app_ref, state.app_ref);
@@ -101,6 +106,39 @@ test("Linux-only discovery scopes observations by name and keeps real window con
   assert.equal(state.include_screenshot.type, "boolean");
   assert.equal(state.include_ocr, undefined);
   assert.equal(props("open_application").pid, undefined);
+});
+
+test("text-only state uses literal query, accepts the old name and explains screen-space drag", async (t) => {
+  const server = await boot(t, "get_app_state,list_apps,wait_for,drag,run_actions,key", { fake: true });
+  const { tools } = (await server.rpc("tools/list", {})).result;
+  const props = name => tools.find(tool => tool.name === name).inputSchema.properties;
+  for (const tool of ["get_app_state", "wait_for"]) {
+    assert.equal(props(tool).name, undefined);
+    assert.match(props(tool).query.description, /app_ref.name/);
+    const conflict = await server.rpc("tools/call", { name: tool, arguments: { app_ref: { name: "Fake" }, name: "editor", query: "item" } });
+    const error = conflict.error ?? JSON.parse(conflict.result.content[0].text).error;
+    assert.match(error.message, /app_ref/);
+  }
+  assert.equal((await server.tool("get_app_state", { app_ref: { name: "Fake" }, name: "Item" })).ok, true);
+  const p = props("run_actions").steps.items.properties;
+  assert.equal(p.key.properties.repeat.maximum, 100);
+  assert.ok(p.drag.properties.from_target && p.drag.properties.to);
+  const point = { type: "coordinate", x: 2, y: 4 };
+  const drag = { from_target: point, to: { ...point, y: 10 } };
+  const b = await server.tool("run_actions", { steps: [{ drag }, { key: { text: "return" } }] });
+  assert.equal(b.error.code, "no_raster");
+  assert.match(b.hint, /space:"screen"/);
+  assert.equal(b.next_call.tool, "get_app_state");
+  assert.equal(b.attempted_steps, 1);
+  assert.equal(b.action_sent, false);
+  const valid = await server.tool("run_actions", { steps: [{ drag: {
+    from_target: { ...point, space: "screen" }, to: { ...drag.to, space: "screen" },
+  } }], observe: { app_ref: { name: "Fake" }, name: "Item" } });
+  assert.equal(valid.ok, true, JSON.stringify(valid));
+  for (const cell_range of ["XFE1", "A0", "B2:A4", "A1:A1025", "B1048577", " A1 ", 4]) {
+    assert.equal((await server.tool("get_app_state", { app_ref: { name: "Fake" }, cell_range })).error.code, "bad_args");
+  }
+  assert.equal((await server.tool("get_app_state", { app_ref: { name: "Fake" }, cell_range: "B1:E30" })).ok, true);
 });
 
 test("discovery preserves remote selectors and never mutates the wire catalog", () => {

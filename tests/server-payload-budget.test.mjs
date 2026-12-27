@@ -67,7 +67,7 @@ async function session(t, extraEnv = {}) {
   assert.equal(init.result.serverInfo.name, "codewhale-cu");
 
   return {
-    server,
+    server, stateDir,
     async call(name, args = {}) {
       const res = await rpc("tools/call", { name, arguments: args });
       assert.ok(res.result, `${name}: protocol error ${JSON.stringify(res.error ?? {})}`);
@@ -122,3 +122,21 @@ test("a raster within budget is still inlined as an image block", async (t) => {
 function server_alive(child) {
   return child.exitCode === null && child.signalCode === null;
 }
+
+test("compact ranges retain truncated values and background resolution is read-only", async t => {
+  const cu = await session(t);
+  const element = { index: 0, role: "table cell", label: "C2", path: [0], value: "x".repeat(160), value_truncated: true };
+  const window_pin = { pid: 98, x11_window: "0x0000002b", title: "Two" };
+  const observation = { window_pin, elements: [element] };
+  fs.writeFileSync(path.join(cu.stateDir, "control.json"), JSON.stringify({ found: true, element, observation }));
+  const args = { app_ref: { name: "FakeApp" }, cell_range: "C2", detail: "compact" };
+  const { receipt } = await cu.call("get_app_state", { ...args, format: "markdown" });
+  assert.match(receipt.tree_markdown, /C2="x{160}"…/);
+  const { receipt: json } = await cu.call("get_app_state", args);
+  assert.equal(json.elements[0].value_truncated, true);
+  const target = { type: "element", index: 0, state_id: json.state_id };
+  assert.equal((await cu.call("get_value", { target })).receipt.ok, true);
+  assert.equal((await cu.call("set_value", { target, value: "new" })).receipt.ok, true);
+  const calls = fs.readFileSync(path.join(cu.stateDir, "calls.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(calls.filter(c => c.method === "resolve_element").map(c => c.args.read_only), [true, undefined]);
+});

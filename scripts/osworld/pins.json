@@ -1,0 +1,146 @@
+{
+  "osworld": "557b71da73c66115796a974d171264eb32615f51",
+  "cache": "e28460ae734cb1b33901d232cef8747c20ccd677",
+  "tasks": {
+    "0": "evaluation_examples/examples/libreoffice_calc/01b269ae-2111-4a07-81fd-3fcd711993b0.json",
+    "24": "evaluation_examples/examples/libreoffice_calc/42e0a640-4f19-4b28-973d-729602b5a4a7.json",
+    "44": "evaluation_examples/examples/libreoffice_calc/f9584479-3d0d-4c79-affa-9ad7afdd8850.json",
+    "N1": "evaluation_examples/examples/libreoffice_writer/0b17a146-2934-46c7-8727-73ff6b6483e8.json",
+    "N2": "evaluation_examples/examples/libreoffice_writer/e246f6d8-78d7-44ac-b668-fcf47946cb50.json",
+    "N3": "evaluation_examples/examples/libreoffice_impress/2cd43775-7085-45d8-89fa-9e35c0a915cf.json",
+    "N4": "evaluation_examples/examples/vlc/215dfd39-f493-4bc3-a027-8a97d72c61bf.json",
+    "N5": "evaluation_examples/examples/multi_apps/81c425f5-78f3-4771-afd6-3d2973825947.json",
+    "N6": "evaluation_examples/examples/gimp/a746add2-cab0-4740-ac36-c3769d9bfb46.json",
+    "N7": "evaluation_examples/examples/libreoffice_impress/08aced46-45a2-48d7-993b-ed3fb5b32302.json",
+    "N8": "evaluation_examples/examples/multi_apps/185f29bd-5da0-40a6-b69c-ba7f4e0324ef.json",
+    "N9": "evaluation_examples/examples/os/4783cc41-c03c-4e1b-89b4-50658f642bd5.json"
+  },
+  "sources": {
+    "desktop_env/evaluators/metrics/docs.py": "f6d8562373517f4508dc4aafb6955a125d57e65fd92daa897126f2dc63b9ec99",
+    "desktop_env/evaluators/metrics/slides.py": "b7f4f1cb358b83f2092451749ebaec1a3af894d61e3f66c6120dbcd833c2c296",
+    "desktop_env/evaluators/metrics/general.py": "317da19b8b2a0d4b1289781c94adee8d35945d246221675e2309d072bb320ee1",
+    "desktop_env/evaluators/metrics/vlc.py": "8c34abbf8e7828ca43a1c2e86e0763eb6bff25f604c27200bf00d42999f3abbd",
+    "desktop_env/evaluators/metrics/chrome.py": "c5765126f85cef8bba03a772934ade1400a89d6ce5e55c81374e3f2327651bb0",
+    "desktop_env/evaluators/color_utils.py": "568f5b7ce35b6175a11d90b18a09bbcda23841bba962d38716f2222e52b54fcf",
+    "desktop_env/controllers/quit_gimp.py": "bd3856d7a56d9f328c0ab69a5a12665cdc9c0374250f37473c6d5b16cad13b70",
+    "desktop_env/desktop_env.py": "303a4a2361755582f7f5ff6d9bb24fef6b22ec85e56c92493947ea3128c9e7eb",
+    "desktop_env/controllers/setup.py": "5c035554e625df51aa65c4cd013a2a5cccc7c0c036c8937a52dee43f428d1b45",
+    "evaluation_examples/test_all.json": "47c54203369bd438abf279f6b9836bffc5aa43de6cbaccdfed546993f3fe9149",
+    "evaluation_examples/examples/libreoffice_writer/0b17a146-2934-46c7-8727-73ff6b6483e8.json": "4f3be5a89f23c2b1eaf258b0a963bbd28095cd7830db9c3bcce2b0ef95f2f199",
+    "evaluation_examples/examples/libreoffice_writer/e246f6d8-78d7-44ac-b668-fcf47946cb50.json": "700af6c12e3814d3ce20e5efb79cf439cff1abc853ccb64e80ed00f40add1e15",
+    "evaluation_examples/examples/libreoffice_impress/2cd43775-7085-45d8-89fa-9e35c0a915cf.json": "7fc610cf4101940aee1173a511218990a51c42d9c637b400db6ebc4a6a070b1d",
+    "evaluation_examples/examples/vlc/215dfd39-f493-4bc3-a027-8a97d72c61bf.json": "c6c65aef0c54fa36eef8b5dd3e93bb32fcb31c35e9b1c7bcef63a808018e8bde",
+    "evaluation_examples/examples/multi_apps/81c425f5-78f3-4771-afd6-3d2973825947.json": "933d8c24b34c87ee5e6f13bca078e06bc6746a2c3fab53226d466b32f820a315",
+    "evaluation_examples/examples/gimp/a746add2-cab0-4740-ac36-c3769d9bfb46.json": "9acc4073925d7bfd0f5773a118f84e8388902ae261c28e70fb483f80fbb3a517",
+    "evaluation_examples/examples/libreoffice_impress/08aced46-45a2-48d7-993b-ed3fb5b32302.json": "ed01cef07e1c1a000326b245f8aba48cf6f02918c648e78aaeafb223e1e307c2",
+    "evaluation_examples/examples/multi_apps/185f29bd-5da0-40a6-b69c-ba7f4e0324ef.json": "c91b92296bd6ce44014b409144d3c696dccf5af36976ba885542632e526cac8c",
+    "evaluation_examples/examples/os/4783cc41-c03c-4e1b-89b4-50658f642bd5.json": "676f0e391f83d4b2ae2c17b8a4b636aebd27642b9363624d2d9e94caac468698",
+    "LICENSE": "a8d1d88a0f9cce3cdbff73b03a80dc5e5d69e3ba2443946c268815a550c9e0ec",
+    "desktop_env/evaluators/metrics/table.py": "2f51cd7a544e8e4a02d95f64f0f7c5634b13b0d9e609fb396d8a9d55390f3a6f",
+    "desktop_env/evaluators/metrics/utils.py": "8aaa88c5cd5e3ee23048fade2b77ee9320ee755e8dde7233100457c60ac9cb48",
+    "evaluation_examples/examples/libreoffice_calc/01b269ae-2111-4a07-81fd-3fcd711993b0.json": "e2e6b2ff285afa8c5bb10703a34b046eb92fd0159b3ee03e02a24bceaf87b074",
+    "evaluation_examples/examples/libreoffice_calc/42e0a640-4f19-4b28-973d-729602b5a4a7.json": "5c0c002f0f659ca895129fa0595d1f0575f59e23dd2226cc2f62067a21e869a6",
+    "evaluation_examples/examples/libreoffice_calc/f9584479-3d0d-4c79-affa-9ad7afdd8850.json": "6d0906f314d0245bec218b97c01ae39b073cbc8f3bcd2941cc1112a1fe533a8a"
+  },
+  "fixtures": {
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_writer/0b17a146-2934-46c7-8727-73ff6b6483e8/H2O_Factsheet_WA.docx": {
+      "file": "N1/H2O_Factsheet_WA.docx",
+      "sha256": "d853fe6eb1d49cfe6c31108c587a23de239314608c7ca036e38291efc9461e11",
+      "bytes": 145259
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_writer/0b17a146-2934-46c7-8727-73ff6b6483e8/H2O_Factsheet_WA_Gold.docx": {
+      "file": "N1/H2O_Factsheet_WA_Gold.docx",
+      "sha256": "489dcf67cd13dc13a8e37152b6db1f4931e49030ba67aca47c573345ce9fdc00",
+      "bytes": 147208
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_writer/e246f6d8-78d7-44ac-b668-fcf47946cb50/Y22-2119-assign4.docx": {
+      "file": "N2/Y22-2119-assign4.docx",
+      "sha256": "51b35873bde4e9041a5e7557e52685db5fc92a8244c87bf65dbc0b19f3cd81f1",
+      "bytes": 196107
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_writer/e246f6d8-78d7-44ac-b668-fcf47946cb50/Y22-2119-assign4_Gold.docx": {
+      "file": "N2/Y22-2119-assign4.docx_Gold.docx",
+      "sha256": "48ac677346bd818af4f90d77b0947b30b91c0627883fcc31902c1edd94bcc7f9",
+      "bytes": 196108
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/multi_apps/81c425f5-78f3-4771-afd6-3d2973825947/OSP_Envelope_Price-List_2023_5000.xlsx": {
+      "file": "N5/OSP_Envelope_Price-List_2023_5000.xlsx",
+      "sha256": "dfbb801f920024ef5a3227299cb30b163d6cebe2f3e5f84480bbb38c7ed40627",
+      "bytes": 17303
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/multi_apps/81c425f5-78f3-4771-afd6-3d2973825947/price.docx": {
+      "file": "N5/price_Gold.docx",
+      "sha256": "47c247260a916accc9b5163973c8344d2629fd06c506ba557a4a9bd063c32341",
+      "bytes": 5211
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/gimp/a746add2-cab0-4740-ac36-c3769d9bfb46/dog_with_background.png": {
+      "file": "N6/dog_with_background.png",
+      "sha256": "e08ef7f647e9394682f3ee4858137c69cc931d2ace8b7bc618e25da83618d581",
+      "bytes": 1139372
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_impress/08aced46-45a2-48d7-993b-ed3fb5b32302/22_6.pptx": {
+      "file": "N7/22_6.pptx",
+      "sha256": "87503abd332bdcd0bd505a3b1a057545b5a6c282a6aafc797111b98a9e8b6cf9",
+      "bytes": 319084
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_impress/08aced46-45a2-48d7-993b-ed3fb5b32302/22_6_Gold.pptx": {
+      "file": "N7/22_6_Gold.pptx",
+      "sha256": "390def89f9f07141c35ccb2d0b804c181ed804d97630ca46b58dcbf2516b44b6",
+      "bytes": 319128
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_impress/08aced46-45a2-48d7-993b-ed3fb5b32302/22_6_Gold2.pptx": {
+      "file": "N7/22_6_Gold2.pptx",
+      "sha256": "a2945b63f1e6487622b60c6a07ebf204c3cc848c80d5395fe66e0d4e730d9789",
+      "bytes": 319107
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/multi_apps/185f29bd-5da0-40a6-b69c-ba7f4e0324ef/Employee%20Performance%20Evaluation%20Summary.xlsx": {
+      "file": "N8/Employee Performance Evaluation Summary.xlsx",
+      "sha256": "bbf2d49b17b224a362b9656f35618f8fd1727af1edd5af3c8c0964e6e05b96ac",
+      "bytes": 7433
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/multi_apps/185f29bd-5da0-40a6-b69c-ba7f4e0324ef/IC-Simple-Performance-Review-Template-10796_PDF.pdf": {
+      "file": "N8/review_template.pdf",
+      "sha256": "ca2d3ff21eb1dd4af1a1cb0725ad660f96ce20052c7756ff20ea1051f7a316c8",
+      "bytes": 104052
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_calc/01b269ae-2111-4a07-81fd-3fcd711993b0/Student_Level_Fill_Blank_gold.xlsx": {
+      "file": "0/gold.xlsx",
+      "sha256": "a7d02419d122a3d755a41c7ca2e2bb3afabcc88138ef29b740148528ea0b6f8b",
+      "bytes": 6052
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_calc/01b269ae-2111-4a07-81fd-3fcd711993b0/Student_Level_Fill_Blank.xlsx": {
+      "file": "0/initial.xlsx",
+      "sha256": "44a4981d2dd13a56f4a4b9d4dff4d51e1e36d057d5d08cd74961302bedaf8f70",
+      "bytes": 5620
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_calc/42e0a640-4f19-4b28-973d-729602b5a4a7/2_NetIncome_gt1.xlsx": {
+      "file": "24/gold.xlsx",
+      "sha256": "568de5273d0bad1752d93bbfc80f3db104db1ddf8fb0feaea7bfe028970a9935",
+      "bytes": 9800
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_calc/1273e544-688f-496b-8d89-3e0f40aa0606/NetIncome.xlsx": {
+      "file": "24/initial.xlsx",
+      "sha256": "4bf3c94407240969c2dc55b098d2fab6b247f3b530fe48bae0f39a923b397300",
+      "bytes": 9201
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_calc/f9584479-3d0d-4c79-affa-9ad7afdd8850/Quarterly_Product_Sales_by_Zone_gold.xlsx": {
+      "file": "44/gold.xlsx",
+      "sha256": "14bfa146f541d07809894ee19c02d192d4c5c2092a41397e47b580be47091031",
+      "bytes": 9334
+    },
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_calc/f9584479-3d0d-4c79-affa-9ad7afdd8850/Quarterly_Product_Sales_by_Zone.xlsx": {
+      "file": "44/initial.xlsx",
+      "sha256": "b3f924e716a00b7eb3f9baf8e4138aaa7993026c1036b5211a11ad889606b44f",
+      "bytes": 6442
+    }
+  },
+  "image": {
+    "url": "https://huggingface.co/datasets/xlangai/ubuntu_osworld/resolve/a5d9c3eaae98eebf6e3a0beb84e7e47cf72ae133/Ubuntu-arm.zip",
+    "sha256": "c9cb23c14be6f21c1ec4edb138d8c34486f1213c948f8d2683eef57116b89cc9",
+    "bytes": 12287865453
+  },
+  "node": {
+    "url": "https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-arm64.tar.xz",
+    "sha256": "6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2"
+  }
+}

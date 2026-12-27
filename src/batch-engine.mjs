@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { throwIfAborted, wait } from "./exec.mjs";
+import { currentSignal, throwIfAborted, wait, withSignal } from "./exec.mjs";
 import { elementRefTarget, SHORTHAND_ACTIONS, MERGED_EXPANSION } from "./tools.mjs";
 import { normalizeAppName } from "./consent.mjs";
 import { roleMatches } from "./observation-format.mjs";
@@ -35,7 +35,7 @@ const CLICKABLE_FIND_ROLES = new Set([
 const EDIT_FIND_TOOLS = new Set(["type", "set_value", "select_text"]);
 const CLICK_FIND_TOOLS = new Set(["click", ...MERGED_EXPANSION.click, "perform_action"]);
 const CHECK_KEYS = new Set([
-  "query", "name", "role", "text", "gone", "value", "value_contains",
+  "query", "name", "role", "text", "active_cell", "gone", "value", "value_contains",
   "enabled", "focused", "exact", "interactive", "app_ref", "window_id",
   "timeout_ms", "state", "timeout",
 ]);
@@ -92,10 +92,16 @@ export function validateCheckSpec(spec, label, computer, validateToolArgs, Serve
     if (!CHECK_KEYS.has(key)) throw new ServerError("bad_args", `${label} does not accept "${key}"`);
   }
   if (spec.query !== undefined && spec.name !== undefined) {
-    throw new ServerError("bad_args", `${label} accepts query or name, not both`);
+    throw new ServerError("bad_args", `${label} uses query for text and app_ref.name for the application. Omit top-level name when query is present.`);
   }
   const normalizedQuery = spec.query !== undefined ? spec.query : spec.name;
-  const hasPred = normalizedQuery !== undefined || ["role", "text", "value", "value_contains", "enabled", "focused"].some((k) => spec[k] !== undefined);
+  if (spec.active_cell !== undefined) {
+    if (typeof spec.active_cell !== "string" || !/^[a-z]{1,3}[1-9][0-9]{0,6}$/i.test(spec.active_cell) ||
+        Object.keys(spec).some(k => !["active_cell", "window_id", "app_ref", "timeout_ms", "timeout"].includes(k))) {
+      throw new ServerError("bad_args", `${label} active_cell needs a single A1 address as its only condition`);
+    }
+  }
+  const hasPred = spec.active_cell !== undefined || normalizedQuery !== undefined || ["role", "text", "value", "value_contains", "enabled", "focused"].some((k) => spec[k] !== undefined);
   if (!hasPred) throw new ServerError("bad_args", `${label} needs at least one condition (query, name, role, text, value, value_contains, enabled, or focused)`);
   if (normalizedQuery !== undefined && (typeof normalizedQuery !== "string" || !normalizedQuery.trim())) throw new ServerError("bad_args", `${label} query must be a non-empty string`);
   if (spec.role !== undefined && (typeof spec.role !== "string" || !spec.role.trim())) throw new ServerError("bad_args", `${label} role must be a non-empty string`);
@@ -141,7 +147,7 @@ export function validateFindSelector(selector, label, computer, validateToolArgs
     }
   }
   if (selector.query !== undefined && selector.name !== undefined) {
-    throw new ServerError("bad_args", `${label} accepts query or name, not both`);
+    throw new ServerError("bad_args", `${label} uses query for text and app_ref.name for the application. Omit top-level name when query is present.`);
   }
   const normalizedQuery = selector.query !== undefined ? selector.query : selector.name;
   if ((normalizedQuery !== undefined && (typeof normalizedQuery !== "string" || !normalizedQuery.trim()))
@@ -200,6 +206,9 @@ export function validateBatchPlan(args, ctx) {
   } = ctx;
   if (!Array.isArray(args.steps) || args.steps.length < 1 || args.steps.length > MAX_BATCH_STEPS) {
     throw new ServerError("bad_args", `run_actions needs 1..${MAX_BATCH_STEPS} steps`);
+  }
+  if (args.timeout_ms !== undefined && (!Number.isInteger(args.timeout_ms) || args.timeout_ms < 1 || args.timeout_ms > MAX_BATCH_WALL_MS)) {
+    throw new ServerError("bad_args", `timeout_ms must be 1..${MAX_BATCH_WALL_MS}`);
   }
   let delayMs = 0;
   if (args.delay_ms !== undefined) {
@@ -310,7 +319,8 @@ export function validateBatchPlan(args, ctx) {
         stepInput.app_ref = defaultScope.app_ref;
         resolved.args.app_ref = defaultScope.app_ref;
       }
-      if (defaultScope.window_id !== undefined && toolDef.inputSchema.properties.window_id && stepInput.window_id === undefined && resolved.args.window_id === undefined) {
+      // Opening another application never inherits the previous window. Activation by ID is explicit.
+      if (resolved.name !== "open_application" && defaultScope.window_id !== undefined && toolDef.inputSchema.properties.window_id && stepInput.window_id === undefined && resolved.args.window_id === undefined) {
         if (!(resolved.name === "screenshot" && (stepInput.display !== undefined || stepInput.region !== undefined))) {
           stepInput.window_id = defaultScope.window_id;
           resolved.args.window_id = defaultScope.window_id;
@@ -400,7 +410,7 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
       ...(obsQuery && check.exact === true ? { exact: true } : {}),
       ...(check.interactive === true ? { interactive: true } : {}),
       detail: "summary",
-      limit: 200,
+      ...(check.active_cell ? { cell_range: check.active_cell, limit: 1 } : { limit: 200 }),
       ...(offset ? { offset } : {}),
       ephemeral: true,
       ...(check.timeout_ms === DEFAULT_FIND_TIMEOUT_MS ? {} : observationBudget(effectiveDeadline)),
@@ -420,26 +430,37 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
     } else {
       lastError = null;
       const elements = Array.isArray(body.elements) ? body.elements : [];
-      const locatorHits = elements.filter((el) => matchesLocator(el, check));
-      const fullHits = locatorHits.filter((el) => matchesAttrs(el, check));
-      lastCandidates = (locatorHits.length ? locatorHits : elements).slice(0, 5).map((el) => ({
-        index: el.index,
-        role: el.role,
-        ...(el.label ? { label: el.label } : {}),
-        ...(el.text ? { text: el.text } : {}),
-        ...(el.value !== undefined && el.value !== "" ? { value: el.value } : {}),
-        ...(el.focused === true ? { focused: true } : {}),
-        ...(el.enabled === false ? { enabled: false } : {}),
-      }));
-      if (check.gone) {
-        if (!body.tree_truncated && !body.truncated && fullHits.length === 0) {
-          return { ok: true, phase, polls, matched_count: 0 };
+      if (check.active_cell) {
+        // A cell appearing in the viewport says nothing about keyboard focus.
+        const actual = body.active_cell ?? null;
+        if (typeof actual === "string" && actual.toUpperCase() === check.active_cell.toUpperCase() &&
+            (!body.selection_range || body.selection_range === actual)) {
+          return { ok: true, phase, polls, matched_count: 1 };
         }
-      } else if (fullHits.length > 0) {
-        return { ok: true, phase, polls, matched_count: fullHits.length };
-      } else if (body.truncated === true && elements.length > 0) {
-        offset += elements.length;
-        if (Date.now() < effectiveDeadline) continue;
+        lastCandidates = [{ active_cell: actual, selection_range: body.selection_range ?? null }];
+        lastError = { code: "condition_not_met", message: `Expected active cell ${check.active_cell}, observed ${body.selection_range || actual || "unknown"}` };
+      } else {
+        const locatorHits = elements.filter((el) => matchesLocator(el, check));
+        const fullHits = locatorHits.filter((el) => matchesAttrs(el, check));
+        lastCandidates = (locatorHits.length ? locatorHits : elements).slice(0, 5).map((el) => ({
+          index: el.index,
+          role: el.role,
+          ...(el.label ? { label: el.label } : {}),
+          ...(el.text ? { text: el.text } : {}),
+          ...(el.value !== undefined && el.value !== "" ? { value: el.value } : {}),
+          ...(el.focused === true ? { focused: true } : {}),
+          ...(el.enabled === false ? { enabled: false } : {}),
+        }));
+        if (check.gone) {
+          if (!body.tree_truncated && !body.truncated && fullHits.length === 0) {
+            return { ok: true, phase, polls, matched_count: 0 };
+          }
+        } else if (fullHits.length > 0) {
+          return { ok: true, phase, polls, matched_count: fullHits.length };
+        } else if (body.truncated === true && elements.length > 0) {
+          offset += elements.length;
+          if (Date.now() < effectiveDeadline) continue;
+        }
       }
     }
     offset = 0;
@@ -608,7 +629,7 @@ export function lookupCachedTargetMeta(target, computerId, appStates) {
   if (!st || st.computerId !== computerId) return null;
   const el = st.elements.find((e, idx) => (e.index ?? idx) === parsed.index);
   if (!el || !el.role || typeof el.label !== "string" || !el.label.trim()) return null;
-  if (st.partial) return null;
+  if (st.partial || st.windowPin) return null;
   const label = el.label.trim().toLowerCase();
   const twins = st.elements.filter((other) => other.role === el.role
     && [other.label, other.title, other.value, other.description, other.identifier, other.help].some((v) => v != null && String(v).trim().toLowerCase() === label));
@@ -657,6 +678,9 @@ async function misdirectedKeys(computer, scope, { boundApp, resolveAppIdentity }
   const bound = boundApp(computer.id);
   const { app_ref: ref } = scope;
   const label = (app) => app.name ?? app.bundle_id ?? `pid ${app.pid}`;
+  if (scope.window_id != null && bound?.x11_window && Number(bound.x11_window) !== scope.window_id) {
+    return "The batch names a different window. Activate and observe the target before sending keys.";
+  }
   if (bound && (!ref || sameApp(ref, bound))) return null;
   // Resolve aliases only when the request doesn't contradict a known ID.
   // A lookup by name must never override a different explicit process.
@@ -670,8 +694,7 @@ async function misdirectedKeys(computer, scope, { boundApp, resolveAppIdentity }
 
 export async function executeBatch(computer, args, switched, ctx) {
   const {
-    callTool, filterElements, appStates, parseObserveOption, prepareArgs,
-    fail, receipt, cancelledCode, GRANT,
+    parseObserveOption, prepareArgs, fail,
   } = ctx;
   let plan, observe = null;
   try {
@@ -696,8 +719,34 @@ export async function executeBatch(computer, args, switched, ctx) {
     };
   }
 
+  const budget = args.timeout_ms ?? MAX_BATCH_WALL_MS;
+  const deadline = Date.now() + budget;
+  const child = ctx.childSignal?.(currentSignal());
+  let timedOut = false;
+  const timer = child && setTimeout(() => { timedOut = true; child.abort(); }, budget);
+  const expired = () => timedOut || Date.now() >= deadline;
+  try {
+    const run = () => runPlan(computer, plan, switched, ctx, observe, deadline, expired);
+    return await (child ? withSignal(child.signal, run) : run());
+  } finally {
+    clearTimeout(timer);
+    child?.release();
+  }
+}
+
+async function runPlan(computer, plan, switched, ctx, observe, batchDeadline, expired) {
+  const { filterElements, appStates, fail, receipt, cancelledCode, GRANT } = ctx;
   const { steps, delayMs } = plan;
-  const batchDeadline = Date.now() + MAX_BATCH_WALL_MS;
+  const timeoutMessage = "Batch time expired. Inspect completed_steps and the current state before continuing. Do not replay uncertain input.";
+  function checkTime() {
+    if (expired()) throw Object.assign(new Error(timeoutMessage), { code: "batch_timeout" });
+    throwIfAborted();
+  }
+  // Polling, stale-target recovery and the final observation share the same deadline.
+  function callTool(request) {
+    checkTime();
+    return ctx.callTool(request);
+  }
   const results = [];
   let sawNewWindows = false;
 
@@ -716,7 +765,7 @@ export async function executeBatch(computer, args, switched, ctx) {
   });
 
   const maybeObserveModalOnFailure = async () => {
-    if (!sawNewWindows) return null;
+    if (!sawNewWindows || expired()) return null;
     if (GRANT && !GRANT.has("get_app_state")) return null;
     try {
       const res = await callTool({
@@ -732,35 +781,24 @@ export async function executeBatch(computer, args, switched, ctx) {
 
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
-    if (Date.now() >= batchDeadline) {
-      const timeoutBody = fail(computer, "batch_timeout", `run_actions exceeded ${MAX_BATCH_WALL_MS}ms wall-time cap before step ${i}`, { phase: "action" });
-      results.push({ tool: step.tool ?? "check", ok: false, phase: "action", receipt: compactStepReceipt(timeoutBody) });
-      const modalObs = await maybeObserveModalOnFailure();
-      return {
-        content: [{
-          type: "text",
-          text: JSON.stringify(fail(computer, "batch_timeout", timeoutBody.error.message, {
-            ...summary(), stopped_at: i, phase: "action", ...(modalObs ? { observation: modalObs, modal_dialog_detected: true } : {}),
-          })),
-        }],
-        isError: true,
-      };
-    }
-
+    let attempted = false;
     let body = null;
     let isError = false;
     let failPhase = "action";
 
     try {
+      checkTime();
       if (i > 0 && delayMs > 0) {
-        await wait(Math.min(delayMs, Math.max(0, batchDeadline - Date.now())));
+        if (Date.now() + delayMs >= batchDeadline) throw Object.assign(new Error(timeoutMessage), { code: "batch_timeout" });
+        await wait(delayMs);
       }
-      throwIfAborted();
+      checkTime();
 
       if (step.preWait) {
+        failPhase = "wait_for";
         const pre = await pollCheck(step.preWait, { computer, callTool, deadline: batchDeadline, phase: "wait_for" });
-        if (!pre.ok) {
-          failPhase = "wait_for";
+        if (pre.ok) failPhase = "action";
+        else {
           body = fail(computer, pre.code ?? "condition_not_met", pre.message, { phase: "wait_for", candidates: pre.candidates, polls: pre.polls });
           isError = true;
         }
@@ -768,17 +806,19 @@ export async function executeBatch(computer, args, switched, ctx) {
 
       const input = { ...step.arguments, computer: computer.id };
       if (!body && step.tool !== null && Object.keys(step.finds).length) {
+        failPhase = "find";
         const found = await pollFindFields(step.finds, { computer, callTool, filterElements, appStates, fail, deadline: batchDeadline, toolName: step.resolvedName ?? step.tool });
         if (!found.ok) {
-          failPhase = "find";
           body = found.body;
           isError = true;
         } else {
+          failPhase = "action";
           Object.assign(input, found.resolvedTargets);
         }
       }
 
       if (!body && plan.defaultScope && KEYBOARD_TOOLS.has(step.resolvedName) && input.target == null) {
+        checkTime();
         const refusal = await misdirectedKeys(computer, plan.defaultScope, ctx);
         if (refusal) {
           body = fail(computer, "app_not_bound", refusal, { phase: "action", action_sent: false });
@@ -790,6 +830,8 @@ export async function executeBatch(computer, args, switched, ctx) {
         const isFinal = i === steps.length - 1;
         const stepPacing = isFinal ? "single" : "batched";
         const cachedMeta = lookupCachedTargetMeta(input.target, computer.id, appStates);
+        checkTime();
+        attempted = true;
         let result = await callTool({ name: step.tool, arguments: { ...input, _step_pacing: stepPacing } });
         body = JSON.parse(result.content[0].text);
         isError = result.isError;
@@ -799,6 +841,7 @@ export async function executeBatch(computer, args, switched, ctx) {
           && body.action_sent !== true
           && body.outcome_unknown !== true
           && cachedMeta) {
+          checkTime();
           const recovered = await pollFindFields({
             target: {
               role: cachedMeta.role,
@@ -817,6 +860,9 @@ export async function executeBatch(computer, args, switched, ctx) {
           }
         }
 
+        if (expired() && body?.error?.code === "cancelled") {
+          body.error = { code: "batch_timeout", message: timeoutMessage };
+        }
         if (body?.window_changes?.new_windows?.length > 0) sawNewWindows = true;
         if (result.content.some((block) => block.type === "image")) {
           body.image_omitted ??= { reason: "batch_receipt_only", note: "The capture file and raster receipt are available. Call the capture tool directly when the model needs the image." };
@@ -828,9 +874,9 @@ export async function executeBatch(computer, args, switched, ctx) {
       const actionFailed = isError || body.ok === false || (step.tool === "wait_for" && body.matched !== true);
       if (!actionFailed && step.expects.length) {
         for (let ei = 0; ei < step.expects.length; ei += 1) {
+          failPhase = "expect";
           const chk = await pollCheck(step.expects[ei], { computer, callTool, deadline: batchDeadline, phase: "expect" });
           if (!chk.ok) {
-            failPhase = "expect";
             const sent = sentSoFar(body);
             body = fail(computer, chk.code ?? "condition_not_met", chk.message, {
               phase: "expect",
@@ -845,12 +891,17 @@ export async function executeBatch(computer, args, switched, ctx) {
         }
       }
     } catch (err) {
-      body = fail(computer, err.code === "cancelled" ? cancelledCode() : err.code ?? "step_failed", err.message, { phase: failPhase, ...sentSoFar(body) });
+      const timedOut = err.code === "batch_timeout" || expired();
+      const code = timedOut ? "batch_timeout" : err.code === "cancelled" ? cancelledCode() : err.code ?? "step_failed";
+      const unknown = attempted && !body && err.requestDispatched !== false;
+      body = fail(computer, code, timedOut ? timeoutMessage : err.message, {
+        phase: failPhase, ...(unknown ? { outcome_unknown: true } : { action_sent: false }), ...sentSoFar(body),
+      });
       isError = true;
     }
 
     const failed = isError || body.ok === false || (step.tool === "wait_for" && body.matched !== true);
-    results.push({
+    if (attempted || body.error?.code !== "batch_timeout" || step.tool === null && body.checked) results.push({
       tool: step.tool ?? "check",
       ok: !failed,
       ...(failed ? { phase: failPhase } : {}),
@@ -874,15 +925,29 @@ export async function executeBatch(computer, args, switched, ctx) {
     }
   }
 
+  if (expired()) {
+    return {
+      content: [{ type: "text", text: JSON.stringify(fail(computer, "batch_timeout", timeoutMessage, {
+        ...summary(), phase: observe ? "observe" : "action",
+      })) }],
+      isError: true,
+    };
+  }
   let observation;
   if (observe) {
-    const result = await callTool({ name: "get_app_state", arguments: observe });
-    observation = JSON.parse(result.content[0].text);
-    if (result.isError || observation.ok === false) {
+    try {
+      const result = await callTool({ name: "get_app_state", arguments: observe });
+      observation = JSON.parse(result.content[0].text);
+      if (!result.isError && observation.ok !== false) checkTime();
+    } catch (err) {
+      observation = fail(computer, err.code ?? "observe_failed", err.message);
+    }
+    if (observation.ok === false || observation.error) {
+      if (expired()) observation = fail(computer, "batch_timeout", timeoutMessage);
       return {
         content: [{
           type: "text",
-          text: JSON.stringify(fail(computer, observation.error?.code ?? "observe_failed", observation.error?.message ?? "Final observation failed; completed steps must not be replayed", { ...summary(), observation })),
+          text: JSON.stringify(fail(computer, observation.error?.code ?? "observe_failed", observation.error?.message ?? "Final observation failed; completed steps must not be replayed", { ...summary(), phase: "observe", observation })),
         }],
         isError: true,
       };

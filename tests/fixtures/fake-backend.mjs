@@ -125,6 +125,7 @@ export function create() {
       const el = ELEMENTS[1];
       return { found: true, element: { role: el.role, label: el.label, position: el.position, size: el.size }, reason: null };
     },
+    async left_click_drag(args) { record("left_click_drag", args); return { action_sent: true }; },
     async left_click({ target } = {}) { record("left_click", { target }); return { action_sent: true, at: { x: target?.x, y: target?.y } }; },
     async double_click({ target } = {}) { record("double_click", { target }); return { action_sent: true, at: { x: target?.x, y: target?.y } }; },
     async mouse_move({ target } = {}) { record("mouse_move", { target }); return { action_sent: true, at: { x: target?.x, y: target?.y } }; },
