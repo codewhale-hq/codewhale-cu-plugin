@@ -2,6 +2,7 @@
 
 ## 0.17.8 — candidate
 
+- Opening an app with `observe: {include_screenshot: true}` now returns the requested image alongside the accessibility tree in one call.
 - On Mac, the first look at an embedded web page briefly waits for its controls if the window is still publishing them.
 - The batch schema now catches missing click targets, missing key or typing text and mixed step formats. Failed validation explains how to correct the request when no input was sent.
 - After repeated single actions the tool suggests a focused check and only recommends batching or scripting when the session allows it. A batch requesting a final observation without permission now stops before sending input.

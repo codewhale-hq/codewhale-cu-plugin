@@ -57,6 +57,15 @@ async function boot(t, grant, { fake = false, disableScript = false } = {}) {
   return { rpc, tool };
 }
 
+test("open_application refuses a paired image outside the screenshot grant", async (t) => {
+  const server = await boot(t, "open_application,get_app_state", { fake: true });
+  const { result } = await server.rpc("tools/call", {
+    name: "open_application", arguments: { name: "FakeApp", observe: { include_screenshot: true } },
+  });
+  assert.deepEqual(result.content.map((block) => block.type), ["text"]);
+  assert.equal(JSON.parse(result.content[0].text).error.code, "not_granted");
+});
+
 test("read-only grant: advertised and callable surface is the read-only set (plus parents with a read-only action)", async (t) => {
   const s = await boot(t, "read-only");
   const names = (await s.rpc("tools/list", {})).result.tools.map((x) => x.name);

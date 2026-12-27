@@ -2643,6 +2643,7 @@ async function callTool(params, bindWhen = null) {
       }
     }
 
+    let imageBlock = null;
     if (name === "open_application" && openObserveArgs) {
       try {
         const plat = computerPlatform(computer, resolvedBackend);
@@ -2686,6 +2687,10 @@ async function callTool(params, bindWhen = null) {
             data.observation_error = obs.error ?? { code: "observe_failed", message: "Post-open observation failed" };
           } else {
             data.observation = obs;
+            // Reuse the granted, size-checked capture paired with this exact tree.
+            if (openObserveArgs.include_screenshot === true && obs.screenshot?.ok === true) {
+              imageBlock = obsRes.content.find((block) => block.type === "image");
+            }
           }
         }
       } catch (err) {
@@ -2742,7 +2747,6 @@ async function callTool(params, bindWhen = null) {
     // an over-budget capture degrades to its text receipt: the file is still on
     // disk and still bound, so zoom or a narrower capture returns a viewable
     // image. Never trade the session for one screenshot.
-    let imageBlock = null;
     const omitted = (size) => ({
       reason: "raster_too_large",
       bytes: size,

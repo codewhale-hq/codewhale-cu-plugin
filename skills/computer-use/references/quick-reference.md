@@ -104,7 +104,7 @@ waiting on explicit UI conditions (`wait_for`/`expect`).
 
 ## Apps & computers
 
-- `open_application {name|bundle_id|pid, url?, activate?, observe?, post_action_wait?}` — bind the target app in background `"window"` container mode by default (launching if needed; opt into virtual display with `CODEWHALE_CU_CONTAINER=virtual`; never shell-launch GUI apps). `observe:true` or a `get_app_state` object observes in one round-trip; `app_not_found` when the selector resolves nowhere.
+- `open_application {name|bundle_id|pid, url?, activate?, observe?, post_action_wait?}` — bind the target app in background `"window"` container mode by default (launching if needed; opt into virtual display with `CODEWHALE_CU_CONTAINER=virtual`; never shell-launch GUI apps). `observe:true` or a `get_app_state` object observes in one round-trip. With the screenshot grant, `observe:{include_screenshot:true}` returns the image inline and its ID in `observation.raster_id`. A missing app returns `app_not_found`.
 - `list_apps {installed:true}` — installed catalog (openable apps, running or not, one subdirectory deep).
 - `kill_app {name|bundle_id|pid, force?}` — quit an app (forbidden inside `run_script`); refuses ambiguous matches (pass `pid`) and the helper. Linux closes the window first (`still_running` if refused; `force:true` sends SIGKILL).
 - `set_window_frame {app_ref?, window_id, frame:{x,y,w,h}}` — move/resize one window across macOS, Windows, and Linux (X11/Wayland); returns before/after readback and `verified`.

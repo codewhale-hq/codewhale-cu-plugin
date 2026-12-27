@@ -882,6 +882,29 @@ test("open_application observe runs post-bind observation and validates upfront"
   assert.ok(filtered.observation.elements.every((e) => e.index !== 0));
 });
 
+test("open_application forwards one paired image only when the observation captured it", async () => {
+  const open = async (observe) => (await rpc("tools/call", {
+    name: "open_application", arguments: { name: "FakeApp", observe },
+  })).result.content;
+  const before = calls("screenshot").length;
+  const paired = await open({ include_screenshot: true, max_dimension: 1024 });
+  assert.deepEqual(paired.map((block) => block.type), ["text", "image"]);
+  const { observation } = JSON.parse(paired[0].text);
+  assert.ok(observation.raster_id);
+  assert.equal(observation.screenshot.raster_id, observation.raster_id);
+  assert.equal(paired[1].mimeType, "image/png");
+  assert.equal(paired[1].data, fs.readFileSync(observation.screenshot.file, "base64"));
+  assert.equal(calls("screenshot").at(-1).args.max_dimension, 1024);
+  assert.equal((await open(true)).length, 1);
+  assert.equal(calls("screenshot").length, before + 1);
+  setControl({ screenshot: { file: null } });
+  try {
+    const missing = await open({ include_screenshot: true });
+    assert.equal(missing.length, 1);
+    assert.equal(JSON.parse(missing[0].text).observation.screenshot.ok, false);
+  } finally { setControl(null); }
+});
+
 test("open_application observe refuses not_granted before launching when get_app_state is ungranted", async (t) => {
   const gState = fs.mkdtempSync(path.join(os.tmpdir(), "cu-open-obs-grant-"));
   const gRec = fs.mkdtempSync(path.join(os.tmpdir(), "cu-open-obs-rec-"));
