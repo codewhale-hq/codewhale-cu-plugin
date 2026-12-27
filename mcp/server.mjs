@@ -13,7 +13,7 @@ import * as registry from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
 import { backendFor, installRemoteAgent, executorFor, appExec, closeAppSession, routeFingerprint, closeSshChannel, SESSION_ID, onLocalSessionReconnect, setSessionBlocks, syncSessionBlocks } from "../src/transport.mjs";
 import { spawnDockerComputer, destroyDockerComputer, destroySessionSpawns } from "../src/spawn.mjs";
-import { TOOLS, TOOL_NAMES, REQUIRED_ARGS, ELEMENT_ONLY_TARGET, READ_ONLY_TOOLS, REMOTE_TOOLS, BACKEND_METHOD, resolveTool, elementRefTarget, ELEMENT_REF_PATTERN, parseGrant, MERGED_EXPANSION, LEASE_GATED_TOOLS, UI_VIEWPORT_URI, batchDescription, batchStepSchema } from "../src/tools.mjs";
+import { TOOLS, TOOL_NAMES, REQUIRED_ARGS, ELEMENT_ONLY_TARGET, READ_ONLY_TOOLS, REMOTE_TOOLS, BACKEND_METHOD, resolveTool, elementRefTarget, ELEMENT_REF_PATTERN, parseGrant, MERGED_EXPANSION, LEASE_GATED_TOOLS, UI_VIEWPORT_URI, listedTools } from "../src/tools.mjs";
 import { tryJson, withSignal, throwIfAborted, wait, currentSignal } from "../src/exec.mjs";
 import { inputRefusal, watchLease, HUMAN_DRIVING } from "../src/lease.mjs";
 import { APP_VERSION, helperStaleness, helperBuildDrift, liveHelperHealth, hello, setAppHostIdentity } from "../src/app-socket.mjs";
@@ -1411,6 +1411,12 @@ async function consentCheck(computer, name, args, backend = null) {
       }
     }
     const bound = boundApps.get(computer.id);
+    // An unnamed X11 read must go through the same consent checks as
+    // an explicitly named app. Never select the first AT-SPI application.
+    if (name === "get_app_state" && args.app_ref === undefined && rootRefArg == null && backend?.focused_app_ref) {
+      implicit = await backend.focused_app_ref();
+      if (implicit) refs.push(implicit);
+    }
     if (!refs.length && BOUND_TARGET_TOOLS.has(name)) refs.push(...(bound ? [bound] : []), ...(unsettledBinds.get(computer.id) ?? []));
     if (IMPLICIT_FRONTMOST_TOOLS.has(name) && args.app_ref === undefined && (computer.platform ?? process.platform) === "darwin"
         && !(name === "find_elements" && args.state_id != null)
@@ -2992,6 +2998,13 @@ async function prepareArgs(computer, name, args, resolve, sink) {
   const out = { ...args };
   delete out.computer;
   delete out.ephemeral; // server-internal: never reaches a backend
+  if (KEYBOARD_INPUT_TOOLS.has(name)) {
+    delete out.expected;
+    const bound = boundApps.get(computer.id);
+    if (out.target == null && bound?.x11_window && computerPlatform(computer) === "linux") {
+      out.expected = { pid: bound.pid, x11_window: bound.x11_window };
+    }
+  }
   // Ignore caller-named source files. Zoom forwards only the parent file
   // selected from this computer's server-bound capture below.
   if (name === "screenshot" || name === "zoom") delete out.source;
@@ -3939,23 +3952,10 @@ const HANDLERS = {
     };
   },
   "tools/list"() {
-    // The advertised surface is what every session pays for; merged-away wire
-    // names stay callable as aliases but are never listed. A capability grant
-    // narrows the listing further, never widens it.
-    const advertised = TOOLS.filter((t) => t.hidden !== true && !(t.name === "run_script" && isRunScriptDisabled()));
-    if (!GRANT) return { tools: advertised };
-    const tools = advertised.filter((t) => t.name === "stop_computer_control" || t.name === "ui_control" || (t.name === "ui_live_frame" && ["screenshot", "zoom", "open_application", "preview"].some((g) => GRANT.has(g))) || GRANT.has(t.name) || (MERGED_EXPANSION[t.name] ?? []).some((wire) => GRANT.has(wire)));
-    const batchIndex = tools.findIndex((tool) => tool.name === "run_actions");
-    if (batchIndex !== -1) {
-      const batch = structuredClone(tools[batchIndex]);
-      const steps = batch.inputSchema.properties.steps;
-      const names = steps.items.properties.tool.enum.filter((name) => tools.some((tool) => tool.name === name));
-      steps.items = batchStepSchema(names);
-      if (!GRANT.has("get_app_state")) batch.inputSchema.properties.observe = { const: false };
-      batch.description = batchDescription(GRANT);
-      tools[batchIndex] = batch;
-    }
-    return { tools };
+    return { tools: listedTools({
+      grant: GRANT, scriptsDisabled: isRunScriptDisabled(), platform: process.platform,
+      hasRemotes: GRANT && process.platform === "linux" && Object.keys(registry.list().computers).some(id => id !== "local"),
+    }) };
   },
   "resources/list"() {
     return { resources: [...skillPack.map(({ uri, rel, mime, size }) => ({ uri, name: rel, mimeType: mime, size })), VIEWPORT_RESOURCE] };

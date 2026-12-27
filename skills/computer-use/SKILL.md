@@ -5,7 +5,7 @@ description: Operate desktop apps and isolated browsers on local or registered c
 
 # Computer Use
 
-Read references via `resources/read` when needed.
+Only use tools and options offered in this session. Read references via `resources/read` when needed.
 
 ## Guardrails
 
@@ -18,11 +18,11 @@ Read references via `resources/read` when needed.
 1. **Host tools** (files, shell, APIs) when no GUI is needed.
 2. **`app_script`** (macOS AppleScript/JXA) for scriptable apps.
 3. **`browser`** (isolated CDP Chromium) for web tasks.
-4. **Desktop GUI:** Bind via `open_application {name, observe:true}` (never shell-launch GUI apps). Input is background window-routed by default; cursor/focus stay free unless `activate:true`.
+4. **Desktop GUI** — Bind via `open_application` with `observe:true` when offered. Never shell-launch GUI apps. macOS routes input in the background unless `activate:true`. On Linux prefer shortcuts in the focused app.
 
 ## Observe efficiently
 
-- Start with `get_app_state { format: "markdown", interactive: true }`; pair `include_screenshot: true` + `max_dimension` for 1-turn AX + visual inspection.
+- Start with `get_app_state {format:"markdown"}`. On Linux use only `app_ref.name` for app selection and omit `window_id` for observations. Request an inline image only when the schema offers it.
 - Use `since: "latest"` for identity-keyed `+`/`~`/`-` diffs, `root_ref` to narrow subtrees, and normalized roles (`button`, `textfield`, `textarea`, `menuitem`, `dropdown`, `tab`, `checkbox`, `link`) with `query` (or `name` selector alias) matching labels, `AXIdentifier`, and `AXHelp`.
 - Reveal hover-only controls via `perform_action { target, action: "AXShowAlternateUI" }`.
 

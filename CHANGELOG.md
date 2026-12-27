@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.17.9 — candidate
+
+- On Linux, large spreadsheet grids now return visible cells and their values within a bounded read. The resident agent and fallback share the same accessibility reader.
+- On X11, an unnamed read identifies the focused application. Observing a single visible window with a verified process can bind it for named keyboard batches without launching another instance. Keys stop if that window loses focus.
+- On Linux, the next request can reconnect the resident input agent after a read times out. Unicode typing checks for the required X11 tools before sending input.
+- Restricted sessions now omit ungranted screenshot options. A session limited to the local Linux desktop advertises name-based application selectors and the click strategies it supports.
+
 ## 0.17.8 — candidate
 
 - Opening an app with `observe: {include_screenshot: true}` now returns the requested image alongside the accessibility tree in one call.

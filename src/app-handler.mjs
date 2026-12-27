@@ -1175,6 +1175,10 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       const instance = await backend(computerId, sessionId, persistentInputOwner);
       throwIfAborted();
       let rawArgs = req.args ?? {};
+      if (tool === "get_app_state" && rawArgs.app_ref === undefined && instance.focused_app_ref) {
+        const ref = await instance.focused_app_ref();
+        if (ref) rawArgs = { ...rawArgs, app_ref: ref };
+      }
       const implicit = {};
       let consentRefusal = await localConsentRefusal(tool, rawArgs, computerId, session, instance, implicit);
       if (consentRefusal?.code === "consent_required" && computerId === "local" && tool === "open_application" && typeof requestConsent === "function" && namedApps(tool, rawArgs).length) {

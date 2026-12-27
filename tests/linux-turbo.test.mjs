@@ -642,3 +642,50 @@ test("linux-chromium handles Chromium SetProcessTitleFromCommandLine space-joine
   assert.ok(snapCount >= 3);
   await backend.closeSession();
 });
+
+test("X11 binds the observed foreground window only with independent tree and window evidence", async (t) => {
+  x11Env(t);
+  const window = { id: "0x00000042", pid: 28, name: "editor", viewable: true, frame: { x: 5, y: 5, w: 300, h: 200 }, transient_for: null };
+  const other = { ...window, id: "0x00000043", pid: 30, name: "other" };
+  const windows = [window, other];
+  let treePid = window.pid, active = window, stealFocus = false, keys = 0;
+  const agent = makeFakeAgent((cmd) => {
+    if (cmd === "ping") return { ok: true, x11: true, xtest: true, pyatspi: true, atspi_ready: true };
+    if (cmd === "x11_snapshot") return { ok: true, has_ewmh: true, active: active?.id, windows };
+    if (cmd === "atspi_apps") return { ok: true, apps: [{ pid: 1, name: "shell" }, { pid: 28, name: "editor" }] };
+    if (cmd === "atspi_walk") return { ok: true, found: true, name: "editor", elements: [], tree_pid: treePid };
+    if (cmd === "atspi_popup") {
+      if (stealFocus) active = other;
+      return { ok: true, found: true, popup: null };
+    }
+    if (cmd === "x11_key") { keys++; return { ok: true }; }
+    throw new Error(cmd);
+  });
+  const backend = create({ exec: {
+    have: async (cmd) => cmd === "python3" || cmd === "xmodmap",
+    run: async () => ({ code: 0, stdout: "", stderr: "" }),
+    startAgent: () => agent.link,
+  } });
+  t.after(() => backend.closeSession());
+  const state = await backend.get_app_state();
+  const expected = state.auto_bound;
+  assert.deepEqual(expected, { name: "editor", pid: 28, x11_window: window.id });
+  assert.equal(state.tree_pid, undefined);
+  assert.equal(agent.requests.find(r => r.cmd === "atspi_walk").body.app_name, "editor");
+  await backend.key({ text: "Tab", expected });
+  await assert.rejects(backend.type({ text: "√", expected }), /xdotool.*Unicode/);
+  stealFocus = true;
+  await assert.rejects(backend.key({ text: "Tab", expected }), { code: "window_not_active" });
+  await assert.rejects(backend.type({ text: "wrong", expected }), { code: "window_not_active" });
+  active = window;
+  other.pid = 28;
+  assert.equal((await backend.get_app_state()).auto_bound, undefined);
+  other.pid = 30;
+  treePid = 30;
+  assert.equal((await backend.get_app_state()).auto_bound, undefined);
+  other.name = "editor";
+  await assert.rejects(backend.get_app_state(), { code: "input_owner_unknown" });
+  active = null;
+  await assert.rejects(backend.get_app_state(), { code: "input_owner_unknown" });
+  assert.equal(keys, 1);
+});
