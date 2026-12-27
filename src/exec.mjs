@@ -19,6 +19,11 @@ export function inputReceipt(extra) {
   if (extra?.action_sent === true) out.action_sent = true;
   if (extra?.verified === false) out.verified = false;
   if (Number.isSafeInteger(extra?.completed_repeats) && extra.completed_repeats >= 0) out.completed_repeats = extra.completed_repeats;
+  if (["deadline", "node_limit", "missing_child", "native_error", "no_reply"].includes(extra?.probe_reason)) {
+    out.probe_reason = extra.probe_reason;
+    if (Number.isInteger(extra.probe_visited) && extra.probe_visited >= 0 && extra.probe_visited <= 4096) out.probe_visited = extra.probe_visited;
+    if (Number.isInteger(extra.probe_ms) && extra.probe_ms >= 0 && extra.probe_ms <= 60_000) out.probe_ms = extra.probe_ms;
+  }
   return out;
 }
 

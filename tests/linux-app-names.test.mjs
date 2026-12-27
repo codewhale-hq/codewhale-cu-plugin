@@ -6,6 +6,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { create } from "../src/backends/linux.mjs";
+import { readingOrder } from "../src/observation-format.mjs";
+import { inputReceipt } from "../src/exec.mjs";
 import * as consent from "../src/consent.mjs";
 
 const BACKENDS = path.join(path.dirname(path.dirname(fileURLToPath(import.meta.url))), "src", "backends");
@@ -17,6 +19,7 @@ DESKTOP_COORDS = 0
 WINDOW_COORDS = 1
 STATE_FOCUSED, STATE_ENABLED, STATE_SENSITIVE, STATE_SHOWING, STATE_EDITABLE, STATE_FOCUSABLE = 1, 2, 3, 4, 5, 6
 RELATION_LABELLED_BY = 7
+STATE_ACTIVE, STATE_MODAL = 8, 9
 
 class Ext:
     def __init__(self, rect):
@@ -26,7 +29,8 @@ class Node:
     def __init__(self, spec):
         self.spec = spec
         self.description = ""
-        self.children = [Node(c) for c in spec.get("children", [])]
+        self.children = [Node(c) if c else None for c in spec.get("children", [])]
+        if "repeat" in spec: self.children *= spec["repeat"]
         self.childCount = len(self.children)
         self.nActions = 1
     @property
@@ -36,7 +40,10 @@ class Node:
     def getRoleName(self): return self.spec.get("role", "panel")
     def getChildAtIndex(self, i): return self.children[i]
     def getState(self): return self
-    def contains(self, state): return state in (STATE_ENABLED, STATE_SENSITIVE, STATE_SHOWING)
+    def contains(self, state):
+        if state == STATE_FOCUSED: return self.spec.get("focused", False)
+        if state == STATE_SHOWING: return not self.spec.get("hidden", False)
+        return state in (STATE_ENABLED, STATE_SENSITIVE)
     def queryComponent(self): return self
     def getLayer(self):
         if self.spec.get("unreadable"): raise RuntimeError("timeout")
@@ -83,6 +90,7 @@ function desktop(t, engine, { apps, windows }) {
     async request(cmd, body = {}) {
       if (!/^(ping|x11_snapshot|atspi_)/.test(cmd)) input.push(cmd);
       if (cmd === "ping") return { ok: true, x11: true, xtest: true, pyatspi: engine === "agent", atspi_ready: engine === "agent" };
+      if (cmd === "x11_key") return { ok: true };
       if (cmd === "x11_snapshot") return { ok: true, has_ewmh: true, active: windows.at(-1)?.id ?? null, cursor: { x: 0, y: 0 }, display_size: { w: 1600, h: 1200 }, windows };
       if (engine === "agent" && cmd.startsWith("atspi_")) return JSON.parse(python([path.join(BACKENDS, "linux-agent.py")], JSON.stringify({ id: 1, cmd, ...body }) + "\n").stdout);
       return { ok: false, code: "unexpected" };
@@ -109,6 +117,99 @@ const browser = { name: "Chromium", pid: 58, toolkit: ["Chromium", "1.0"], child
 const browserWindow = (extra = {}) => win({ id: "0x2", pid: 58, name: "chromium-browser (/home/me/profile)", comm: "chrome", client: { x: 10, y: 10, w: 800, h: 600 }, ...extra });
 
 for (const engine of ["agent", "script"]) {
+  test(`${engine}: a short read surfaces the same-app dialog, preserving document paths and keyboard pin`, { skip }, async t => {
+    const app_ref = { name: "editor" };
+    const parent = calcWindow({ id: "0x2a", name: "editor", title: "Notes" });
+    const windows = [parent];
+    const document = { role: "frame", name: parent.title, children: [button("Text", 0, 0)], repeat: 700 };
+    const app = { ...app_ref, pid: parent.pid, children: [document] };
+    const { backend, input } = desktop(t, engine, { apps: [app], windows });
+    const read = { app_ref, interactive: true, max_elements: 12 };
+    const initial = await backend.get_app_state(read);
+    assert.equal(initial.window_id, 42);
+    const expected = initial.auto_bound;
+    for (const [title, action, first] of [["Save a copy", "Keep", false], ["Browse folders", "Choose", true]]) {
+      const modal = { name: title, role: first ? "file chooser" : "dialog",
+        children: [{ role: "panel", children: [{ ...button(action, 20, 30), focused: true }] }] };
+      app.children = first ? [modal, document] : [document, modal];
+      windows.push({ ...parent, title, id: "0x2", transient_for: parent.id, is_dialog: true });
+      const state = await backend.get_app_state(read);
+      assert.deepEqual(state.active_modal, { title, window_id: 2 });
+      assert.equal(state.window_id, undefined);
+      assert.equal(state.auto_bound, undefined);
+      const buttons = readingOrder(state.elements).filter(el => el.role === "push button");
+      assert.equal(buttons[0].label, action);
+      assert.deepEqual(buttons[0].path, [first ? 0 : 1, 0, 0]);
+      assert.equal((await backend.focused_control()).label, action);
+      const search = await backend.get_app_state({ ...read, query: "Text" });
+      assert.deepEqual(search.active_modal, state.active_modal);
+      assert.ok(search.elements.some(el => el.label === "Text"));
+      await assert.rejects(backend.key({ text: "x", expected }), { code: "window_not_active", message: /dialog.*get_app_state/ });
+      assert.deepEqual(input, []);
+      windows.pop();
+    }
+    app.children = [document];
+    windows.push({ ...parent, name: "other", title: "Private", pid: 102, id: "0x8", is_dialog: true });
+    const background = await backend.get_app_state(read);
+    assert.ok(!JSON.stringify(background).includes("Private"));
+    assert.equal(background.active_modal, undefined);
+    assert.equal(background.window_id, undefined);
+    windows.pop();
+    assert.deepEqual((await backend.get_app_state(read)).auto_bound, expected);
+  });
+
+  test(`${engine}: only proven inactive documents are skipped and each key checks for newly visible menus`, { skip }, async t => {
+    const parent = calcWindow({ name: "editor", title: "Notes" });
+    const active = { ...parent, title: "Draft", id: "0x2" };
+    const windows = [parent, active];
+    const doc = { name: parent.title, role: "frame", repeat: 4100, children: [{ role: "label" }] };
+    const menu = { role: "menu item", name: "Delete", hidden: true };
+    let branch = menu;
+    for (let i = 0; i < 13; i++) branch = { role: "panel", children: [branch] };
+    const draft = { name: active.title, role: "frame", children: [branch] };
+    const app = { name: "editor", pid: parent.pid, children: [doc, draft] };
+    const { backend, input } = desktop(t, engine, { apps: [app], windows });
+    const key = (text = "a") => backend.key({ text, expected: { pid: active.pid, x11_window: active.id } });
+    await key();
+    menu.hidden = false;
+    await assert.rejects(key(), { code: "popup_open" });
+    await key("Escape");
+    menu.hidden = true;
+    parent.is_dialog = true;
+    await assert.rejects(key(), e => e.code === "popup_unknown" && e.extra.probe_reason === "node_limit" && e.extra.probe_visited === 4096);
+    parent.is_dialog = false;
+    draft.children = [null];
+    for (const probe of [key, () => backend.focused_control()]) {
+      await assert.rejects(probe(), e => e.extra.probe_reason === "missing_child" && e.extra.probe_visited === 3 && e.extra.probe_ms >= 0);
+    }
+    draft.children = [{ name: "Private", role: "menu item", hung: true }];
+    await assert.rejects(key(), e => e.extra.probe_reason === "native_error" && !JSON.stringify(e).includes("Private"));
+    assert.deepEqual(input, ["x11_key", "x11_key"]);
+  });
+
+  test(`${engine}: unavailable geometry is never translated but semantic actions remain available`, { skip }, async t => {
+    const app_ref = { name: "org.example.Calc" };
+    const child = button("Choose", -2147483648, 30);
+    const app = gtk4([0, 0, 350, 480], [child]);
+    const { backend, sent } = desktop(t, engine, { apps: [app], windows: [calcWindow()] });
+    const target = { app_ref, path: [0, 0] };
+    const position = async expected => {
+      assert.deepEqual((await backend.get_app_state({ app_ref })).elements.at(-1).position, expected);
+      assert.deepEqual((await backend.resolve_element(target)).element.position, expected);
+    };
+    await position(null);
+    child.window = [-735, 30, 40, 20];
+    await position({ x: -430, y: 235 });
+    child.screen = [0, 30, 60, 20];
+    await position(null);
+    child.screen = [0, -2147483648, 40, 20];
+    await position(null);
+    child.screen = [0, 30, 0, 20];
+    await position(null);
+    await backend.perform_action({ target, action: "click" });
+    assert.deepEqual(sent(), ["Choose"]);
+  });
+
   test(`${engine}: every name list_apps shows reaches the app for reads, clicks and actions`, { skip }, async (t) => {
     const { backend, sent } = desktop(t, engine, { apps: [browser], windows: [browserWindow()] });
     const { apps } = await backend.list_apps();
@@ -252,6 +353,13 @@ for (const engine of ["agent", "script"]) {
     assert.deepEqual((await tiled.backend.get_app_state({ app_ref: { name: "mousepad" } })).elements.at(-1).position, { x: 30, y: 40 });
   });
 }
+
+test("probe receipts only forward bounded diagnostics", () => {
+  const receipt = { probe_reason: "deadline", probe_visited: 43, probe_ms: 1211 };
+  assert.deepEqual(inputReceipt({ ...receipt, label: "Private" }), receipt);
+  assert.deepEqual(inputReceipt({ ...receipt, probe_reason: "Private" }), {});
+  assert.deepEqual(inputReceipt({ ...receipt, probe_visited: 4100, probe_ms: -1 }), { probe_reason: "deadline" });
+});
 
 test("an app id with dots keeps its whole name when the helper is not running", async (t) => {
   desktop(t, "script", { apps: [], windows: [] });

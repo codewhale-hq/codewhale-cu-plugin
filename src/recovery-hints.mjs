@@ -123,6 +123,12 @@ export function recoveryHint(code, context = {}) {
         next_call: { tool: "list_apps", arguments: {} },
       };
       break;
+    case "element_no_geometry":
+      entry = {
+        hint: context.canScroll ? "Scroll the control into view before using a pointer." : "The control needs a visible position for pointer input.",
+        next_call: observeCall(appRef?.name ? { name: appRef.name } : appRef),
+      };
+      break;
     case "degenerate_frame":
       entry = {
         hint: "Target control is hidden or zero-sized; scroll it into view and re-observe before clicking.",
@@ -182,6 +188,7 @@ export function recoveryHint(code, context = {}) {
         hint: "Readback did not confirm the written value; observe the control and do not replay sent input.",
       };
       break;
+    case "caller_timeout":
     case "batch_timeout":
     case "script_timeout":
       entry = {

@@ -189,6 +189,46 @@ function startMcpServer(t, extraEnv = {}) {
   return { rpc, tool };
 }
 
+test("a caller budget includes queueing, without letting a successor overtake an active call", async t => {
+  const { rpc } = startMcpServer(t);
+  const order = [];
+  const call = (seconds, budget) => rpc("tools/call", {
+    name: "wait", arguments: { seconds }, _meta: { "codewhale/timeout_ms": budget },
+  }).then(reply => {
+    order.push(seconds);
+    return JSON.parse(reply.result.content[0].text);
+  });
+  const [first, expired, last] = await Promise.all([call(.5, 5000), call(.2, 60), call(.01, 5000)]);
+  assert.deepEqual(order, [.2, .5, .01]);
+  assert.ok(first.ok && last.ok);
+  assert.equal(expired.error.code, "caller_timeout");
+  assert.equal(expired.action_sent, false);
+});
+
+test("the shorter caller or batch deadline preserves acknowledgements and skips subsequent work", async t => {
+  const { rpc } = startMcpServer(t);
+  const init = await rpc("initialize", { capabilities: {} });
+  // Strict MCP clients require an object for each experimental capability.
+  assert.deepEqual(init.result.capabilities.experimental["codewhale/timeout_ms"], {});
+  for (const value of Object.values(init.result.capabilities.experimental)) {
+    assert.ok(value && typeof value === "object" && !Array.isArray(value));
+  }
+  const run = (caller, batch) => rpc("tools/call", {
+    name: "run_actions", _meta: { "codewhale/timeout_ms": caller },
+    arguments: { timeout_ms: batch, steps: [.01, 4, .01].map(seconds => ({ tool: "wait", args: { seconds } })) },
+  });
+  assert.equal((await run(0, 500)).error.code, -32602);
+  for (const [caller, batch, expected] of [[350, 5000, "caller_timeout"], [5000, 350, "batch_timeout"]]) {
+    const response = await run(caller, batch);
+    const body = JSON.parse(response.result.content[0].text);
+    assert.equal(body.error.code, expected);
+    assert.equal(body.completed_steps, 1);
+    assert.equal(body.attempted_steps, 2);
+    assert.equal(body.action_sent, false);
+    assert.equal(body.outcome_unknown, false);
+  }
+});
+
 test("observation-format renders compact markdown trees, collapses wrappers, and computes +/-/~ diffs", () => {
   const raw = [
     { index: 0, windowIndex: 0, path: [], role: "AXWindow", label: "Editor", position: { x: 0, y: 0 }, size: { w: 1200, h: 800 }, actions: [] },

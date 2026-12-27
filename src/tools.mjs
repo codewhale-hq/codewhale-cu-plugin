@@ -139,6 +139,9 @@ const batchClickTarget = {
 };
 const textStep = { type: "object", properties: { text: { type: "string" } }, ...required("text") };
 const shorthands = {
+  focus: { type: "object" }, wait: { type: "object" }, scroll: { type: "object" },
+  get_value: { type: "object" }, set_value: { type: "object" },
+  select_text: { type: "object" }, perform_action: { type: "object" },
   click: { type: "object", properties: { target: batchTarget, name: { type: "string" }, role: { type: "string" }, query: { type: "string" } } },
   drag: { type: "object", properties: { from_target: batchTarget, to: batchTarget } },
   type: textStep,
@@ -148,9 +151,12 @@ const shorthands = {
 export const SHORTHAND_ACTIONS = Object.keys(shorthands);
 
 export function batchDescription(grant = null) {
-  const example = !grant || grant.has("key") ? ' such as {"key":{"text":"right","repeat":3}}' : ' with tool and args';
-  const checks = !grant || grant.has("get_app_state") ? " Use find, wait_for, expect and observe." : "";
-  return `Batch 1..64 steps${example}. Use one form per step.${checks} On failure check completed_steps and action_sent.`;
+  const can = name => !grant || grant.has(name);
+  const example = can("key") ? ' or {"key":{"text":"right","repeat":3}}. Keys confirm delivery only' : "";
+  const checks = !can("get_app_state") ? "" : can("type")
+    ? ' Guard edits with {"wait_for":{"active_cell":"C2"},"type":{"text":"7"}} or focused:true and a field query. Use observe to verify.'
+    : " Use find, wait_for, expect and observe.";
+  return `Batch 1..64 steps using tool and args${example}.${checks} On failure check completed_steps and action_sent.`;
 }
 
 export function batchStepSchema(names, { selector = batchSelector, observation } = {}) {
@@ -169,7 +175,8 @@ export function batchStepSchema(names, { selector = batchSelector, observation }
   for (const [field, tools] of Object.entries({ text: ["key", "type"], target: ["click"], action: ["pointer"] })) {
     const enabled = tools.filter((tool) => names.includes(tool));
     if (!enabled.length) continue;
-    const choices = ["args", "arguments"].map((key) => ({ ...required(key), properties: { [key]: required(field) } }));
+    const constraint = field === "target" && canRead ? { anyOf: [required(field), required("find")] } : required(field);
+    const choices = [{ anyOf: [required("args"), required("arguments")], patternProperties: { "^(args|arguments)$": constraint } }];
     if (field === "target" && canRead) choices.push(required("find"));
     rules.push({
       if: { ...required("tool"), properties: { tool: { enum: enabled } } },
@@ -200,7 +207,7 @@ export function batchStepSchema(names, { selector = batchSelector, observation }
     type: "object",
     properties: {
       tool: { type: "string", enum: names },
-      args, arguments: args,
+      args, arguments: { type: "object" },
       ...checks,
       ...actions,
     },
@@ -674,7 +681,7 @@ export const TOOLS = [
         delay_ms: { type: "integer", minimum: 0, maximum: 2000 },
         app_ref: appRefSchema,
         window_id: { type: "integer", minimum: 0 },
-        observe: { oneOf: [{ type: "boolean" }, { type: "object" }] },
+        observe: { oneOf: [{ type: "boolean" }, { type: "object" }], description: "Read the result in this call. Use true for a compact page or pass get_app_state arguments." },
         computer: computerParam,
       },
       additionalProperties: false,
@@ -1045,7 +1052,7 @@ export function listedTools({ grant, scriptsDisabled, platform, hasRemotes }) {
   if (linuxOnly) {
     selector = structuredClone(batchSelector);
     selector.properties.app_ref = linuxAppRef;
-    const xid = { type: "integer", minimum: 2, description: "Exact X11 window_id from list_windows. Also supply app_ref.name." };
+    const xid = { type: "integer", minimum: 2, description: "Exact X11 window_id from an observation. Also supply app_ref.name." };
     selector.properties.window_id = xid;
     for (const { name, inputSchema: { properties } } of tools) {
       if (properties.app_ref) properties.app_ref = linuxAppRef;

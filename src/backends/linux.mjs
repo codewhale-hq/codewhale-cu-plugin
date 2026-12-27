@@ -10,7 +10,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { run as nativeRun, startAgent as nativeStartAgent, ExecError, tryJson, have as nativeHave, withSignal, currentSignal, throwIfAborted, wait } from "../exec.mjs";
+import { run as nativeRun, startAgent as nativeStartAgent, ExecError, tryJson, have as nativeHave, withSignal, currentSignal, throwIfAborted, wait, inputReceipt } from "../exec.mjs";
+import { usablePoint, usableRectangle } from "../geometry.mjs";
 import { pngSize } from "../png-size.mjs";
 import { browserMethods, createBrowser } from "../browser-cdp.mjs";
 import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
@@ -110,6 +111,23 @@ export function x11GrabArgs({ display, rect, fps, file, durationSec = null, demo
 export function create({ exec } = {}) {
   const run = exec?.run ?? nativeRun;
   const have = exec?.have ?? nativeHave;
+  // Optional direct-session policy. Resolve the actual process for each
+  // input, never a title, application label, or model-supplied executable.
+  const allowed = process.env.CODEWHALE_CU_INPUT_EXECUTABLES?.split(":");
+  function checkReceiver(pid) {
+    if (!allowed) return;
+    let exe;
+    if (Number.isInteger(pid) && pid > 0) {
+      try { exe = (exec?.procFs ?? fs).readlinkSync(`/proc/${pid}/exe`); } catch { /* unknown owner */ }
+    }
+    if (exe && allowed.includes(exe)) return;
+    throw Object.assign(new ExecError(exe
+      ? "The receiving application is outside the permitted input list."
+      : "Cannot verify the receiving application's executable."), {
+      code: exe ? "input_not_allowed" : "input_owner_unknown",
+      requestDispatched: false, extra: { action_sent: false },
+    });
+  }
   const hasCustomRun = Boolean(exec && exec.run && exec.run !== nativeRun);
   const startAgentFn = typeof exec?.startAgent === "function"
     ? exec.startAgent
@@ -457,6 +475,18 @@ export function create({ exec } = {}) {
 
   const ownerUnknown = (message) => Object.assign(new ExecError(message), { code: "input_owner_unknown" });
 
+  // A private hint for one AT-SPI read. Only a frame uniquely identified on
+  // both sides can be excluded. Never cache this or expose background titles.
+  function foregroundOf(win, windows, forProbe = false) {
+    if (!win?.viewable || !win.frame || !win.title || !(win.pid > 0)) return;
+    const own = windows.filter(w => w.pid === win.pid);
+    const unique = w => w.title && !own.some(other => other !== w && other.title === w.title);
+    if (own.length > 256 || !unique(win)) return;
+    const foreground = { pid: win.pid, title: win.title, dialog: win.is_dialog === true };
+    if (forProbe) foreground.background = own.filter(w => w !== win && w.is_dialog === false && w.transient_for === null && unique(w)).map(w => w.title);
+    return foreground;
+  }
+
   async function assertNoRelatedDialog(win, windows) {
     if (!win) return;
     for (const candidate of windows) {
@@ -519,10 +549,10 @@ export function create({ exec } = {}) {
 
   // Resolve unnamed reads before the consent check. The first application
   // on the AT-SPI bus is often the shell, independent of desktop focus.
-  async function focusedAppRef({ allowUnmanaged = false } = {}) {
+  async function focusedAppRef({ allowUnmanaged = false } = {}, snapshot = null) {
     await probeSession();
     if (session !== "x11") return null;
-    const { windows, win } = await activeX11Window();
+    const { windows, win } = snapshot ?? await activeX11Window();
     // Preserve raw AT-SPI inspection without a window manager. This
     // compatibility path never establishes keyboard ownership.
     if (!windows && allowUnmanaged) return null;
@@ -562,13 +592,15 @@ export function create({ exec } = {}) {
   }
 
   /** The app whose window has keyboard focus. Fails closed: never guesses. */
-  async function keyboardOwner() {
+  async function keyboardOwner(forProbe = false) {
     await probeSession();
     if (session !== "x11") return withAccessibleName(await wl.keyboardOwner());
     const { windows, win } = await activeX11Window();
     if (!windows) throw ownerUnknown("the window manager does not publish its stacking order, so Codewhale cannot tell which app would receive keys");
     if (!win) throw ownerUnknown("no managed application window has keyboard focus; click the target app's window first, then retry");
-    return withAccessibleName(identityOf(win, windows));
+    const owner = identityOf(win, windows);
+    if (forProbe) return { ...owner, foreground: foregroundOf(win, windows, true) };
+    return withAccessibleName(owner);
   }
 
   /** The app whose window is topmost under a screen point, or null when the point is on the desktop. */
@@ -588,6 +620,10 @@ export function create({ exec } = {}) {
   }
 
   async function assertUncovered(target) {
+    if (allowed) {
+      const at = target ?? await cursorPoint();
+      checkReceiver((await pointOwner(at.x, at.y))?.pid);
+    }
     const app = target?.strategy === "a11y-center" ? target.app_ref?.name : null;
     if (!app) return;
     await probeSession();
@@ -648,11 +684,12 @@ export function create({ exec } = {}) {
     return tryJson(r.stdout.trim().split("\n").pop() ?? "", null)?.pid === owner.pid;
   }
 
-  function focusLost(completed = 0) {
+  function focusLost(completed = 0, dialog = false) {
     const message = completed
       ? `Stopped after sending ${completed} key presses. Check the application before sending any more input.`
       : "Nothing was sent. Read the focused application again.";
-    return Object.assign(new ExecError(`The observed X11 window no longer has keyboard focus. ${message}`), {
+    const hint = dialog ? " A dialog in this application has focus. Use get_app_state without window_id to inspect its controls." : "";
+    return Object.assign(new ExecError(`The observed X11 window no longer has keyboard focus. ${message}${hint}`), {
       code: "window_not_active",
       ...(completed ? { requestDispatched: true, extra: { action_sent: true, completed_repeats: completed } } : {}),
     });
@@ -660,7 +697,7 @@ export function create({ exec } = {}) {
 
   function checkBinding(win, expected, completed = 0) {
     if (expected && (win?.id !== expected.x11_window || win.pid !== expected.pid || !win.viewable || !win.frame)) {
-      throw focusLost(completed);
+      throw focusLost(completed, win?.pid > 0 && win.pid === expected.pid && win.viewable && win.is_dialog);
     }
   }
 
@@ -688,10 +725,14 @@ export function create({ exec } = {}) {
       const { windows, win } = await activeX11Window();
       if (!windows) throw ownerUnknown("the window manager's stacking order or window metadata could not be read; observe the desktop and retry");
       if (!win?.frame || !win.viewable) throw ownerUnknown("no readable, visible managed application window has keyboard focus; click the target app's window first, then retry");
+      checkReceiver(win.pid);
       checkBinding(win, expected);
       await assertNoRelatedDialog(win, windows);
       activeWin = win;
-      owner = identityOf(win, windows);
+      owner = { ...identityOf(win, windows), foreground: foregroundOf(win, windows, true) };
+    } else if (allowed) {
+      owner = await keyboardOwner();
+      checkReceiver(owner?.pid);
     }
     if (target?.app_ref?.name) {
       owner = owner ?? await keyboardOwner();
@@ -704,28 +745,33 @@ export function create({ exec } = {}) {
       if (owner) await assertNoPopup(owner);
     }
     // Both the dialog and menu probes can outlive the original focus.
-    const pin = expected ?? (target?.app_ref?.name && activeWin ? { pid: activeWin.pid, x11_window: activeWin.id } : null);
+    const pin = expected ?? ((allowed || target?.app_ref?.name) && activeWin ? { pid: activeWin.pid, x11_window: activeWin.id } : null);
     return { activeWin, pin: pin && await recheckPin(pin) };
   }
 
   async function probeControl(command, owner) {
-    const request = { app_name: owner.name, pid: owner.pid > 0 ? owner.pid : 0 };
-    if (agentCaps.pyatspi) {
-      const res = await agentCall(command, request, 2_000);
-      // A lost or incomplete reply must not restart the scan with a fresh budget.
-      if (res?.code !== "no_atspi") return res?.ok ? res : null;
+    const request = { app_name: owner.name, pid: owner.pid > 0 ? owner.pid : 0, foreground: owner.foreground };
+    const started = performance.now();
+    const resident = agentCaps.pyatspi;
+    let out = resident ? await agentCall(command, request, 2_000) : null;
+    // A lost or incomplete reply must not restart the scan with a fresh budget.
+    if (!resident || out?.code === "no_atspi") {
+      const r = await run(pythonBin, ["-c", PYATSPI_CALL, command, JSON.stringify(request)], { timeoutMs: 2_500 });
+      throwIfAborted();
+      out = r.code === 0 && !r.timedOut ? tryJson(r.stdout.trim().split("\n").pop() ?? "", null) : null;
     }
-    const r = await run(pythonBin, ["-c", PYATSPI_CALL, command, JSON.stringify(request)], { timeoutMs: 2_500 });
-    throwIfAborted();
-    const out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
-    return r.code === 0 && !r.timedOut && out?.ok ? out : null;
+    const popup = command === "atspi_popup";
+    const value = out?.[popup ? "popup" : "control"];
+    if (out?.ok === true && (value === null || typeof value?.role === "string")) return out;
+    const message = popup ? "Could not check for an open menu. No keys were sent. Observe again or send Escape." : "Could not read the focused control.";
+    throw Object.assign(new ExecError(message), {
+      code: popup ? "popup_unknown" : "focused_control_unknown",
+      extra: inputReceipt({ probe_reason: out?.reason ?? "no_reply", probe_visited: out?.visited, probe_ms: Math.round(performance.now() - started) }),
+    });
   }
 
   async function assertNoPopup(owner) {
     const out = await probeControl("atspi_popup", owner);
-    // An app with no AT-SPI presence has no menus to see (found:false); a
-    // probe that did not answer cannot vouch that no menu is open.
-    if (!out) throw Object.assign(new ExecError(`could not check ${owner.name} for an open menu (the AT-SPI probe did not answer), so keystrokes are refused; retry, or send Escape first`), { code: "popup_unknown" });
     if (out.popup) {
       throw Object.assign(new ExecError(`a ${out.popup.role}${out.popup.label ? ` "${out.popup.label}"` : ""} is open in ${owner.name}, and keystrokes would go into it. Send key Escape (allowed while a menu is open), observe the app, then retry.`), { code: "popup_open" });
     }
@@ -916,23 +962,24 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
     const atOrigin = (rect) => rect?.x === 0 && rect.y === 0;
     if (!gtk4 && (!own.length || own.some((w) => atOrigin(w.client) || atOrigin(w.frame)))) return "trusted";
     const titled = own.filter((w) => w.title === surface.name);
-    if (titled.length !== 1 || !titled[0].viewable || !titled[0].client) return null;
+    if (titled.length !== 1 || !titled[0].viewable || !usableRectangle(titled[0].client, titled[0].client)) return null;
     const inset = await surfaceInset(titled[0], surface);
     return inset && { x: titled[0].client.x + inset.x, y: titled[0].client.y + inset.y };
   }
 
   async function placeOnScreen(surfaces, elements) {
-    if (!surfaces) return;
-    const windows = session === "x11" ? await x11Windows() : null;
+    const windows = surfaces && session === "x11" ? await x11Windows() : null;
     const origins = new Map();
-    for (const [index, surface] of Object.entries(surfaces.windows)) origins.set(Number(index), await surfaceOrigin(surface, surfaces, windows));
-    for (const el of elements) {
-      if (!Object.hasOwn(el, "window_position")) continue;
-      const at = el.window_position;
-      delete el.window_position;
-      const origin = origins.get(el.path[0]);
-      if (origin === "trusted") continue;
-      el.position = origin && at && el.size ? { x: origin.x + at.x, y: origin.y + at.y } : null;
+    for (const [index, surface] of Object.entries(surfaces?.windows ?? {})) origins.set(Number(index), await surfaceOrigin(surface, surfaces, windows));
+    for (const el of elements ?? []) {
+      if (Object.hasOwn(el, "window_position")) {
+        const at = el.window_position;
+        delete el.window_position;
+        const origin = origins.get(el.path[0]);
+        if (origin !== "trusted") el.position = usablePoint(origin) && usableRectangle(at, el.size)
+          ? { x: origin.x + at.x, y: origin.y + at.y } : null;
+      }
+      if (el.position && !usableRectangle(el.position, el.size)) el.position = null;
     }
   }
 
@@ -980,6 +1027,15 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
       }
       return out;
     };
+    if (mutation && allowed) {
+      // Reuse the verified PID for AT-SPI resolution so an alias cannot
+      // redirect a semantic edit to a different process after the check.
+      const receivers = win ? [win] : await windowsNamed(await desktopWindows(), name);
+      const pids = new Set(receivers.map((w) => w.pid));
+      const pid = pids.size === 1 ? receivers[0].pid : null;
+      checkReceiver(pid);
+      return attempt(pid);
+    }
     return win ? attempt(win.pid) : byAppName(name, attempt, (out) => (out.reason ?? out.code) === "app_not_found");
   }
 
@@ -1454,9 +1510,13 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
       if (root_window_index !== undefined && root_window_index !== 0) {
         throw Object.assign(new ExecError("Linux accessibility paths start at the app root; window selectors are unavailable"), { code: "unsupported_selector" });
       }
-      const name = appName(app_ref === undefined ? await focusedAppRef({ allowUnmanaged: true }) ?? undefined : app_ref);
+      await probeSession().catch(() => throwIfAborted());
+      const before = !selected && session === "x11" ? await activeX11Window() : null;
+      const name = appName(app_ref === undefined ? await focusedAppRef({ allowUnmanaged: true }, before) ?? undefined : app_ref);
+      const foreground = before && foregroundOf(before.win, before.windows);
       const walkOpts = {
         ...(selected ? { window_title: selected.title } : {}),
+        ...(foreground ? { foreground } : {}),
         ...(cell_range ? { cell_range } : {}),
         ...(include_formatting === true ? { include_formatting } : {}),
         ...(detail ? { detail } : {}),
@@ -1470,16 +1530,14 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
         ...(Number.isFinite(timeout_ms) ? { timeout_ms } : {}),
         ...(include_hidden === true ? { include_hidden: true } : {}),
       };
-      if (allowAgent) {
-        try { await probeSession(); } catch {}
-      }
       const walk = async (pid) => {
         const opts = { ...walkOpts, ...(pid ? { pid } : {}) };
         let t = null;
         if (allowAgent && agentCaps.pyatspi) {
           const res = await agentCall("atspi_walk", { app_name: name, ...opts }, 45_000);
           if (!res) throw Object.assign(new ExecError("The accessibility read timed out. Narrow the observation."), { code: "observe_failed" });
-          if (res.ok || res.code !== "no_atspi") t = res;        }
+          if (res.ok || res.code !== "no_atspi") t = res;
+        }
         t ??= await run(pythonBin, ["-c", PYATSPI_CALL, "atspi_walk", JSON.stringify({ app_name: name, ...opts })], { timeoutMs: 45_000 }).then((r) =>
           tryJson((r.stdout.trim().split("\n").pop() ?? ""), null));
         if (!t) throw new ExecError("AT-SPI walk failed — is python3-pyatspi installed and the desktop running an accessibility bus (AT_SPI_BUS)?");
@@ -1487,14 +1545,14 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
         if (t.ok === false) throw Object.assign(new ExecError(t.message ?? "AT-SPI could not verify the selected view"), { code: t.code ?? "observe_failed" });
         return t.found && pid ? { ...t, name, accessibility_name: t.name } : t;
       };
-      if (name) await probeSession().catch(() => {});
-      const { surfaces, tree_pid, ...t } = selected ? await walk(selected.pid) : await byAppName(name, walk, (out) => !out.found);
+      const { surfaces, tree_pid, modal_index, ...t } = selected ? await walk(selected.pid) : await byAppName(name, walk, (out) => !out.found);
       if (!t.found) throw await appNotFound();
       await placeOnScreen(surfaces, t.elements);
       if (selected) {
         if (tree_pid !== selected.pid) throw ownerUnknown("Window and accessibility process differ");
         const pin = { name, pid: tree_pid, title: selected.title, x11_window: selected.id };
         const checked = await selectedWindow(window_id, name, pin);
+        t.window_id = window_id;
         t.window_pin = pin;
         if (checked.active) t.auto_bound = pin;
         return t;
@@ -1504,8 +1562,15 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
       // Keep the internal PID out of app_ref (Linux refs are name-only).
       if (name && session === "x11" && Number.isInteger(tree_pid) && tree_pid > 0) {
         const { windows, win } = await activeX11Window();
-        if (win?.pid === tree_pid && win.id && win.frame && win.viewable &&
+        if (win?.pid !== tree_pid || !win.id || !win.frame || !win.viewable) return t;
+        if (foreground?.pid === tree_pid && before.win.id === win.id && foreground.title === win.title &&
+            (win.is_dialog === true || Number.isInteger(modal_index))) {
+          t.active_modal = { title: win.title, window_id: Number(win.id) };
+          const dialog = t.elements?.find(el => el.path?.length === 1 && el.path[0] === modal_index);
+          if (dialog) dialog.active_modal = true;
+        } else if (!win.is_dialog &&
             !windows.some((w) => w !== win && (w.pid === tree_pid ? w.viewable : sameName(w.name, name) || sameName(w.comm, name)))) {
+          t.window_id = Number(win.id);
           t.auto_bound = { name, pid: tree_pid, x11_window: win.id };
         }
       }
@@ -1918,10 +1983,9 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
     },
     /** The focused control of the app with keyboard focus, or null when it has none or no AT-SPI presence. */
     focused_control: async () => {
-      const owner = await keyboardOwner();
+      const owner = await keyboardOwner(true);
       if (!tools.pyatspi) return null; // without AT-SPI no control is recognized, as with an app that has none
       const out = await probeControl("atspi_focused", owner);
-      if (!out) throw Object.assign(new ExecError(`could not read the focused control in ${owner.name} (the AT-SPI probe did not answer)`), { code: "focused_control_unknown" });
       return out.control ? { ...out.control, app: { name: owner.name, pid: owner.pid } } : null;
     },
     input_owner: async ({ kind, point } = {}) => {

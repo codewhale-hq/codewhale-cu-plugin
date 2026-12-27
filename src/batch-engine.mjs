@@ -3,6 +3,7 @@ import { currentSignal, throwIfAborted, wait, withSignal } from "./exec.mjs";
 import { elementRefTarget, SHORTHAND_ACTIONS, MERGED_EXPANSION } from "./tools.mjs";
 import { normalizeAppName } from "./consent.mjs";
 import { roleMatches } from "./observation-format.mjs";
+import { usablePoint } from "./geometry.mjs";
 
 export const MAX_BATCH_STEPS = 64;
 export const MAX_BATCH_WALL_MS = 60_000;
@@ -57,7 +58,7 @@ function validClickTarget(target) {
     return Number.isSafeInteger(target.index) && target.index >= 0 &&
       (target.state_id === undefined || (typeof target.state_id === "string" && target.state_id.length > 0));
   }
-  if (target.type !== "coordinate" || !Number.isFinite(target.x) || !Number.isFinite(target.y)) return false;
+  if (target.type !== "coordinate" || !usablePoint(target)) return false;
   if (target.space === "screen") return target.raster_id === undefined;
   return (target.space === undefined || target.space === "raster") && target.x >= 0 && target.y >= 0 &&
     (target.raster_id === undefined || (typeof target.raster_id === "string" && target.raster_id.length > 0 && target.raster_id.length <= 128));
@@ -229,61 +230,35 @@ export function validateBatchPlan(args, ctx) {
   const hasDefaultScope = Object.keys(defaultScope).length > 0;
   const steps = args.steps.map((rawStep, i) => {
     if (!isPlainObject(rawStep)) throw new ServerError("bad_args", `step ${i} needs a tool name`);
-    const shorthands = SHORTHAND_ACTIONS.filter((k) => Object.hasOwn(rawStep, k));
-    let tool = null;
-    let input = {};
-    let rawFind;
-    let rawPreWait;
-    let rawExpect;
-    if (rawStep.tool !== undefined) {
-      if (typeof rawStep.tool !== "string") throw new ServerError("bad_args", `step ${i} needs a tool name`);
-      if (shorthands.length) throw new ServerError("bad_args", `step ${i} cannot combine tool with shorthand action`);
-      if (Object.keys(rawStep).some((k) => !["tool", "arguments", "args", "find", "wait_for", "expect"].includes(k))) {
-        throw new ServerError("bad_args", `step ${i} accepts tool, arguments (or args), find, wait_for, and expect`);
-      }
-      if (rawStep.arguments !== undefined && rawStep.args !== undefined) {
-        throw new ServerError("bad_args", `step ${i} cannot use both arguments and args`);
-      }
-      tool = rawStep.tool;
-      input = rawStep.arguments !== undefined ? rawStep.arguments : rawStep.args !== undefined ? rawStep.args : {};
-      rawFind = rawStep.find;
-      rawPreWait = rawStep.wait_for;
-      rawExpect = rawStep.expect;
-    } else if (shorthands.length > 0) {
-      if (shorthands.length > 1) throw new ServerError("bad_args", `step ${i} may specify at most one shorthand action`);
-      const actionKey = shorthands[0];
-      if (Object.keys(rawStep).some((k) => ![actionKey, "find", "wait_for", "expect"].includes(k))) {
-        throw new ServerError("bad_args", `step ${i} shorthand accepts ${actionKey}, find, wait_for, and expect`);
-      }
-      const body = rawStep[actionKey];
-      if (!isPlainObject(body)) throw new ServerError("bad_args", `step ${i} ${actionKey} must be an object`);
-      tool = actionKey;
-      if (Object.hasOwn(body, "find")) {
-        if (rawStep.find !== undefined) throw new ServerError("bad_args", `step ${i} cannot specify find both inside and beside ${actionKey}`);
-        const { find: innerFind, ...rest } = body;
-        rawFind = innerFind;
-        input = rest;
-      } else {
-        rawFind = rawStep.find;
-        input = { ...body };
-        const named = [...FIND_KEYS].filter((k) => Object.hasOwn(body, k));
-        if (rawFind === undefined && body.target === undefined && ["name", "query", "role"].some((k) => named.includes(k))) {
-          rawFind = Object.fromEntries(named.map((k) => [k, body[k]]));
-          for (const k of named) delete input[k];
-        }
-      }
-      rawPreWait = rawStep.wait_for;
-      rawExpect = rawStep.expect;
-    } else if (rawStep.wait_for !== undefined || rawStep.expect !== undefined) {
-      if (Object.keys(rawStep).some((k) => !["wait_for", "expect"].includes(k))) {
-        throw new ServerError("bad_args", `step ${i} check-only step accepts wait_for and expect`);
-      }
-      rawPreWait = rawStep.wait_for;
-      rawExpect = rawStep.expect;
-    } else {
-      throw new ServerError("bad_args", `step ${i} needs a tool name`);
+    const { tool: explicit, args: short, arguments: long, find: outer, wait_for: rawPreWait, expect: rawExpect, ...actions } = rawStep;
+    const keys = Object.keys(actions);
+    const shorthand = keys[0];
+    if (keys.length > 1 || keys.length && (explicit !== undefined || !SHORTHAND_ACTIONS.includes(shorthand))) {
+      throw new ServerError("bad_args", `step ${i} needs one action, either tool with args or a single shorthand`);
     }
+    if (short !== undefined && long !== undefined) throw new ServerError("bad_args", `step ${i} cannot use both arguments and args`);
+    if (explicit === undefined && (short !== undefined || long !== undefined)) {
+      throw new ServerError("bad_args", `step ${i} needs a tool name for args`);
+    }
+    const checkOnly = !keys.length && explicit === undefined && outer === undefined && (rawPreWait !== undefined || rawExpect !== undefined);
+    const tool = checkOnly ? null : keys.length ? shorthand : explicit;
+    if (!checkOnly && typeof tool !== "string") throw new ServerError("bad_args", `step ${i} needs a tool name`);
+    const body = keys.length ? actions[shorthand] : long !== undefined ? long : short !== undefined ? short : {};
+    if (!isPlainObject(body)) throw new ServerError("bad_args", `step ${i} arguments must be an object`);
 
+    // Normalize once. All spellings share the same selector validation, grant
+    // checks and dispatch path, including the check-only form.
+    const { find: inner, ...input } = body;
+    if (outer !== undefined && inner !== undefined) throw new ServerError("bad_args", `step ${i} specifies find twice`);
+    let rawFind = outer !== undefined ? outer : inner;
+    if (keys.length && rawFind === undefined && input.target === undefined && ["name", "query", "role"].some(k => Object.hasOwn(input, k))) {
+      rawFind = {};
+      for (const k of FIND_KEYS) {
+        if (!Object.hasOwn(input, k)) continue;
+        rawFind[k] = input[k];
+        delete input[k];
+      }
+    }
     const preWait = rawPreWait !== undefined
       ? validateCheckSpec(hasDefaultScope ? withDefaultScope(rawPreWait, defaultScope) : rawPreWait, `step ${i} wait_for`, computer, validateToolArgs, ServerError)
       : null;
@@ -303,7 +278,6 @@ export function validateBatchPlan(args, ctx) {
       return { tool: null, arguments: {}, finds: {}, preWait, expects };
     }
 
-    if (!isPlainObject(input)) throw new ServerError("bad_args", `step ${i} arguments must be an object`);
     if (input.computer !== undefined && input.computer !== computer.id) {
       throw new ServerError("bad_args", `step ${i} cannot switch computers inside a batch`);
     }
@@ -352,7 +326,11 @@ export function validateBatchPlan(args, ctx) {
     if (MERGED_EXPANSION.click.includes(resolved.name) && !finds.target && !validClickTarget(resolved.args.target)) {
       throw new ServerError("bad_args", `step ${i} ${tool} needs a returned element ref, an element index or a coordinate target with x and y`);
     }
-    return { tool, resolvedName: resolved.name, arguments: stepInput, finds, preWait, expects };
+    const guarded = EDIT_FIND_TOOLS.has(resolved.name) && !preWait?.gone && Boolean(preWait?.active_cell || preWait?.focused);
+    if (guarded && resolved.args.target?.type === "coordinate") {
+      throw new ServerError("bad_args", `step ${i} cannot click a coordinate to establish guarded focus. Use an element ref or omit target.`);
+    }
+    return { tool, resolvedName: resolved.name, arguments: stepInput, finds, preWait, expects, guarded };
   });
   return { steps, delayMs, defaultScope: hasDefaultScope ? defaultScope : null };
 }
@@ -391,7 +369,25 @@ function matchesAttrs(el, check) {
   return true;
 }
 
-export async function pollCheck(check, { computer, callTool, deadline, phase = "wait_for" }) {
+// A ref addresses a native control, not its position in a filtered response.
+// Compare its live identity even when another field has an identical label.
+function sameDestination(el, target) {
+  if (!target) return true;
+  if (target.role !== el.role || target.label !== el.label || (target.windowIndex ?? 0) !== (el.windowIndex ?? 0)) return false;
+  if (target.runtime_id) return isDeepStrictEqual(el.runtime_id, target.runtime_id) && isDeepStrictEqual(el.window_runtime_id, target.window_runtime_id);
+  return Array.isArray(target.path) && isDeepStrictEqual(el.path, target.path);
+}
+
+export async function pollCheck(check, { computer, callTool, deadline, phase = "wait_for", edit }) {
+  const target = edit?.target;
+  const field = edit && !check.active_cell;
+  if (target) {
+    if ((target.app_ref && check.app_ref && !sameApp(target.app_ref, check.app_ref)) ||
+        (check.window_id != null && target.window_id != null && target.window_id !== check.window_id)) {
+      return { ok: false, phase, message: "The edit and its condition name different destinations.", polls: 0 };
+    }
+    check = withDefaultScope(check, target);
+  }
   const effectiveDeadline = Math.min(deadline ?? Infinity, Date.now() + (check.timeout_ms ?? DEFAULT_FIND_TIMEOUT_MS));
   let polls = 0;
   let lastCandidates = [];
@@ -400,17 +396,18 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
   for (;;) {
     throwIfAborted();
     polls += 1;
-    const obsQuery = (typeof check.query === "string" && check.query.trim()) || (typeof check.text === "string" && check.text.trim()) || "";
-    const obsRole = typeof check.role === "string" ? check.role.trim() : "";
+    // Filtering by the expected field would hide competing focused controls.
+    const obsQuery = !field && (check.query || check.text)?.trim();
+    const obsRole = !field && check.role?.trim();
     const obsArgs = {
       ...(check.app_ref !== undefined ? { app_ref: check.app_ref } : {}),
       ...(check.window_id !== undefined ? { window_id: check.window_id } : {}),
       ...(obsQuery ? { query: obsQuery } : {}),
       ...(obsRole ? { role: obsRole } : {}),
       ...(obsQuery && check.exact === true ? { exact: true } : {}),
-      ...(check.interactive === true ? { interactive: true } : {}),
-      detail: "summary",
-      ...(check.active_cell ? { cell_range: check.active_cell, limit: 1 } : { limit: 200 }),
+      ...(field || check.interactive === true ? { interactive: true } : {}),
+      detail: target ? "full" : "summary",
+      ...(check.active_cell ? { cell_range: check.active_cell, limit: target ? 2 : 1 } : { limit: 200 }),
       ...(offset ? { offset } : {}),
       ephemeral: true,
       ...(check.timeout_ms === DEFAULT_FIND_TIMEOUT_MS ? {} : observationBudget(effectiveDeadline)),
@@ -433,12 +430,24 @@ export async function pollCheck(check, { computer, callTool, deadline, phase = "
       if (check.active_cell) {
         // A cell appearing in the viewport says nothing about keyboard focus.
         const actual = body.active_cell ?? null;
-        if (typeof actual === "string" && actual.toUpperCase() === check.active_cell.toUpperCase() &&
-            (!body.selection_range || body.selection_range === actual)) {
+        const matches = typeof actual === "string" && actual.toUpperCase() === check.active_cell.toUpperCase() &&
+          (!body.selection_range || body.selection_range === actual);
+        if (matches && (!target || (elements.length === 1 && sameDestination(elements[0], target) &&
+            elements[0].role === "table cell" && elements[0].label?.toUpperCase() === actual.toUpperCase()))) {
           return { ok: true, phase, polls, matched_count: 1 };
         }
         lastCandidates = [{ active_cell: actual, selection_range: body.selection_range ?? null }];
-        lastError = { code: "condition_not_met", message: `Expected active cell ${check.active_cell}, observed ${body.selection_range || actual || "unknown"}` };
+        lastError = { code: "condition_not_met", message: matches ? "The selected cell does not match the edit target." :
+          `Expected active cell ${check.active_cell}, observed ${body.selection_range || actual || "unknown"}` };
+      } else if (field) {
+        const focused = elements.filter(el => el.focused === true);
+        const [el] = focused;
+        if (!body.truncated && !body.tree_truncated && focused.length === 1 && el.enabled !== false &&
+            EDITABLE_FIND_ROLES.has(el.role) && matchesLocator(el, check) && matchesAttrs(el, check) && sameDestination(el, target)) {
+          return { ok: true, phase, polls, matched_count: 1 };
+        }
+        lastCandidates = focused.slice(0, 5).map(({ role, label }) => ({ role, label, focused: true }));
+        lastError = { code: "condition_not_met", message: "Could not verify a single focused field matching the edit." };
       } else {
         const locatorHits = elements.filter((el) => matchesLocator(el, check));
         const fullHits = locatorHits.filter((el) => matchesAttrs(el, check));
@@ -719,8 +728,10 @@ export async function executeBatch(computer, args, switched, ctx) {
     };
   }
 
-  const budget = args.timeout_ms ?? MAX_BATCH_WALL_MS;
-  const deadline = Date.now() + budget;
+  const now = Date.now();
+  const localDeadline = now + (args.timeout_ms ?? MAX_BATCH_WALL_MS);
+  const deadline = Math.min(localDeadline, ctx.callerDeadline ?? Infinity);
+  const budget = Math.max(0, deadline - now);
   const child = ctx.childSignal?.(currentSignal());
   let timedOut = false;
   const timer = child && setTimeout(() => { timedOut = true; child.abort(); }, budget);
@@ -737,9 +748,11 @@ export async function executeBatch(computer, args, switched, ctx) {
 async function runPlan(computer, plan, switched, ctx, observe, batchDeadline, expired) {
   const { filterElements, appStates, fail, receipt, cancelledCode, GRANT } = ctx;
   const { steps, delayMs } = plan;
-  const timeoutMessage = "Batch time expired. Inspect completed_steps and the current state before continuing. Do not replay uncertain input.";
+  const caller = batchDeadline === ctx.callerDeadline;
+  const timeoutCode = caller ? "caller_timeout" : "batch_timeout";
+  const timeoutMessage = (caller ? "Caller" : "Batch") + " time expired. Inspect completed_steps and the current state before continuing. Do not replay uncertain input.";
   function checkTime() {
-    if (expired()) throw Object.assign(new Error(timeoutMessage), { code: "batch_timeout" });
+    if (expired()) throw Object.assign(new Error(timeoutMessage), { code: timeoutCode });
     throwIfAborted();
   }
   // Polling, stale-target recovery and the final observation share the same deadline.
@@ -789,20 +802,22 @@ async function runPlan(computer, plan, switched, ctx, observe, batchDeadline, ex
     try {
       checkTime();
       if (i > 0 && delayMs > 0) {
-        if (Date.now() + delayMs >= batchDeadline) throw Object.assign(new Error(timeoutMessage), { code: "batch_timeout" });
+        if (Date.now() + delayMs >= batchDeadline) throw Object.assign(new Error(timeoutMessage), { code: timeoutCode });
         await wait(delayMs);
       }
       checkTime();
 
-      if (step.preWait) {
+      const checkBefore = async edit => {
         failPhase = "wait_for";
-        const pre = await pollCheck(step.preWait, { computer, callTool, deadline: batchDeadline, phase: "wait_for" });
-        if (pre.ok) failPhase = "action";
-        else {
-          body = fail(computer, pre.code ?? "condition_not_met", pre.message, { phase: "wait_for", candidates: pre.candidates, polls: pre.polls });
-          isError = true;
-        }
-      }
+        const pre = await pollCheck(step.preWait, { computer, callTool, deadline: batchDeadline, edit });
+        if (!pre.ok) throw Object.assign(new Error(pre.message), {
+          code: pre.code ?? "condition_not_met",
+          extra: { phase: failPhase, candidates: pre.candidates, polls: pre.polls, action_sent: false },
+        });
+        checkTime();
+        failPhase = "action";
+      };
+      if (step.preWait && !step.guarded) await checkBefore();
 
       const input = { ...step.arguments, computer: computer.id };
       if (!body && step.tool !== null && Object.keys(step.finds).length) {
@@ -817,9 +832,10 @@ async function runPlan(computer, plan, switched, ctx, observe, batchDeadline, ex
         }
       }
 
-      if (!body && plan.defaultScope && KEYBOARD_TOOLS.has(step.resolvedName) && input.target == null) {
+      const scope = step.guarded && (step.preWait.app_ref || step.preWait.window_id != null) ? step.preWait : plan.defaultScope;
+      if (!body && scope && KEYBOARD_TOOLS.has(step.resolvedName) && input.target == null) {
         checkTime();
-        const refusal = await misdirectedKeys(computer, plan.defaultScope, ctx);
+        const refusal = await misdirectedKeys(computer, scope, ctx);
         if (refusal) {
           body = fail(computer, "app_not_bound", refusal, { phase: "action", action_sent: false });
           isError = true;
@@ -830,9 +846,15 @@ async function runPlan(computer, plan, switched, ctx, observe, batchDeadline, ex
         const isFinal = i === steps.length - 1;
         const stepPacing = isFinal ? "single" : "batched";
         const cachedMeta = lookupCachedTargetMeta(input.target, computer.id, appStates);
-        checkTime();
-        attempted = true;
-        let result = await callTool({ name: step.tool, arguments: { ...input, _step_pacing: stepPacing } });
+        const dispatch = async args => {
+          checkTime();
+          const request = { name: step.tool, arguments: { ...args, _step_pacing: stepPacing } };
+          // Run after live target resolution on every attempt, including retries.
+          if (step.guarded && !ctx.callGuardedEdit) await checkBefore(args);
+          attempted = true;
+          return step.guarded && ctx.callGuardedEdit ? ctx.callGuardedEdit(request, checkBefore) : callTool(request);
+        };
+        let result = await dispatch(input);
         body = JSON.parse(result.content[0].text);
         isError = result.isError;
 
@@ -853,15 +875,15 @@ async function runPlan(computer, plan, switched, ctx, observe, batchDeadline, ex
             },
           }, { computer, callTool, filterElements, appStates, fail, deadline: batchDeadline, toolName: step.resolvedName ?? step.tool });
           if (recovered.ok && recovered.resolvedTargets?.target) {
-            result = await callTool({ name: step.tool, arguments: { ...input, target: recovered.resolvedTargets.target, _step_pacing: stepPacing } });
+            result = await dispatch({ ...input, target: recovered.resolvedTargets.target });
             body = JSON.parse(result.content[0].text);
             isError = result.isError;
             if (!isError && body.ok !== false) body.stale_ref_recovered = true;
           }
         }
 
-        if (expired() && body?.error?.code === "cancelled") {
-          body.error = { code: "batch_timeout", message: timeoutMessage };
+        if (expired() && (body?.error?.code === "cancelled" || body?.error?.code === timeoutCode)) {
+          body.error = { code: timeoutCode, message: timeoutMessage };
         }
         if (body?.window_changes?.new_windows?.length > 0) sawNewWindows = true;
         if (result.content.some((block) => block.type === "image")) {
@@ -891,17 +913,17 @@ async function runPlan(computer, plan, switched, ctx, observe, batchDeadline, ex
         }
       }
     } catch (err) {
-      const timedOut = err.code === "batch_timeout" || expired();
-      const code = timedOut ? "batch_timeout" : err.code === "cancelled" ? cancelledCode() : err.code ?? "step_failed";
-      const unknown = attempted && !body && err.requestDispatched !== false;
+      const timedOut = err.code === timeoutCode || expired();
+      const code = timedOut ? timeoutCode : err.code === "cancelled" ? cancelledCode() : err.code ?? "step_failed";
+      const unknown = attempted && !body && err.requestDispatched !== false && ctx.mayDeliverInput?.(step.resolvedName ?? step.tool) !== false;
       body = fail(computer, code, timedOut ? timeoutMessage : err.message, {
-        phase: failPhase, ...(unknown ? { outcome_unknown: true } : { action_sent: false }), ...sentSoFar(body),
+        phase: failPhase, ...(failPhase === "wait_for" ? err.extra : {}), ...(unknown ? { outcome_unknown: true } : { action_sent: false }), ...sentSoFar(body),
       });
       isError = true;
     }
 
     const failed = isError || body.ok === false || (step.tool === "wait_for" && body.matched !== true);
-    if (attempted || body.error?.code !== "batch_timeout" || step.tool === null && body.checked) results.push({
+    if (attempted || body.error?.code !== timeoutCode || step.tool === null && body.checked) results.push({
       tool: step.tool ?? "check",
       ok: !failed,
       ...(failed ? { phase: failPhase } : {}),
@@ -927,7 +949,7 @@ async function runPlan(computer, plan, switched, ctx, observe, batchDeadline, ex
 
   if (expired()) {
     return {
-      content: [{ type: "text", text: JSON.stringify(fail(computer, "batch_timeout", timeoutMessage, {
+      content: [{ type: "text", text: JSON.stringify(fail(computer, timeoutCode, timeoutMessage, {
         ...summary(), phase: observe ? "observe" : "action",
       })) }],
       isError: true,
@@ -943,7 +965,7 @@ async function runPlan(computer, plan, switched, ctx, observe, batchDeadline, ex
       observation = fail(computer, err.code ?? "observe_failed", err.message);
     }
     if (observation.ok === false || observation.error) {
-      if (expired()) observation = fail(computer, "batch_timeout", timeoutMessage);
+      if (expired()) observation = fail(computer, timeoutCode, timeoutMessage);
       return {
         content: [{
           type: "text",

@@ -67,7 +67,8 @@ for probe in [popup, focus]:
     wide.getChildAtIndex = slow
     clock = 0
     r = scan([wide], probe)
-    assert r["code"] == "probe_incomplete" and 1.2 <= clock < 1.204, (r, clock)
+    assert r["code"] == "probe_incomplete" and r["reason"] == "deadline", r
+    assert 400 <= r["visited"] <= 402 and 1.2 <= clock < 1.204, (r, clock)
 `);
 });
 
@@ -133,12 +134,13 @@ for case in ("ok","owner","disconnect","readback"):
 });
 
 const expected = { pid: 8, x11_window: "0x00000010" };
-function fixture(t, overrides = {}) {
+function fixture(t, overrides = {}, procFs) {
   const previous = { ...process.env };
   Object.assign(process.env, { DISPLAY: ":test", XDG_SESSION_TYPE: "x11", CODEWHALE_CU_AGENT: "on" });
   delete process.env.WAYLAND_DISPLAY;
+  if (procFs) process.env.CODEWHALE_CU_INPUT_EXECUTABLES = "/opt/editor:/opt/viewer";
   const calls = [];
-  const win = { id: expected.x11_window, pid: 8, name: "editor", viewable: true, frame: { w: 20, h: 20 }, transient_for: null };
+  const win = { id: expected.x11_window, pid: 8, name: "editor", viewable: true, frame: { x: 0, y: 0, w: 20, h: 20 }, transient_for: null };
   const defaults = {
     ping: { x11: true, xtest: true, x11_pin: true, x11_unicode: true, pyatspi: true, atspi_ready: true },
     x11_snapshot: { has_ewmh: true, active: win.id, windows: [win], display_size: { w: 500 } },
@@ -146,6 +148,7 @@ function fixture(t, overrides = {}) {
     atspi_apps: { apps: [{ name: "editor", pid: 8 }] },
   };
   const backend = create({ exec: {
+    procFs,
     have: async cmd => ["python3", "xmodmap"].includes(cmd),
     run: async (cmd, args) => {
       assert.equal(args[1], "import pyatspi", "no one-shot retry");
@@ -159,12 +162,40 @@ function fixture(t, overrides = {}) {
   } });
   t.after(async () => {
     await backend.closeSession();
-    for (const k of ["DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "CODEWHALE_CU_AGENT"]) {
+    for (const k of ["DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "CODEWHALE_CU_AGENT", "CODEWHALE_CU_INPUT_EXECUTABLES"]) {
       if (previous[k] === undefined) delete process.env[k]; else process.env[k] = previous[k];
     }
   });
   return { backend, calls, count: key => calls.filter(c => c.cmd === key).length };
 }
+
+test("opt-in input list checks each live keyboard, pointer and accessibility receiver", async t => {
+  let exe = "/opt/editor";
+  const { backend, calls } = fixture(t, {}, {
+    readlinkSync(path) {
+      assert.equal(path, "/proc/8/exe");
+      if (!exe) throw new Error("owner gone");
+      return exe;
+    },
+  });
+  const actions = [
+    () => backend.key({ text: "Return" }),
+    () => backend.left_click({ target: { x: 5, y: 7 } }),
+    () => backend.set_value({ target: { app_ref: { name: "editor" }, path: [1] }, value: "draft" }),
+  ];
+  for (const act of actions) assert.equal((await act()).action_sent, true);
+  assert.equal(calls.find(c => c.cmd === "atspi_action").body.pid, 8);
+  assert.ok(calls.find(c => c.cmd === "x11_key").body.expected);
+  calls.length = 0;
+  // The window name and the requested actions stay identical.
+  for (const [path, code] of [["/other/editor", "input_not_allowed"], [null, "input_owner_unknown"]]) {
+    exe = path;
+    for (const act of actions) await assert.rejects(act, { code, requestDispatched: false, extra: { action_sent: false } });
+  }
+  assert.ok(!calls.some(c => ["x11_click", "x11_key", "atspi_action"].includes(c.cmd)));
+  exe = "/opt/viewer";
+  assert.equal((await actions[0]()).action_sent, true);
+});
 
 test("cancelled resident keyboard commands keep their dispatch flag and never fall back", async t => {
   const overrides = {};
@@ -208,6 +239,9 @@ test("failed pin and incomplete probes never authorize input or trigger a fresh 
   await assert.rejects(backend.focused_control(), { code: "focused_control_unknown" });
   assert.equal(count("x11_key"), 0);
   assert.equal(count("atspi_popup"), 2);
+  replies.atspi_popup = { ok: true }; // no explicit result, absence unverified
+  await assert.rejects(backend.key({ text: "a", expected }), e => e.code === "popup_unknown" && e.extra.probe_reason === "no_reply");
+  assert.equal(count("x11_key"), 0);
 });
 
 test("resident Unicode is available without xdotool and a partial result is never replayed", async t => {

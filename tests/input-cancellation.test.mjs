@@ -65,6 +65,7 @@ function fakeLinux(t, kind, onRun, waylandInput) {
       const result = await onRun?.(call);
       if (result) return result;
       if (kind === "x11") {
+        if (cmd === "python3" && args[2] === "atspi_popup") return { ...success, stdout: '{"ok":true,"popup":null}' };
         if (cmd === "xprop" && args[0] === "-root") return { ...success, stdout: "_NET_CLIENT_LIST_STACKING(WINDOW): window id # 0x42\n" };
         if (cmd === "wmctrl" && args[0] === "-lpx") return { ...success, stdout: "0x00000042 0 123 fixture.Fixture localhost Fixture\n" };
         if (cmd === "xwininfo") return { ...success, stdout: "Absolute upper-left X: 0\nAbsolute upper-left Y: 0\nWidth: 800\nHeight: 600\nMap State: IsViewable\n" };

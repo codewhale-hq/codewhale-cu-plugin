@@ -12,12 +12,17 @@ import zipfile
 
 import requests
 
+from .relay import CALLER_TIMEOUT
 from .stage import HERE, PINS, REPO, home, sha, verify
 
 GUEST = "/tmp/cu-bench"
 TOOLS = ("get_app_state", "run_actions", "click", "key", "type", "scroll", "focus",
          "select_text", "get_value", "set_value", "perform_action", "wait_for", "wait",
          "drag", "list_apps")
+
+
+class UnsentTimeout(TimeoutError):
+    """The guest relay declined this request before sending anything to CU."""
 
 
 def materialize(work):
@@ -65,15 +70,19 @@ class Guest:
     def download(self, path):
         return self.post("/file", data={"file_path": path}).content
 
-    def rpc(self, method, params=None):
+    def rpc(self, method, params=None, deadline=None):
         self.serial += 1
         request = {"method": method, "jsonrpc": "2.0", "params": params or {}}
         if not method.startswith("notifications/"):
             request["id"] = self.serial
+        if deadline is not None:
+            request["_guest_deadline"] = deadline + self.clock_offset
         wire = json.dumps(request, separators=(",", ":"))
         if len(wire) > 120_000:
             raise ValueError("Request exceeds the guest transport limit")
         raw = self.run("/usr/bin/python3", GUEST + "/relay.py", wire)
+        if raw.strip() == "expired":
+            raise UnsentTimeout()
         if method == "close":
             if raw.strip() != "closed":
                 raise RuntimeError("Guest did not confirm shutdown")
@@ -81,7 +90,13 @@ class Guest:
             reply = json.loads(raw)
             if reply.get("id") != self.serial or "result" not in reply:
                 raise RuntimeError("Unconfirmed MCP reply")
-            return reply["result"]
+            result = reply["result"]
+            if method == "initialize":
+                # A slow handshake shortens the budget instead of extending it.
+                self.clock_offset = reply["_guest_time"] - time.monotonic()
+            elif method == "tools/call":
+                result["_cu_ms"] = reply["_cu_ms"]
+            return result
 
     def install(self, work):
         self.run("mkdir", "-p", GUEST + "/plugin")
@@ -99,15 +114,18 @@ class Guest:
         return {name: version for row in rows if "\t" in row
                 for name, version in [row.split("\t", 1)] if name in packages}
 
-    def connect(self):
+    def connect(self, executables=""):
         self.post("/setup/launch", json={"command": ["/usr/bin/python3", GUEST + "/relay.py",
-                                                      "serve", ",".join(TOOLS)]})
+                                                      "serve", ",".join(TOOLS), executables]})
         for _ in range(50):
             if self.run("find", GUEST, "-name", "cu.sock", "-type", "s").strip():
                 break
             time.sleep(0.1)
         init = self.rpc("initialize", {"clientInfo": {"name": "osworld", "version": "1"},
                                        "protocolVersion": "2025-06-18", "capabilities": {}})
+        caps = init.get("capabilities", {}).get("experimental", {})
+        if not isinstance(caps.get(CALLER_TIMEOUT), dict) or (executables and not isinstance(caps.get("codewhale/input_executables"), dict)):
+            raise RuntimeError("CU did not confirm the requested session controls")
         self.rpc("notifications/initialized")
         tools = [t for t in self.rpc("tools/list")["tools"] if t["name"] in TOOLS]
         if {t["name"] for t in tools} != set(TOOLS):

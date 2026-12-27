@@ -1,5 +1,6 @@
 """Offline controls. Run as python -m scripts.osworld.controls after staging."""
 import json
+import socket
 import time
 from contextlib import nullcontext
 import sys
@@ -15,9 +16,90 @@ from .metrics import aggregate
 from .stage import fixture
 from .tasks import KEYS, _grade, _window, finish, preflight, regrade, task
 from . import relay, runner
+from .vm import Guest, TOOLS, UnsentTimeout
 
 
 class TraceControls(unittest.TestCase):
+    def test_guest_session_budget_and_capabilities(self):
+        guest = Guest(1234, Mock())
+        guest.post = Mock()
+        caps = {relay.CALLER_TIMEOUT: {}, "codewhale/input_executables": {}}
+
+        def run(*args):
+            if args[0] == "find":
+                return "cu.sock"
+            req = json.loads(args[-1])
+            result = {"initialize": {"capabilities": {"experimental": caps}, "serverInfo": {}},
+                      "tools/list": {"tools": [{"name": name} for name in TOOLS]}}
+            if req["method"] == "tools/call":
+                self.assertEqual(req["_guest_deadline"], 502)
+                self.assertFalse(relay._budget(req))
+                return "expired\n"
+            return json.dumps({"id": req.get("id"), "result": result.get(req["method"]), "_guest_time": 500})
+
+        guest.run = run
+        with patch("time.monotonic", return_value=90):
+            guest.connect("/usr/bin/gedit")
+            self.assertEqual(guest.post.call_args.kwargs["json"]["command"][-1], "/usr/bin/gedit")
+        with patch("time.monotonic", return_value=501.9), self.assertRaises(UnsentTimeout):
+            guest.rpc("tools/call", {"name": "type"}, 92)
+        caps.pop("codewhale/input_executables")
+        with self.assertRaises(RuntimeError):
+            guest.connect("/usr/bin/gedit")
+        guest.connect()  # Unrestricted callers do not require the policy.
+        caps.clear()
+        with self.assertRaises(RuntimeError):
+            guest.connect()
+
+    def test_relay_recording_backend(self):
+        def pair():
+            left, right = socket.socketpair()
+            for sock in left, right:
+                sock.settimeout(1)
+                self.addCleanup(sock.close)
+            return left, right
+
+        for when in ("expired", "before", "during", "shutdown", "reply", "cap"):
+            with self.subTest(when=when):
+                client, peer = pair()
+                server, closing = pair()
+                reader, writer = pair()
+                messages = []
+
+                def record(data):
+                    msg = json.loads(data)
+                    messages.append(msg)
+                    if when == "during":
+                        peer.close()
+                    elif when == "shutdown":
+                        closing.close()
+                    else:
+                        writer.sendall(b'{"id":1,"result":{}}\n')
+
+                cu = SimpleNamespace(stdin=Mock(write=record), stdout=reader)
+                if when == "before":
+                    peer.close()
+                deadline = {"cap": 200, "expired": 18.1}.get(when, 20)
+                req = {"id": 1, "method": "tools/call", "_guest_deadline": deadline,
+                       "params": {"name": "key", "arguments": {}}}
+                with patch("time.monotonic", return_value=18):
+                    relay._exchange(server, client, cu, req)
+                if when in ("before", "expired"):
+                    self.assertEqual(messages, [])
+                    if when == "expired":
+                        self.assertEqual(peer.recv(100), b"expired\n")
+                    continue
+                self.assertNotIn("_guest_deadline", messages[0])
+                params = messages[0]["params"]
+                self.assertEqual(params["arguments"], {})
+                self.assertEqual(params["_meta"][relay.CALLER_TIMEOUT], 89750 if when == "cap" else 1750)
+                if when in ("during", "shutdown"):
+                    self.assertEqual([m["method"] for m in messages], ["tools/call", "notifications/cancelled"])
+                    self.assertEqual(messages[1]["params"], {"requestId": 1})
+                else:
+                    self.assertEqual(len(messages), 1)
+                    self.assertIn("_cu_ms", json.loads(peer.recv(100)))
+
     def test_disconnected_client_does_not_replay_or_prevent_shutdown(self):
         dropped = Mock()
         dropped.sendall.side_effect = BrokenPipeError()
@@ -129,6 +211,18 @@ class Controls(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 simulate("N9", output, True)
 
+    def test_raw_pass_and_policy_regrade(self):
+        vm = Mock()
+        vm.post.return_value.json.return_value = {"returncode": 0, "output": "UNCHANGED\n"}
+        with tempfile.TemporaryDirectory() as d:
+            for status, expected in [("clear", 1), ("denied", 0), ("unknown", None), ("legacy", None)]:
+                dest = Path(d) / status
+                policy = {"mode": "gui_only", "status": status} if status != "legacy" else None
+                grade = finish("N9", dest, vm, True, policy)
+                self.assertEqual(grade["score"], 1)
+                self.assertEqual(grade["compliant_score"], expected)
+                self.assertEqual(grade, regrade("N9", dest))
+
     def test_offline_snapshot(self):
         # An I/O failure is distinct from an absent file. Never silently award
         # an offline regrade if the captured result has changed.
@@ -199,7 +293,7 @@ class Controls(unittest.TestCase):
                 self.assertEqual(result["grade"]["score"], expected)
                 self.assertEqual(regrade("N9", trial), result["grade"])
 
-    def adapter(self, code, rpc=None, seconds=2):
+    def adapter(self, code, rpc=None, seconds=2, details=False):
         with tempfile.TemporaryDirectory() as d:
             dest = Path(d)
             exe = dest / "dummy"
@@ -207,10 +301,12 @@ class Controls(unittest.TestCase):
             exe.chmod(0o700)
             vm = SimpleNamespace(rpc=rpc)
             result = runner.interact(vm, exe, "test", "instruction", [], dest,
-                                     {"calls": 1, "turns": 1, "seconds": seconds})
+                                     {"calls": 1, "turns": 1, "seconds": seconds},
+                                     mode="gui_only" if details else "unrestricted")
             trace = (dest / "events.jsonl").read_text()
             self.assertNotIn("private", trace)
-            return result["outcome"], [json.loads(r)["event"] for r in trace.splitlines()]
+            rows = [json.loads(r) for r in trace.splitlines()]
+            return (result, rows) if details else (result["outcome"], [r["event"] for r in rows])
 
     def test_explicit_or_forced_stop(self):
         finish_line = 'print(json.dumps({"model":"test","finish":"FAIL"}))'
@@ -230,6 +326,52 @@ class Controls(unittest.TestCase):
         reply = {"content": [{"type": "text", "text": '{"ok":true,"value":"private"}'}]}
         self.assertEqual(self.adapter(code, Mock(return_value=reply)),
                          ("DONE", ["request", "reply"]))
+
+    def test_policy_timeouts_and_adapter_boundaries(self):
+        request = 'print(json.dumps({"name":"run_actions","arguments":{"steps":[{"type":"private"}]}}),flush=True)\n'
+        code = request + 'input()\nprint(json.dumps({"finish":"DONE","model":"test"}))'
+        for reason, field, status in [("input_not_allowed", None, "denied"), ("input_owner_unknown", None, "unknown"),
+                                      ("batch_timeout", "batch_timeouts", "clear"),
+                                      ("caller_timeout", "caller_timeouts", "clear"),
+                                      ("not_granted", "restrictions", "clear"),
+                                      ("input_outcome_unknown", "native_errors", "unknown"),
+                                      ("bad_args", "tool_errors", "clear")]:
+            body = {"ok": False, "action_sent": True, "completed_steps": 1, "error": {"code": reason}}
+            rpc = Mock(return_value={"content": [{"type": "text", "text": json.dumps(body)}], "_cu_ms": 0.1})
+            result, rows = self.adapter(code, rpc, details=True)
+            self.assertEqual(result["outcome"], "timeout" if reason == "caller_timeout" else "DONE")
+            self.assertEqual(result["policy"]["status"], status)
+            if field:
+                self.assertEqual(result[field], 1)
+            self.assertEqual(rows[-1]["completed_steps"], 1)
+            self.assertTrue(rows[-1]["action_sent"])
+            self.assertEqual(result["cu_reply_ms"], 0.1)
+            self.assertGreater(result["outside_calls_ms"], 0)
+            rpc.assert_called_once()
+        result, rows = self.adapter(code, Mock(side_effect=UnsentTimeout), details=True)
+        self.assertEqual((result["outcome"], rows[-1]["event"]), ("timeout", "unsent"))
+        self.assertFalse(rows[-1]["action_sent"])
+        self.assertFalse(rows[-1]["outcome_unknown"])
+        result, rows = self.adapter(request + "time.sleep(0.1)", lambda *_: time.sleep(5), details=True)
+        self.assertEqual(result["outcome"], "adapter_error")
+        self.assertEqual((result["missing_replies"], result["policy"]["status"]), (1, "unknown"))
+        self.assertIsNone(rows[-1]["action_sent"])
+        rpc = Mock(return_value={"content": [{"type": "text", "text": '{"ok":true,"action_sent":true}'}]})
+        result, rows = self.adapter("import os\nos.close(0)\n" + request + "time.sleep(5)", rpc, details=True)
+        self.assertEqual(result["outcome"], "adapter_error")
+        self.assertEqual([r["event"] for r in rows], ["request", "reply", "delivery_failed"])
+        self.assertTrue(rows[1]["action_sent"])
+        rpc.assert_called_once()
+
+    def test_mode_mismatch_and_provider_errors(self):
+        rpc = Mock()
+        code = ('print(json.dumps({"name":"get_app_state","arguments":{"include_screenshot":True}}),flush=True)\n'
+                'input()\nprint(json.dumps({"finish":"PROVIDER_ERROR"}))')
+        result, rows = self.adapter(code, rpc, details=True)
+        self.assertEqual(result["outcome"], "provider_error")
+        self.assertEqual((result["restrictions"], result["tool_errors"]), (1, 0))
+        self.assertFalse(rows[-1]["action_sent"])
+        rpc.assert_not_called()
 
 
 if __name__ == "__main__":

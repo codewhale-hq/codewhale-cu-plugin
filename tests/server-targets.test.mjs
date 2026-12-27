@@ -339,6 +339,133 @@ test("a click is refused when the control's current place is unknown, whatever w
   assert.equal(calls("left_click").length, before);
 });
 
+test("invalid live rectangles block every pointer route while semantic controls remain usable", async () => {
+  const size = { w: 120, h: 22 }, position = { x: -430, y: 152 };
+  const button = { role: "AXButton", label: "OK", index: 0, path: [0] };
+  const unavailable = { x: -2147483648, y: -2147483648 };
+  const point = { type: "coordinate", x: 20, y: 25, space: "screen" };
+  const methods = ["left_click", "left_click_drag", "scroll", "key"];
+  const counts = () => methods.map(name => calls(name).length);
+  const before = counts();
+  try {
+    setControl({ observation: { elements: [{ ...button, position, size }] } });
+    const target = (await tool("get_app_state")).elements[0].ref;
+    for (const geometry of [{ size }, { position }, { position: unavailable, size },
+      { position: { ...position, y: unavailable.y }, size }, { position, size: { w: 0, h: 22 } },
+      { position, size: { w: 120, h: -1 } }]) {
+      setControl({ found: true, element: { ...button, ...geometry } });
+      for (const [name, args] of [["click", { target }], ["drag", { from_target: point, to: target }],
+        ["drag", { from_target: target, to: point }], ["scroll", { target, direction: "up" }]]) {
+        const result = await tool(name, args);
+        assert.equal(result.error?.code, "element_no_geometry", JSON.stringify(result));
+        assert.equal(result.action_sent, false);
+        assert.equal(result.next_call.tool, "get_app_state");
+      }
+    }
+    const hidden = { ...button, position: unavailable, size };
+    setControl({ found: true, element: hidden, observation: { elements: [hidden] } });
+    const state = await tool("get_app_state", { detail: "full" });
+    assert.equal(state.elements[0].position, null);
+    assert.doesNotMatch((await tool("get_app_state", { format: "markdown" })).tree_markdown, /-2147483648/);
+    const batch = await tool("run_actions", { steps: [{ click: { target } }, { key: { text: "tab" } }] });
+    assert.equal(batch.error.code, "element_no_geometry");
+    assert.equal(batch.completed_steps, 0);
+    assert.equal(batch.attempted_steps, 1);
+    assert.equal((await tool("click", { target: { ...point, x: unavailable.x } })).error.code, "bad_target");
+    assert.equal((await tool("get_value", { target })).ok, true);
+    assert.equal((await tool("perform_action", { target, action: "AXPress" })).ok, true);
+    assert.deepEqual(counts(), before);
+    setControl({ found: true, element: { ...button, position, size } });
+    const click = await tool("click", { target: state.elements[0].ref });
+    assert.deepEqual(click.at, { x: -370, y: 163 });
+    assert.equal(calls("left_click").length, before[0] + 1);
+  } finally { setControl(null); }
+});
+
+test("a guarded edit verifies the live field after finding it without moving focus", async () => {
+  const title = { index: 0, path: [0], label: "Title", role: "entry", focused: true };
+  const other = { ...title, index: 1, path: [1], label: "Author" };
+  const wait_for = { focused: true, query: "Title", timeout_ms: 0 };
+  const step = { wait_for, find: { query: "Title" }, type: { text: "new title" } };
+  const before = calls("type").length;
+  const focus = calls("focus").length;
+  try {
+    for (const elements of [[other], [{ ...title, path: [1] }], [title, other], [title, { ...other, label: "Title" }],
+      [{ ...title, enabled: false }], [{ ...title, role: "push button" }], []]) {
+      setControl({ found: true, element: title, observations: [{ elements: [title] }, { elements }] });
+      const result = await tool("run_actions", { steps: [step] });
+      assert.equal(result.error?.code, "condition_not_met", JSON.stringify(result));
+      assert.equal(result.phase, "wait_for");
+      assert.equal(result.action_sent, false);
+      assert.equal(result.candidates.length, elements.length);
+    }
+    const coordinate = { type: "coordinate", x: 2, y: 8, space: "screen" };
+    const invalid = await tool("run_actions", { steps: [{ wait_for, type: { text: "bad", target: coordinate } }] });
+    assert.equal(invalid.error.code, "bad_args");
+    assert.equal(calls("type").length, before);
+    setControl({ found: true, element: title, observation: { elements: [title] } });
+    const ok = await tool("run_actions", { steps: [step] });
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.equal(calls("type").length, before + 1);
+    assert.deepEqual(calls("type").at(-1).args.target.path, title.path);
+    assert.equal(calls("focus").length, focus);
+  } finally { setControl(null); }
+});
+
+test("a guarded edit keeps the observed window pin and refuses a partial focus read", async () => {
+  const field = { index: 0, path: [0], label: "Title", role: "entry", focused: true };
+  const observe = (x11_window, truncated = false) => setControl({ found: true, element: field,
+    observation: { elements: [field], truncated, auto_bound: { name: "FakeApp", pid: 4242, x11_window } } });
+  const before = calls("type").length;
+  const focus = calls("focus").length;
+  try {
+    observe("0x00000010");
+    const target = (await tool("get_app_state")).elements[0].ref;
+    observe("0x00000012");
+    await tool("get_app_state");
+    const step = { type: { target, text: "new" }, wait_for: { query: "Title", focused: true, timeout_ms: 0 } };
+    observe("0x00000010", true);
+    assert.equal((await tool("run_actions", { steps: [step] })).error.code, "condition_not_met");
+    assert.equal(calls("type").length, before);
+    observe("0x00000010");
+    assert.equal((await tool("run_actions", { steps: [step] })).ok, true);
+    assert.deepEqual(calls("type").at(-1).args.expected, { pid: 4242, x11_window: "0x00000010" });
+    assert.equal(calls("focus").length, focus);
+  } finally { setControl(null); }
+});
+
+test("a guarded multiline edit stops when Return moves to the next cell", async () => {
+  const before = calls("type").length;
+  try {
+    setControl({ observations: [{ active_cell: "B3", elements: [] }, { active_cell: "B4", elements: [] }] });
+    const step = { type: { text: "one\ntwo" }, wait_for: { active_cell: "B3", timeout_ms: 0 } };
+    const result = await tool("run_actions", { steps: [step] });
+    assert.equal(result.error?.code, "condition_not_met", JSON.stringify(result));
+    assert.equal(result.candidates[0].active_cell, "B4");
+    assert.equal(result.action_sent, true);
+    assert.deepEqual(calls("type").slice(before).map(c => c.args.text), ["one"]);
+  } finally { setControl(null); }
+});
+
+test("a stale edit target must still match the actual focused destination after recovery", async () => {
+  const old = { index: 0, path: [0], role: "entry", label: "Subject", focused: true };
+  const current = { ...old, path: [1], label: "SUBJECT" };
+  const before = calls("type").length;
+  try {
+    setControl({ observation: { elements: [old] } });
+    const target = (await tool("get_app_state")).elements[0].ref;
+    // A changed label makes the initial ref stale, but case-insensitive
+    // rediscovery succeeds. The focused field then changes before typing.
+    const moved = { ...current, path: [2], label: "Recipient" };
+    setControl({ found: true, element: current, observations: [{ elements: [current] }, { elements: [moved] }] });
+    const step = { type: { target, text: "private" }, wait_for: { query: "Subject", focused: true, timeout_ms: 0 } };
+    const result = await tool("run_actions", { steps: [step] });
+    assert.equal(result.error?.code, "condition_not_met", JSON.stringify(result));
+    assert.equal(result.candidates[0].label, "Recipient");
+    assert.equal(calls("type").length, before);
+  } finally { setControl(null); }
+});
+
 test("invalid click targets anywhere in a batch stop before an earlier key is sent", async () => {
   const before = calls("key").length;
   for (const target of [
@@ -1037,57 +1164,87 @@ test("list_apps and list_windows query match Windows title and Linux wm_class/pr
   } finally { setBackendState(null); }
 });
 
-test("open_application observe resolves Linux by name only and Windows safely via list_apps", async (t) => {
-  async function spawnPlatformServer(platform) {
-    const pState = fs.mkdtempSync(path.join(os.tmpdir(), `cu-plat-${platform}-state-`));
-    const pRec = fs.mkdtempSync(path.join(os.tmpdir(), `cu-plat-${platform}-rec-`));
-    const pCalls = path.join(pState, "calls.jsonl");
-    const pControl = pCalls + ".control.json";
-    const pBackendState = pCalls + ".state.json";
-    const child = spawn("node", [path.join(ROOT, "mcp", "server.mjs")], {
-      env: {
-        ...process.env,
-        CODEWHALE_CU_APP: "off",
-        CODEWHALE_CU_STATE_DIR: pState,
-        CODEWHALE_CU_RECORDINGS_DIR: pRec,
-        CODEWHALE_CU_TEST_BACKEND: path.join(__dirname, "fixtures", "fake-backend.mjs"),
-        FAKE_BACKEND_PLATFORM: platform,
-        FAKE_BACKEND_CALLS: pCalls,
-        FAKE_BACKEND_CONTROL: pControl,
-        FAKE_BACKEND_STATE: pBackendState,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    child.stdin.write(hostKeysLine());
-    t.after(() => { child.kill("SIGTERM"); fs.rmSync(pState, { recursive: true, force: true }); fs.rmSync(pRec, { recursive: true, force: true }); });
-    let pBuf = "";
-    const pPending = new Map();
-    let pId = 1;
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (d) => {
-      pBuf += d;
-      let i;
-      while ((i = pBuf.indexOf("\n")) !== -1) {
-        const line = pBuf.slice(0, i).trim();
-        pBuf = pBuf.slice(i + 1);
-        if (!line) continue;
-        const msg = JSON.parse(line);
-        if (msg.id && pPending.has(msg.id)) { pPending.get(msg.id)(msg); pPending.delete(msg.id); }
-      }
-    });
-    const call = (name, args) => new Promise((resolve, reject) => {
-      const id = pId++;
-      const timer = setTimeout(() => { pPending.delete(id); reject(new Error(`timeout: ${name}`)); }, 15_000);
-      pPending.set(id, (msg) => { clearTimeout(timer); resolve(JSON.parse(msg.result.content[0].text)); });
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: attestParams("tools/call", { name, arguments: args }) }) + "\n");
-    });
-    const recorded = () => fs.existsSync(pCalls)
-      ? fs.readFileSync(pCalls, "utf8").split("\n").filter(Boolean).map(JSON.parse)
-      : [];
-    return { call, recorded, pControl, pBackendState };
+function spawnPlatformServer(t, platform, lineInput = false) {
+  const pState = fs.mkdtempSync(path.join(os.tmpdir(), `cu-plat-${platform}-state-`));
+  const pRec = fs.mkdtempSync(path.join(os.tmpdir(), `cu-plat-${platform}-rec-`));
+  const pCalls = path.join(pState, "calls.jsonl");
+  const pControl = pCalls + ".control.json";
+  const pBackendState = pCalls + ".state.json";
+  let backend = path.join(__dirname, "fixtures", "fake-backend.mjs");
+  if (lineInput) {
+    const fixture = url.pathToFileURL(backend).href;
+    backend = path.join(pState, "native-lines.mjs");
+    fs.writeFileSync(backend, `import { create as fake } from ${JSON.stringify(fixture)};
+      export const create = options => ({ ...fake(options), lineInput: true });`);
   }
+  const child = spawn("node", [path.join(ROOT, "mcp", "server.mjs")], {
+    env: {
+      ...process.env,
+      CODEWHALE_CU_APP: "off",
+      CODEWHALE_CU_STATE_DIR: pState,
+      CODEWHALE_CU_RECORDINGS_DIR: pRec,
+      CODEWHALE_CU_TEST_BACKEND: backend,
+      FAKE_BACKEND_PLATFORM: platform,
+      FAKE_BACKEND_CALLS: pCalls,
+      FAKE_BACKEND_CONTROL: pControl,
+      FAKE_BACKEND_STATE: pBackendState,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  child.stdin.write(hostKeysLine());
+  t.after(() => { child.kill("SIGTERM"); fs.rmSync(pState, { recursive: true, force: true }); fs.rmSync(pRec, { recursive: true, force: true }); });
+  let pBuf = "";
+  const pPending = new Map();
+  let pId = 1;
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (d) => {
+    pBuf += d;
+    let i;
+    while ((i = pBuf.indexOf("\n")) !== -1) {
+      const line = pBuf.slice(0, i).trim();
+      pBuf = pBuf.slice(i + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pPending.has(msg.id)) { pPending.get(msg.id)(msg); pPending.delete(msg.id); }
+    }
+  });
+  const call = (name, args) => new Promise((resolve, reject) => {
+    const id = pId++;
+    const timer = setTimeout(() => { pPending.delete(id); reject(new Error(`timeout: ${name}`)); }, 15_000);
+    pPending.set(id, (msg) => { clearTimeout(timer); resolve(JSON.parse(msg.result.content[0].text)); });
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: attestParams("tools/call", { name, arguments: args }) }) + "\n");
+  });
+  const recorded = () => fs.existsSync(pCalls)
+    ? fs.readFileSync(pCalls, "utf8").split("\n").filter(Boolean).map(JSON.parse)
+    : [];
+  return { call, recorded, pControl, pBackendState };
+}
 
-  const lin = await spawnPlatformServer("linux");
+test("Windows native line input rechecks guarded fields after Return and keeps unguarded text whole", async t => {
+  const win = spawnPlatformServer(t, "win32", true);
+  await win.call("consent", { action: "allow", name: "FakeApp" });
+  const field = label => ({ elements: [{ role: "Edit", label, focused: true, path: [0] }] });
+  const text = "first\r\nsecond";
+  const step = { type: { text }, wait_for: { focused: true, query: "Subject", timeout_ms: 0 } };
+  const sent = () => win.recorded().filter(c => c.method === "type" || c.method === "key");
+
+  fs.writeFileSync(win.pControl, JSON.stringify({ observations: [field("Subject"), field("Recipient")] }));
+  const stopped = await win.call("run_actions", { steps: [step] });
+  assert.equal(stopped.error?.code, "condition_not_met", JSON.stringify(stopped));
+  assert.equal(stopped.candidates[0].label, "Recipient");
+  assert.equal(stopped.action_sent, true);
+  assert.equal(stopped.steps[0].receipt.typed_parts, 2);
+  assert.deepEqual(sent().map(c => [c.method, c.args.text]), [["type", "first"], ["key", "return"]]);
+
+  fs.writeFileSync(win.pControl, JSON.stringify({ observation: field("Subject") }));
+  assert.equal((await win.call("run_actions", { steps: [step] })).ok, true);
+  assert.deepEqual(sent().slice(2).map(c => c.args.text), ["first", "return", "second"]);
+  assert.equal((await win.call("type", { text, press_enter: true })).ok, true);
+  assert.deepEqual(sent().slice(5), [{ method: "type", args: { text, press_enter: true } }]);
+});
+
+test("open_application observe resolves Linux by name only and Windows safely via list_apps", async (t) => {
+  const lin = spawnPlatformServer(t, "linux");
   await lin.call("initialize", { protocolVersion: "2025-06-18" });
   assert.equal((await lin.call("consent", { action: "allow", bundle_id: "mousepad" })).ok, true);
   assert.equal((await lin.call("consent", { action: "allow", name: "mousepad" })).ok, true);
@@ -1098,7 +1255,7 @@ test("open_application observe resolves Linux by name only and Windows safely vi
   const linObsCall = lin.recorded().filter((c) => c.method === "get_app_state").at(-1);
   assert.deepEqual(linObsCall.args.app_ref, { name: "mousepad" });
 
-  const win = await spawnPlatformServer("win32");
+  const win = spawnPlatformServer(t, "win32");
   await win.call("initialize", { protocolVersion: "2025-06-18" });
   for (const name of ["notepad.exe", "notepad", "Untitled - Notepad"]) {
     assert.equal((await win.call("consent", { action: "allow", name })).ok, true);
