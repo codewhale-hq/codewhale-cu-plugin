@@ -630,9 +630,9 @@ After `batch_timeout`, check `completed_steps`, `action_sent` and
 `outcome_unknown`. Observe the target before continuing. Replaying a
 whole batch can duplicate work.
 
-On Linux, use `get_app_state` with `cell_range:"B1:E30"` to read visible
+On Linux, use `get_app_state` with `cell_range:"C2:E8"` to read visible
 cells in a bounded region. A cell appearing in the grid does not mean it
-has focus. Check `{"expect":{"active_cell":"F3"}}` before editing F3.
+has focus. Check `{"expect":{"active_cell":"C2"}}` before editing C2.
 Use `include_formatting:true` for text attributes where supported. On
 X11, use the numeric `window_id` from `list_windows` with `app_ref.name`
 to observe a particular document. To switch to an existing window, call

@@ -93,7 +93,11 @@ test("Linux-only discovery scopes observations by name and keeps real window con
     assert.deepEqual(Object.keys(scope.app_ref.properties), ["name"]);
     assert.deepEqual(scope.app_ref.required, ["name"]);
     assert.equal(scope.app_ref.additionalProperties, false);
-    assert.doesNotMatch(" ", new RegExp(scope.app_ref.properties.name.pattern));
+    const name = scope.app_ref.properties.name;
+    assert.doesNotMatch(" ", new RegExp(name.pattern));
+    // Clients that use a full-string match must still be able to send complete names.
+    const fullMatch = new RegExp(`^(?:${name.pattern})$`);
+    for (const app of ["soffice", "LibreOffice Writer", "文書"]) assert.match(app, fullMatch);
   }
   assert.deepEqual(batch.observe.oneOf[1].properties.app_ref, state.app_ref);
   assert.deepEqual(props("open_application").observe.oneOf[1].properties.app_ref, state.app_ref);

@@ -2954,7 +2954,7 @@ function validateToolArgs(computer, name, out) {
     throw new ServerError("bad_args", "include_formatting must be boolean");
   }
   if (name === "get_app_state" && out.cell_range !== undefined && !validCellRange(out.cell_range)) {
-    throw new ServerError("bad_args", "cell_range needs a visible A1 range of up to 1024 cells, e.g. B1:E30");
+    throw new ServerError("bad_args", "cell_range needs a visible A1 range of up to 1024 cells, e.g. C2:E8");
   }
   if (name === "open_application" && out.window_id !== undefined &&
       (computerPlatform(computer) !== "linux" || !Number.isSafeInteger(out.window_id) || out.window_id <= 1 || out.activate !== true || !out.name || out.url != null || out.pid != null || out.bundle_id != null)) {

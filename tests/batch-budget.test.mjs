@@ -23,6 +23,21 @@ async function run(args, call) {
   return JSON.parse((await executeBatch({ id: "local" }, args, false, ctx)).content[0].text);
 }
 
+test("opening an app never inherits the previous document's window ID", async () => {
+  for (const window_id of [0, 17]) {
+    const seen = [];
+    const out = await run({ window_id, steps: [
+      { tool: "open_application", arguments: { name: "Editor" } },
+      { tool: "open_application", arguments: { name: "Editor", window_id: 42, activate: true } },
+    ] }, req => {
+      seen.push(req.arguments.window_id);
+      return { ok: true };
+    });
+    assert.equal(out.ok, true);
+    assert.deepEqual(seen, [undefined, 42]);
+  }
+});
+
 test("deadline never dispatches the next key or observation and retains confirmed steps", async t => {
   let clock = 0;
   t.mock.method(Date, "now", () => clock);

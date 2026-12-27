@@ -5,7 +5,7 @@
 - A batch has one time limit for input, waits, checks and the final observation. On timeout, inspect the completed steps and any uncertain input before continuing.
 - Linux accessibility reads can return a visible spreadsheet range, the active cell or selection, text formatting and toggle states. Use an active-cell check before typing a formula. Caret moves, selections and edits report failed verification.
 - On X11, select or activate a specific existing window by ID. Keyboard input checks the foreground window and open menus. Native Unicode typing can use XTest and xmodmap without xdotool.
-- Restricted tool descriptions show available targeting options. Search by `query` still works as an alias for `name`. Repeated key presses fit in a single batch step.
+- Restricted tool descriptions show available targeting options. Use `query` to search text. Existing calls with `name` still work. Repeated key presses fit in a single batch step.
 - The source checkout includes an opt-in runner for 12 OSWorld tasks with offline grading controls. It adds no runtime tools or dependencies.
 
 ## 0.17.9 — candidate

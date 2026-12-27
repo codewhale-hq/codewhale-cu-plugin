@@ -77,7 +77,7 @@ const batchCheck = {
     query: { type: "string", minLength: 1 },
     role: { type: "string", minLength: 1 },
     text: { type: "string", minLength: 1 },
-    active_cell: { type: "string", description: "Require a single focused Calc address, e.g. F3." },
+    active_cell: { type: "string", description: "Require a single focused Calc address, e.g. C2." },
     gone: { type: "boolean" },
     value: { type: "string" },
     value_contains: { type: "string" },
@@ -369,7 +369,7 @@ export const TOOLS = [
       properties: {
         app_ref: appRefSchema,
         window_id: { type: "integer" },
-        cell_range: { type: "string", description: "Visible Calc cells, e.g. B1:E30 (Linux, up to 1024). Omitted cells are unknown." },
+        cell_range: { type: "string", description: "Visible Calc cells, e.g. C2:E8 (Linux, up to 1024). Omitted cells are unknown." },
         include_formatting: { type: "boolean", description: "Include bounded text formatting ranges on Linux." },
         detail: { enum: ["summary", "compact", "full"], default: "summary" },
         format: { enum: ["json", "markdown"], default: "json" },
@@ -1017,7 +1017,9 @@ TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.ite
 
 
 const linuxAppRef = {
-  type: "object", required: ["name"], properties: { name: { type: "string", pattern: "\\S" } }, additionalProperties: false,
+  type: "object", required: ["name"], properties: {
+    name: { type: "string", pattern: "^.*\\S.*$", description: "Full accessibility or application name." },
+  }, additionalProperties: false,
 };
 
 // Discovery is a projection. Keep TOOLS intact for server-side validation and
@@ -1057,7 +1059,7 @@ export function listedTools({ grant, scriptsDisabled, platform, hasRemotes }) {
       if (name === "type") delete properties.delivery;
       if (name === "open_application") delete properties.pid;
     }
-    if (state) state.description += " Use app_ref.name for a specific Linux app. Omit interactive to read static text.";
+    if (state) state.description += " Omit app_ref for the focused app. Otherwise use app_ref.name. Omit interactive to read static text.";
     const key = byName.get("key");
     if (key) key.description = "Press a Linux key or chord such as ctrl+c. Prefer shortcuts when pointer input is unavailable.";
   }
