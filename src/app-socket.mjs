@@ -446,7 +446,10 @@ export function launchApp(reg) {
   const argv = launchArgv(reg);
   if (!argv) return null;
   const [cmd, ...args] = argv;
-  const child = spawn(cmd, args, { detached: true, stdio: "ignore", windowsHide: true });
+  // Windows PowerShell started without a console (what detached means there)
+  // exits 0 without running the script. It gets a hidden console instead, and
+  // the helper it starts with Start-Process outlives this process either way.
+  const child = spawn(cmd, args, { detached: process.platform !== "win32", stdio: "ignore", windowsHide: true });
   child.on("error", () => {});
   child.unref();
   return child.pid ?? null;
