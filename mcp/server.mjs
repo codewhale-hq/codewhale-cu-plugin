@@ -873,13 +873,15 @@ function typingRoute(computer, current, backend) {
 }
 
 async function invokeType(invoke, prepared, { whole = false, keepTarget = false } = {}, beforeEdit) {
-  const lines = prepared.press_enter === true || /[\r\n]/.test(String(prepared.text ?? ""));
-  if (whole) {
-    const typed = await invoke("type", prepared);
-    return lines ? { ...typed, text_verified: typed.verified === true, newlines_as_return: true } : typed;
-  }
   const text = String(prepared.text ?? "");
   const pressEnter = prepared.press_enter === true;
+  const multiline = /[\r\n]/.test(text);
+  // Windows can send a whole block, but only the server can recheck the
+  // guarded destination between Return and the next line.
+  if (whole && !(beforeEdit && multiline)) {
+    const typed = await invoke("type", prepared);
+    return multiline || pressEnter ? { ...typed, text_verified: typed.verified === true, newlines_as_return: true } : typed;
+  }
   const parts = text.split(/\r\n|\n|\r/);
   const rest = { ...prepared };
   delete rest.press_enter;
