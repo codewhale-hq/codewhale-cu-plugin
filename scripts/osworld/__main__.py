@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 
-from .runner import run
+from .runner import GUI_INPUTS, run
 from .stage import REPO, stage
 from .tasks import KEYS, regrade
 
@@ -21,6 +21,8 @@ def main():
         if name == "run":
             cmd.add_argument("--agent", type=Path, required=True)
             cmd.add_argument("--model", required=True)
+            cmd.add_argument("--gui-only", nargs="?", const=GUI_INPUTS, metavar="EXECUTABLES",
+                             help="Restrict input to a colon-separated list of guest GUI executable paths")
     args = parser.parse_args()
     if args.command == "stage":
         stage(args.live)
@@ -30,7 +32,7 @@ def main():
     else:
         if args.directory.resolve().is_relative_to(REPO):
             parser.error("Store private runs outside the checkout")
-        run(args.tasks, args.directory, args.agent, args.model)
+        run(args.tasks, args.directory, args.agent, args.model, args.gui_only)
 
 
 if __name__ == "__main__":

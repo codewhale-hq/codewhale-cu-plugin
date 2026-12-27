@@ -626,20 +626,50 @@ receipts keep working; `tools/list` advertises the merged set only.
 Use `run_actions.timeout_ms` to fit input, checks and observation into one
 budget (default and maximum 60 seconds). A step such as
 `{"key":{"text":"Right","repeat":4}}` avoids four separate requests.
-After `batch_timeout`, check `completed_steps`, `action_sent` and
-`outcome_unknown`. Observe the target before continuing. Replaying a
-whole batch can duplicate work.
+A host with its own deadline can put the remaining positive milliseconds
+in `params._meta["codewhale/timeout_ms"]` on a `tools/call` request.
+Reserve time for the reply. The caller's budget includes time in the queue.
+The shorter limit applies. After `caller_timeout` or `batch_timeout`, check
+`completed_steps`, `action_sent` and `outcome_unknown`. Observe before
+continuing. Replaying a whole batch can duplicate work.
 
-On Linux, use `get_app_state` with `cell_range:"C2:E8"` to read visible
-cells in a bounded region. A cell appearing in the grid does not mean it
-has focus. Check `{"expect":{"active_cell":"C2"}}` before editing C2.
+A delivered key can leave focus somewhere unexpected. Attach the
+condition to the edit itself. For example, the following `run_actions`
+arguments type only when the application reports a unique matching
+focused field. `observe` requests a fresh read in the same call.
+
+```json
+{
+  "steps": [
+    {"wait_for": {"query": "City", "focused": true}, "type": {"text": "Oslo"}}
+  ],
+  "observe": {"query": "City"}
+}
+```
+
+For a named click, `{"tool":"click","args":{"find":{"query":"Apply"}}}`
+and `{"click":{"find":{"query":"Apply"}}}` use the same lookup.
+Resolve conflicting or ambiguous selectors before sending input.
+
+On Linux, `get_app_state` with `cell_range:"C2:E8"` reads visible
+cells in a bounded region. Gate an edit with
+`{"wait_for":{"active_cell":"C2"},"type":{"text":"7"}}`.
+A standalone `expect` only checks the state at that step.
 Use `include_formatting:true` for text attributes where supported. On
-X11, use the numeric `window_id` from `list_windows` with `app_ref.name`
+X11, use the numeric `window_id` from a verified read or `list_windows` with `app_ref.name`
 to observe a particular document. To switch to an existing window, call
 `open_application` with its `name`, `window_id` and `activate:true`.
 
-The source checkout includes an optional OSWorld runner and offline
-controls in `scripts/osworld`. See its README for setup and grading.
+When a verified same-app dialog takes focus, look for `active_modal`.
+The original keyboard target stays pinned. A control without a usable
+rectangle can still support semantic actions.
+
+For restricted Linux sessions running with `CODEWHALE_CU_APP=off`,
+`CODEWHALE_CU_INPUT_EXECUTABLES` accepts colon-separated absolute paths
+to permitted receivers for keyboard, pointer and accessibility input.
+Use it alongside a narrow tool grant. It cannot distinguish controls
+inside the same process or isolate the host. See the [optional OSWorld
+runner](scripts/osworld/README.md) for setup, controls and grading.
 
 ## Requirements
 

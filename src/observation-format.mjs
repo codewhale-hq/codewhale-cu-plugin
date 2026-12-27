@@ -209,9 +209,9 @@ export function readingOrder(elements, rawElements, { sheetsFirst = true } = {})
   const sheets = new Set();
   for (const el of rawElements ?? elements) {
     if (!windowRank.has(el?.windowIndex ?? 0)) windowRank.set(el?.windowIndex ?? 0, windowRank.size);
-    // A Mac sheet blocks its siblings. Show its subtree before a long list
-    // behind it can consume the first page. Leave native paths and refs intact.
-    if (sheetsFirst && el?.role === "AXSheet" && !el.offscreen && Array.isArray(el.path)) {
+    // A sheet or active dialog can block a long list behind it. Keep its
+    // controls on the first page without changing native paths or refs.
+    if (sheetsFirst && (el?.role === "AXSheet" || el?.active_modal === true) && !el.offscreen && Array.isArray(el.path)) {
       sheets.add(pathKey(el.windowIndex, el.path));
     }
   }

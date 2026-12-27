@@ -339,6 +339,133 @@ test("a click is refused when the control's current place is unknown, whatever w
   assert.equal(calls("left_click").length, before);
 });
 
+test("invalid live rectangles block every pointer route while semantic controls remain usable", async () => {
+  const size = { w: 120, h: 22 }, position = { x: -430, y: 152 };
+  const button = { role: "AXButton", label: "OK", index: 0, path: [0] };
+  const unavailable = { x: -2147483648, y: -2147483648 };
+  const point = { type: "coordinate", x: 20, y: 25, space: "screen" };
+  const methods = ["left_click", "left_click_drag", "scroll", "key"];
+  const counts = () => methods.map(name => calls(name).length);
+  const before = counts();
+  try {
+    setControl({ observation: { elements: [{ ...button, position, size }] } });
+    const target = (await tool("get_app_state")).elements[0].ref;
+    for (const geometry of [{ size }, { position }, { position: unavailable, size },
+      { position: { ...position, y: unavailable.y }, size }, { position, size: { w: 0, h: 22 } },
+      { position, size: { w: 120, h: -1 } }]) {
+      setControl({ found: true, element: { ...button, ...geometry } });
+      for (const [name, args] of [["click", { target }], ["drag", { from_target: point, to: target }],
+        ["drag", { from_target: target, to: point }], ["scroll", { target, direction: "up" }]]) {
+        const result = await tool(name, args);
+        assert.equal(result.error?.code, "element_no_geometry", JSON.stringify(result));
+        assert.equal(result.action_sent, false);
+        assert.equal(result.next_call.tool, "get_app_state");
+      }
+    }
+    const hidden = { ...button, position: unavailable, size };
+    setControl({ found: true, element: hidden, observation: { elements: [hidden] } });
+    const state = await tool("get_app_state", { detail: "full" });
+    assert.equal(state.elements[0].position, null);
+    assert.doesNotMatch((await tool("get_app_state", { format: "markdown" })).tree_markdown, /-2147483648/);
+    const batch = await tool("run_actions", { steps: [{ click: { target } }, { key: { text: "tab" } }] });
+    assert.equal(batch.error.code, "element_no_geometry");
+    assert.equal(batch.completed_steps, 0);
+    assert.equal(batch.attempted_steps, 1);
+    assert.equal((await tool("click", { target: { ...point, x: unavailable.x } })).error.code, "bad_target");
+    assert.equal((await tool("get_value", { target })).ok, true);
+    assert.equal((await tool("perform_action", { target, action: "AXPress" })).ok, true);
+    assert.deepEqual(counts(), before);
+    setControl({ found: true, element: { ...button, position, size } });
+    const click = await tool("click", { target: state.elements[0].ref });
+    assert.deepEqual(click.at, { x: -370, y: 163 });
+    assert.equal(calls("left_click").length, before[0] + 1);
+  } finally { setControl(null); }
+});
+
+test("a guarded edit verifies the live field after finding it without moving focus", async () => {
+  const title = { index: 0, path: [0], label: "Title", role: "entry", focused: true };
+  const other = { ...title, index: 1, path: [1], label: "Author" };
+  const wait_for = { focused: true, query: "Title", timeout_ms: 0 };
+  const step = { wait_for, find: { query: "Title" }, type: { text: "new title" } };
+  const before = calls("type").length;
+  const focus = calls("focus").length;
+  try {
+    for (const elements of [[other], [{ ...title, path: [1] }], [title, other], [title, { ...other, label: "Title" }],
+      [{ ...title, enabled: false }], [{ ...title, role: "push button" }], []]) {
+      setControl({ found: true, element: title, observations: [{ elements: [title] }, { elements }] });
+      const result = await tool("run_actions", { steps: [step] });
+      assert.equal(result.error?.code, "condition_not_met", JSON.stringify(result));
+      assert.equal(result.phase, "wait_for");
+      assert.equal(result.action_sent, false);
+      assert.equal(result.candidates.length, elements.length);
+    }
+    const coordinate = { type: "coordinate", x: 2, y: 8, space: "screen" };
+    const invalid = await tool("run_actions", { steps: [{ wait_for, type: { text: "bad", target: coordinate } }] });
+    assert.equal(invalid.error.code, "bad_args");
+    assert.equal(calls("type").length, before);
+    setControl({ found: true, element: title, observation: { elements: [title] } });
+    const ok = await tool("run_actions", { steps: [step] });
+    assert.equal(ok.ok, true, JSON.stringify(ok));
+    assert.equal(calls("type").length, before + 1);
+    assert.deepEqual(calls("type").at(-1).args.target.path, title.path);
+    assert.equal(calls("focus").length, focus);
+  } finally { setControl(null); }
+});
+
+test("a guarded edit keeps the observed window pin and refuses a partial focus read", async () => {
+  const field = { index: 0, path: [0], label: "Title", role: "entry", focused: true };
+  const observe = (x11_window, truncated = false) => setControl({ found: true, element: field,
+    observation: { elements: [field], truncated, auto_bound: { name: "FakeApp", pid: 4242, x11_window } } });
+  const before = calls("type").length;
+  const focus = calls("focus").length;
+  try {
+    observe("0x00000010");
+    const target = (await tool("get_app_state")).elements[0].ref;
+    observe("0x00000012");
+    await tool("get_app_state");
+    const step = { type: { target, text: "new" }, wait_for: { query: "Title", focused: true, timeout_ms: 0 } };
+    observe("0x00000010", true);
+    assert.equal((await tool("run_actions", { steps: [step] })).error.code, "condition_not_met");
+    assert.equal(calls("type").length, before);
+    observe("0x00000010");
+    assert.equal((await tool("run_actions", { steps: [step] })).ok, true);
+    assert.deepEqual(calls("type").at(-1).args.expected, { pid: 4242, x11_window: "0x00000010" });
+    assert.equal(calls("focus").length, focus);
+  } finally { setControl(null); }
+});
+
+test("a guarded multiline edit stops when Return moves to the next cell", async () => {
+  const before = calls("type").length;
+  try {
+    setControl({ observations: [{ active_cell: "B3", elements: [] }, { active_cell: "B4", elements: [] }] });
+    const step = { type: { text: "one\ntwo" }, wait_for: { active_cell: "B3", timeout_ms: 0 } };
+    const result = await tool("run_actions", { steps: [step] });
+    assert.equal(result.error?.code, "condition_not_met", JSON.stringify(result));
+    assert.equal(result.candidates[0].active_cell, "B4");
+    assert.equal(result.action_sent, true);
+    assert.deepEqual(calls("type").slice(before).map(c => c.args.text), ["one"]);
+  } finally { setControl(null); }
+});
+
+test("a stale edit target must still match the actual focused destination after recovery", async () => {
+  const old = { index: 0, path: [0], role: "entry", label: "Subject", focused: true };
+  const current = { ...old, path: [1], label: "SUBJECT" };
+  const before = calls("type").length;
+  try {
+    setControl({ observation: { elements: [old] } });
+    const target = (await tool("get_app_state")).elements[0].ref;
+    // A changed label makes the initial ref stale, but case-insensitive
+    // rediscovery succeeds. The focused field then changes before typing.
+    const moved = { ...current, path: [2], label: "Recipient" };
+    setControl({ found: true, element: current, observations: [{ elements: [current] }, { elements: [moved] }] });
+    const step = { type: { target, text: "private" }, wait_for: { query: "Subject", focused: true, timeout_ms: 0 } };
+    const result = await tool("run_actions", { steps: [step] });
+    assert.equal(result.error?.code, "condition_not_met", JSON.stringify(result));
+    assert.equal(result.candidates[0].label, "Recipient");
+    assert.equal(calls("type").length, before);
+  } finally { setControl(null); }
+});
+
 test("invalid click targets anywhere in a batch stop before an earlier key is sent", async () => {
   const before = calls("key").length;
   for (const target of [

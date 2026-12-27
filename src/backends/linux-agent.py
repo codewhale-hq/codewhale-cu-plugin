@@ -1001,43 +1001,57 @@ class X11Client:
         }
 
 
-def resolve_atspi_app(desktop, app_name, pid=0):
-    if pid:
-        return resolve_atspi_app_pid(desktop, pid)
-    apps = [desktop.getChildAtIndex(i) for i in range(desktop.childCount)]
-    if app_name:
-        target = app_name.casefold()
-        matches = [app for app in apps if app and target == (app.name or "").casefold()]
-        return matches[0] if len(matches) == 1 else None
-    return next((app for app in apps if app and app.childCount), None)
-
-
-def resolve_atspi_app_pid(desktop, pid):
+def resolve_atspi_app(desktop, app_name, pid=0, *, deadline=None):
+    """A known process must never fall back to another app with the same name."""
+    target = (app_name or "").casefold()
     matches = []
+    unreadable = False
     for i in range(desktop.childCount):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         app = desktop.getChildAtIndex(i)
-        try:
-            if app and app.get_process_id() == pid:
+        if app is None:
+            unreadable = True
+            continue
+        if pid:
+            try:
+                if app.get_process_id() == pid:
+                    matches.append(app)
+            except Exception:
+                unreadable = True
+        elif target:
+            if (app.name or "").casefold() == target:
                 matches.append(app)
-        except Exception:
-            pass
+        elif app.childCount:
+            return app
+    if deadline is not None and (len(matches) > 1 or (not matches and unreadable)):
+        raise LookupError("incomplete application identity")
     return matches[0] if len(matches) == 1 else None
+
+
+def window_titles(count, child_at, deadline=None):
+    """Map only unique top-level names. Never narrow on incomplete identity."""
+    titles = {}
+    if count <= 256:
+        for i in range(count):
+            if deadline is not None and time.monotonic() >= deadline:
+                return {}
+            title = child_at(i).name
+            if title:
+                titles[title] = None if title in titles else i
+    return titles
 
 
 def window_path(root, req, path, *, reading=False):
     """Match a pinned X11 title to a unique accessible window. Keep paths app-relative."""
     if "window_title" not in req:
         return path
-    title = req["window_title"]
     try:
-        count = root.childCount
-        if not title or count > 256:
-            return None
-        matches = [i for i in range(count) if root.getChildAtIndex(i).name == title]
-        if len(matches) == 1:
+        index = window_titles(root.childCount, root.getChildAtIndex).get(req["window_title"])
+        if index is not None:
             if reading and not path:
-                return matches
-            if path[:1] == matches:
+                return [index]
+            if path[:1] == [index]:
                 return path
     except Exception:
         pass
@@ -1059,11 +1073,28 @@ def resolve_atspi_path(root, target_path):
     return node
 
 
-def extents(node, coords):
+def usable_extents(rect):
+    # AT-SPI uses INT_MIN for unavailable coordinates, including offscreen
+    # controls that still support semantic actions. Never translate that value.
+    limit = 0x7fffffff
+    if rect is None:
+        return None
+    for pos, size in ((rect.x, rect.width), (rect.y, rect.height)):
+        if not (isinstance(pos, (int, float)) and isinstance(size, (int, float))
+                and -limit <= pos <= limit and 0 < size <= limit and pos + size / 2 <= limit):
+            return None
+    return rect
+
+
+def raw_extents(node, coords):
     try:
         return node.queryComponent().getExtents(getattr(pyatspi, coords))
     except Exception:
         return None
+
+
+def extents(node, coords):
+    return usable_extents(raw_extents(node, coords))
 
 
 def in_popup(node):
@@ -1114,9 +1145,12 @@ def unplaced_surface(app, facts, index):
     return {"name": name, "w": ext.width if ext else None, "h": ext.height if ext else None}
 
 
-def window_position(node, popup):
-    ext = None if popup else extents(node, "WINDOW_COORDS")
-    return {"x": ext.x, "y": ext.y} if ext else None
+def window_position(node, popup, desktop):
+    # A resize between coordinate reads invalidates the pair.
+    ext = None if popup or desktop is None else extents(node, "WINDOW_COORDS")
+    if ext and (ext.width, ext.height) == (desktop.width, desktop.height):
+        return {"x": ext.x, "y": ext.y}
+    return None
 
 
 def named_apps(desktop):
@@ -1328,7 +1362,7 @@ def visible_cells(node, count, query, region=None):
 
     try:
         component = node.queryComponent()
-        bounds = component.getExtents(pyatspi.DESKTOP_COORDS)
+        bounds = usable_extents(component.getExtents(pyatspi.DESKTOP_COORDS))
     except Exception:
         bounds = None
 
@@ -1415,8 +1449,10 @@ def visible_cells(node, count, query, region=None):
     return visible()
 
 
-def child_nodes(node, count):
+def child_nodes(node, count, exclude=None):
     for i in range(count):
+        if i == exclude:
+            continue
         try:
             child = node.getChildAtIndex(i)
         except Exception:
@@ -1473,6 +1509,18 @@ def atspi_walk(req):
     requested_role = (req.get("role") or "").casefold()
     grid_path = None
     selection = {}
+    foreground = req.get("foreground") or {}
+    modal = None
+    if not base_path and facts["pid"] and facts["pid"] == foreground.get("pid"):
+        try:
+            index = window_titles(root.childCount, root.getChildAtIndex, deadline).get(foreground["title"])
+            if index is not None:
+                top = root.getChildAtIndex(index)
+                dialog = foreground.get("dialog") or top.getRoleName() in ("dialog", "alert", "file chooser")
+                if dialog and top.getState().contains(pyatspi.STATE_SHOWING):
+                    modal = index
+        except Exception:
+            pass
 
     # Queue iterators, never entire child lists. Even a failing call to
     # getChildAtIndex must consume a visit and respect the walk deadline.
@@ -1548,7 +1596,7 @@ def atspi_walk(req):
                 skip_passive = True
 
         if publish and not skip_passive:
-            ext = extents(node, "DESKTOP_COORDS")
+            ext = raw_extents(node, "DESKTOP_COORDS")
             collapsed = bool(
                 interactive
                 and detail != "full"
@@ -1558,6 +1606,7 @@ def atspi_walk(req):
                 and (ext.width <= 1 or ext.height <= 1)
             )
             if not collapsed:
+                ext = usable_extents(ext)
                 label = name or fallback_label(node, role)
                 txt = None
                 formatting = {}
@@ -1594,12 +1643,18 @@ def atspi_walk(req):
                     "position": {"x": ext.x, "y": ext.y} if ext else None,
                     "size": {"w": ext.width, "h": ext.height} if ext else None,
                     "actions": acts,
-                    **({"window_position": window_position(node, popup)} if unplaced else {}),
+                    **({"window_position": window_position(node, popup, ext)} if unplaced else {}),
                 })
 
         if region and grid_path is not None:
             continue
         if depth < max_depth and child_count > 0:
+            if node is root and modal is not None and not has_filter:
+                # Complete the dialog before the parent's toolbars or virtual
+                # tables spend the read budget. Retain native paths and refs.
+                queue.append(iter([(top, [modal], 1, popup, None)]))
+                deferred.append(children(child_nodes(node, child_count, modal), npath, depth, popup))
+                continue
             cells = None
             if role == "table" and (child_count > max_visited or region):
                 if not region:
@@ -1639,6 +1694,7 @@ def atspi_walk(req):
         "found": True,
         "name": root.name,
         "tree_pid": facts["pid"],
+        **({"modal_index": modal} if modal is not None else {}),
         "elements": els,
         "truncated": truncated or bool(region and grid_path is None),
         "visited": visited,
@@ -1667,11 +1723,7 @@ def atspi_resolve(req):
         return {"ok": True, "found": True, "element": None, "reason": "element_stale"}
     facts = app_facts(root)
     surface = unplaced_surface(root, facts, target_path[0]) if target_path else None
-    ext = None
-    try:
-        ext = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-    except Exception:
-        pass
+    ext = extents(node, "DESKTOP_COORDS")
     role = node.getRoleName() or ""
     label = (node.name or "").strip() or fallback_label(node, role)
     return {
@@ -1684,45 +1736,71 @@ def atspi_resolve(req):
             "label": label or None,
             "position": {"x": ext.x, "y": ext.y} if ext else None,
             "size": {"w": ext.width, "h": ext.height} if ext else None,
-            **({"window_position": window_position(node, path_in_popup(root, target_path))} if surface else {}),
+            **({"window_position": window_position(node, path_in_popup(root, target_path), ext)} if surface else {}),
         },
     }
 
 
-def inspect_control(req, field, max_depth):
+def foreground_controls(queue, foreground, deadline):
+    """Keep every possible blocker, including unrelated popups and transients."""
+    titles = window_titles(len(queue), lambda i: queue[i][0], deadline)
+    active = titles.get(foreground["title"])
+    if active is None:
+        return queue
+    omit = set()
+    for title in foreground.get("background", ()):
+        index = titles.get(title)
+        if time.monotonic() >= deadline:
+            return queue
+        if index is None or index == active:
+            continue
+        window = queue[index][0]
+        if window.getRoleName() == "frame" and hasattr(pyatspi, "STATE_ACTIVE") and hasattr(pyatspi, "STATE_MODAL"):
+            state = window.getState()
+            if not any(state.contains(flag) for flag in (pyatspi.STATE_ACTIVE, pyatspi.STATE_MODAL, pyatspi.STATE_FOCUSED)):
+                omit.add(index)
+    ordered = collections.deque([queue[active]])
+    ordered.extend(item for i, item in enumerate(queue) if i != active and i not in omit)
+    return ordered
+
+
+def inspect_control(req, field):
     """Only a completed search can establish the absence of a popup or focus."""
     if not HAS_ATSPI:
         return {"ok": False, "code": "no_atspi"}
     deadline = time.monotonic() + 1.2
     seen = 0
 
-    def incomplete():
-        return {"ok": False, "code": "probe_incomplete", "visited": seen}
+    def incomplete(reason):
+        return {"ok": False, "code": "probe_incomplete", "reason": reason, "visited": seen}
 
     try:
         desktop = pyatspi.Registry.getDesktop(0)
         pid = int(req.get("pid") or 0)
-        root = (resolve_atspi_app_pid(desktop, pid) if pid > 0 else None) or resolve_atspi_app(desktop, req.get("app_name") or None)
+        root = resolve_atspi_app(desktop, req.get("app_name") or None, pid, deadline=deadline)
         if time.monotonic() >= deadline:
-            return incomplete()
+            return incomplete("deadline")
         if root is None:
             return {"ok": True, "found": False, field: None}
-        queue = collections.deque([(root, 0, False)])
+        foreground = req.get("foreground") or {}
+        queue = collections.deque([(root, False)])
         while queue:
             if time.monotonic() >= deadline:
-                return incomplete()
-            node, depth, in_menu = queue.popleft()
+                return incomplete("deadline")
+            node, in_menu = queue.popleft()
             count = node.childCount
             # Search the controls around a virtual grid, never its entire body.
             if count > (1000 if field == "popup" else 2000) and node.getRoleName() == "table":
                 continue
             for i in range(count):
-                if seen >= 4096 or time.monotonic() >= deadline:
-                    return incomplete()
+                if seen >= 4096:
+                    return incomplete("node_limit")
+                if time.monotonic() >= deadline:
+                    return incomplete("deadline")
                 seen += 1
                 child = node.getChildAtIndex(i)
                 if child is None:
-                    return incomplete()
+                    return incomplete("missing_child")
                 if field == "popup":
                     # A closed menu can expose hundreds of non-showing entries.
                     # Test these before a second round trip for each role. Avoid
@@ -1743,23 +1821,25 @@ def inspect_control(req, field, max_depth):
                     if field == "control":
                         value["description"] = (getattr(child, "description", None) or "").strip() or None
                     if time.monotonic() >= deadline:
-                        return incomplete()
+                        return incomplete("deadline")
                     return {"ok": True, "found": True, field: value, "visited": seen}
-                if depth < max_depth:
-                    queue.append((child, depth + 1, field == "popup" and role == "menu"))
+                # A depth cutoff can silently miss a deeply nested menu.
+                queue.append((child, field == "popup" and role == "menu"))
+            if node is root and pid and foreground.get("pid") == pid and 1 < len(queue) <= 256:
+                queue = foreground_controls(queue, foreground, deadline)
     except Exception:
-        return incomplete()
+        return incomplete("native_error")
     if time.monotonic() >= deadline:
-        return incomplete()
+        return incomplete("deadline")
     return {"ok": True, "found": True, field: None, "visited": seen}
 
 
 def atspi_popup(req):
-    return inspect_control(req, "popup", 8)
+    return inspect_control(req, "popup")
 
 
 def atspi_focused(req):
-    return inspect_control(req, "control", 12)
+    return inspect_control(req, "control")
 
 
 def atspi_app_pid(req):

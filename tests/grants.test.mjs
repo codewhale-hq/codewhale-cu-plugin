@@ -256,6 +256,35 @@ test("a final observation outside the grant is refused before the first key", as
   assert.equal((await server.tool("run_actions", { steps, observe: false })).action_sent, true);
 });
 
+test("explicit and shorthand selectors emit equivalent input, with one preflight before any action", async t => {
+  const server = await boot(t, "run_actions,get_app_state,click,wait,focus,open_application", { fake: true });
+  const batch = (await server.rpc("tools/list", {})).result.tools.find(tool => tool.name === "run_actions");
+  const fields = batch.inputSchema.properties.steps.items.properties;
+  assert.ok(fields.focus && fields.wait);
+  assert.equal(fields.set_value, undefined);
+  assert.ok((await server.tool("open_application", { name: "FakeApp" })).ok);
+  const find = { query: "OK", role: "AXButton", exact: true };
+  const wait = { wait: { seconds: .01 } };
+  for (const step of [{ click: { find } }, { tool: "click", args: { find } }, { tool: "click", arguments: {}, find }]) {
+    const body = await server.tool("run_actions", { steps: [wait, step] });
+    assert.ok(body.ok, JSON.stringify(body));
+    assert.deepEqual(body.steps.map(step => step.tool), ["wait", "click"]);
+    assert.equal(body.action_sent, true);
+  }
+  const first = { click: { find } };
+  for (const invalid of [
+    { tool: "click", find, arguments: { find } }, { click: { find }, focus: { find } },
+    { tool: "click", args: { find, target: { type: "coordinate", x: 2, y: 3 } } },
+    { focus: { find, computer: "other" } }, { wait: {}, args: {} },
+    { tool: "wait", args: null }, { set_value: { find, value: "draft" } },
+  ]) {
+    const result = await server.tool("run_actions", { steps: [first, invalid] });
+    assert.equal(result.attempted_steps, 0, JSON.stringify(result));
+    assert.equal(result.action_sent, false);
+    assert.equal(result.error.code, invalid.set_value ? "not_granted" : "bad_args");
+  }
+});
+
 test("bad batch advice is limited to rejected plans with no attempted input", async (t) => {
   const server = await boot(t, "run_actions,key,type,click,get_app_state", { fake: true });
   for (const step of [{ tool: "key", type: {} }, { click: {} }, { key: {} }, { type: {} },

@@ -25,6 +25,7 @@ import { effectiveContainerMode, effectiveDemoMode, effectiveReduceMotion, effec
 import { createRecorder, readTrajectory, listTrajectories, resolveTrajectory, isTrajectoryTool, containsObservationPin } from "../src/trajectory.mjs";
 import { formatMarkdownTree, formatMarkdownDiff, innerText, plainAction, readingOrder, roleMatches } from "../src/observation-format.mjs";
 import { executeBatch, observationBudget } from "../src/batch-engine.mjs";
+import { usablePoint, usableRectangle } from "../src/geometry.mjs";
 import { executeRunScript, validateRunScriptArgs, isRunScriptDisabled } from "../src/script-runner.mjs";
 import { TurnTracker, planFastForward, buildFfmpegFastForwardFilter } from "../src/recordings.mjs";
 import { withStepPacing, pacingFromArgs } from "../src/step-pacing.mjs";
@@ -44,6 +45,9 @@ let inFlight = 0; // actions currently dispatching to a backend/executor
 /** request ids cancelled via notifications/cancelled */
 const cancelled = new Set();
 const requests = new Map();
+// Relative caller budgets belong to the transport. They include queueing and
+// validation, and cannot be extended by a tool argument or a nested batch.
+const callerDeadlines = new WeakMap();
 let dispatch = Promise.resolve();
 const recorder = createRecorder();
 let replaying = false;
@@ -402,7 +406,8 @@ function appScriptTargets(args) {
 const remoteScriptRefusal = (computer) => new ServerError("unsupported_on_transport", `app_script runs on the local computer only — the ${computer.transport} transport stays a computer-use channel, never a shell`);
 const mayDeliverInput = (requestName) => requestName === "run_actions" || requestName === "trajectory_replay"
   || LEASE_GATED_TOOLS.has(requestName) || (MERGED_EXPANSION[requestName] ?? []).some((wire) => LEASE_GATED_TOOLS.has(wire));
-const cancelledCode = () => (controlStopped ? "control_stopped" : sessionPaused ? "session_paused" : leasePreempted.has(currentSignal()) ? HUMAN_DRIVING : "cancelled");
+const cancelledCode = () => (controlStopped ? "control_stopped" : sessionPaused ? "session_paused" : leasePreempted.has(currentSignal()) ? HUMAN_DRIVING
+  : currentSignal()?.reason === "caller_timeout" ? "caller_timeout" : "cancelled");
 
 function receipt(computer, extra) {
   return {
@@ -416,6 +421,7 @@ function fail(computer, code, message, extra = {}) {
   const hintSpec = recoveryHint(code, {
     ...extra,
     textOnly: Boolean(GRANT && !GRANT.has("screenshot")),
+    canScroll: !GRANT || GRANT.has("scroll"),
     app_ref: extra.app_ref ?? extra.app ?? (computer ? boundApps.get(computer.id) : null),
   });
   let nextCall = null;
@@ -591,13 +597,14 @@ const REFUSED_BEFORE_LOOKING = new Set(["control_paused", "control_stopped", "ap
  */
 async function normalizeTarget(computer, target, kind, resolve, sink, readOnly) {
   if (target?.type === "coordinate") {
-    if (!Number.isFinite(target.x) || !Number.isFinite(target.y)) throw new ServerError("bad_target", "coordinates need a finite x and y");
+    if (!usablePoint(target)) throw new ServerError("bad_target", "coordinates need a usable x and y");
     if (target.space === "screen") {
       if (target.raster_id !== undefined) throw new ServerError("bad_target", "raster_id pins raster pixels, not absolute screen points");
       return { x: Math.round(target.x), y: Math.round(target.y), strategy: "event", coordinate_space: "screen" };
     }
     if (target.x < 0 || target.y < 0) throw new ServerError("bad_target", "raster coordinates must be non-negative");
     const pt = rasterToPoints(computer.id, target.x, target.y, target.raster_id);
+    if (!usablePoint(pt)) throw new ServerError("bad_target", "This raster point has no usable screen position");
     if (sink) sink.rasterId = pt.rasterId;
     return { x: Math.round(pt.x), y: Math.round(pt.y), strategy: "event", coordinate_space: "raster" };
   }
@@ -642,9 +649,9 @@ async function normalizeTarget(computer, target, kind, resolve, sink, readOnly) 
     const moved = !!fresh && (
       fresh.position?.x !== element.position?.x || fresh.position?.y !== element.position?.y ||
       fresh.size?.w !== element.size?.w || fresh.size?.h !== element.size?.h);
-    const pos = fresh?.position === null ? null : fresh?.position ?? element.position;
-    const sz = fresh?.size === null ? null : fresh?.size ?? element.size;
-    if (!pos || !sz) throw new ServerError("element_no_geometry", `element ${target.index} of ${where} has no known position on screen — use perform_action on it, or a coordinate target from a fresh screenshot`);
+    // Never mix fields from a fresh rectangle with a stale one.
+    const { position: pos, size: sz } = fresh ?? element;
+    if (!usableRectangle(pos, sz)) throw new ServerError("element_no_geometry", `element ${target.index} of ${where} has no usable screen rectangle`, { action_sent: false });
     if (moved && sink) sink.reacquired = true;
     // Keep the element identity as well as geometry: semantic clicks must not
     // substitute whichever element happens to occupy an oversized AX center.
@@ -661,14 +668,17 @@ function bindRaster(computer, shot, sourceFile = shot.file ?? shot.path, { prese
   // silently remap every later coordinate target onto the wrong pixels.
   // Keep the previous raster instead: a coordinate target then resolves
   // against it, or fails no_raster when none exists.
-  if (shot.points == null && shot.origin == null) return null;
+  let origin = shot.points ?? shot.origin;
+  // Full-display snapshots can supply dimensions alone (HarmonyOS).
+  if (origin?.x === undefined && origin?.y === undefined && usableRectangle({ x: 0, y: 0 }, origin)) origin = { x: 0, y: 0 };
+  if (!usablePoint(origin)) return null;
   const raster = {
     raster_id: crypto.randomUUID(),
     route: routeFingerprint(computer),
     file: shot.file ?? shot.path,
     sourceFile,
     scale: shot.scale ?? 1,
-    origin: shot.points ?? shot.origin,
+    origin,
     pixels: shot.pixels ?? null,
     capturedAt: shot.capturedAt ?? new Date().toISOString(),
   };
@@ -862,7 +872,7 @@ function typingRoute(computer, current, backend) {
   return { whole: platform === "win32" && current, keepTarget: platform === "win32" || platform === "linux" };
 }
 
-async function invokeType(invoke, prepared, { whole = false, keepTarget = false } = {}) {
+async function invokeType(invoke, prepared, { whole = false, keepTarget = false } = {}, beforeEdit) {
   const lines = prepared.press_enter === true || /[\r\n]/.test(String(prepared.text ?? ""));
   if (whole) {
     const typed = await invoke("type", prepared);
@@ -898,6 +908,8 @@ async function invokeType(invoke, prepared, { whole = false, keepTarget = false 
         if (moreInput && (editor || key.editor || key.verification_scope === "editor-opened")) {
           throw new ServerError("editor_focus_unconfirmed", "Return changed the active editor. Remaining input was stopped. Observe the new target before continuing.");
         }
+        // Return may have moved to another control in the same window.
+        if (moreInput && beforeEdit) await beforeEdit(prepared);
       }
     }
   } catch (err) {
@@ -914,8 +926,15 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null, roo
   // paths; a compact response must never weaken live target revalidation.
   // Ephemeral polls (wait_for) share the filter math without churning the
   // state cache: only the observation a caller can act on earns a state_id.
-  if ((result.elements ?? []).filter((el) => el.role === "AXCell" && el.focused === true).length > 1) {
-    result = { ...result, elements: result.elements.map((el) => (el.role === "AXCell" && el.focused === true ? { ...el, focused: false } : el)) };
+  if (result.elements) {
+    const focusedCell = el => el.role === "AXCell" && el.focused === true;
+    const ambiguousFocus = result.elements.filter(focusedCell).length > 1;
+    result = { ...result, elements: result.elements.map(el => {
+      if (ambiguousFocus && focusedCell(el)) el = { ...el, focused: false };
+      // Preserve dimensions for the collapsed-control filter and keep the
+      // accessibility path available even when a pointer cannot be aimed.
+      return el.position && !usableRectangle(el.position, el.size) ? { ...el, position: null } : el;
+    }) };
   }
   const effectiveQuery = args.query !== undefined ? args.query : args.name;
   const filtered = filterElements(result.elements, {
@@ -1131,7 +1150,7 @@ function childSignal(parent) {
   if (parent && promptTickets.has(parent)) promptTickets.set(controller.signal, promptTickets.get(parent));
   const abort = () => {
     if (parent && leasePreempted.has(parent)) leasePreempted.add(controller.signal);
-    controller.abort();
+    controller.abort(parent?.reason);
   };
   if (parent?.aborted) abort();
   parent?.addEventListener("abort", abort, { once: true });
@@ -1140,10 +1159,13 @@ function childSignal(parent) {
 
 function batchCtx() {
   return {
+    callerDeadline: callerDeadlines.get(currentSignal()),
+    mayDeliverInput,
     childSignal,
     boundApp: (computerId) => boundApps.get(computerId) ?? null,
     resolveAppIdentity,
     callTool,
+    callGuardedEdit: (request, check) => callTool(request, null, check),
     filterElements,
     appStates,
     parseObserveOption,
@@ -1664,7 +1686,7 @@ function activatedControl(computer, name, args) {
       if (custom && IRREVERSIBLE_LABEL.test(custom)) return { label: custom, last: custom, app: state.app_ref ?? null };
       const label = [element.label, element.title, element.description].find((v) => typeof v === "string" && v.trim())
         ?? (PRESSABLE_ROLE.test(String(element.role ?? "")) ? innerText(state.elements).get(state.elements.indexOf(element)) : null);
-      if (element.role === "Text" && element.position && element.size) {
+      if (element.role === "Text" && usableRectangle(element.position, element.size)) {
         return controlAt({ x: element.position.x + element.size.w / 2, y: element.position.y + element.size.h / 2 }, state);
       }
       if (!label || TEXT_ROLE.test(String(element.role ?? ""))) return null;
@@ -1801,7 +1823,7 @@ function assertNotOwnedElsewhere(id) {
 }
 
 // ---------- tool dispatch ----------
-async function callTool(params, bindWhen = null) {
+async function callTool(params, bindWhen = null, beforeEdit = null) {
   const requested = params.name;
   if (!TOOL_NAMES.has(requested)) {
     return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: { code: "unknown_tool", message: `unknown tool "${requested}"` } }) }], isError: true };
@@ -2266,7 +2288,9 @@ async function callTool(params, bindWhen = null) {
     if (name === "wait_for") {
       return waitFor(computer, args, switched);
     }
-    if ((name === "type" || name === "key") && args.target != null) {
+    // A guarded edit requires the existing selection. Clicking or focusing a
+    // different target first would make the check meaningless.
+    if (!beforeEdit && (name === "type" || name === "key") && args.target != null) {
       if (args.target.type === "coordinate") {
         const clicked = await callTool({ name: "left_click", arguments: { target: args.target, computer: computer.id, _step_pacing: "batched" } });
         const clickBody = JSON.parse(clicked.content[0].text);
@@ -2361,8 +2385,10 @@ async function callTool(params, bindWhen = null) {
       if (!helperOwnsConsent && (computer.transport === "local" || computer.transport === "ssh")) await inputOwnerCheck(computer, name, wireArgs, remoteInputOwner(computer, remoteCall));
       await focusedControlCheck(computer, name, wireArgs, remoteFocusedControl(remoteCall, sink));
       await browserControlCheck(computer, name, wireArgs, remoteBrowserControl(remoteCall, sink));
+      if (beforeEdit) await beforeEdit(wireArgs);
       throwIfAborted();
       await assertCurrentRoute(computer, binding);
+      throwIfAborted();
       // Re-check the kill switch: a stop that arrived while the executor was
       // being resolved still blocks this dispatch.
       if (controlStopped && !READ_ONLY_TOOLS.has(name)) throw new ServerError("control_stopped", "stop_computer_control is active; no further actions are permitted this session");
@@ -2401,7 +2427,7 @@ async function callTool(params, bindWhen = null) {
             pairedShotError = new ServerError("unsupported_on_backend", '"screenshot" is not available on this remote');
           }
         } else {
-          data = name === "type" ? await invokeType(invoke, wireArgs, typingRoute(computer, ex.app?.lineInput === 1)) : await invoke(backendMethod, wireArgs);
+          data = name === "type" ? await invokeType(invoke, wireArgs, typingRoute(computer, ex.app?.lineInput === 1), beforeEdit) : await invoke(backendMethod, wireArgs);
         }
         trackedOk = true;
         trackedResult = data;
@@ -2475,8 +2501,10 @@ async function callTool(params, bindWhen = null) {
       if (typeof backend.focused_control === "function") await focusedControlCheck(computer, name, prepared, () => backend.focused_control());
       else if (prepared.target == null && activationCount(name, prepared)) sink.focusGate = "unavailable";
       if (typeof backend.browser_control === "function") await browserControlCheck(computer, name, prepared, (query) => backend.browser_control(query));
+      if (beforeEdit) await beforeEdit(prepared);
       throwIfAborted();
       await assertCurrentRoute(computer, binding);
+      throwIfAborted();
       if (controlStopped && !READ_ONLY_TOOLS.has(name)) throw new ServerError("control_stopped", "stop_computer_control is active; no further actions are permitted this session");
       if (sessionPaused && !READ_ONLY_TOOLS.has(name)) throw new ServerError("session_paused", "Computer Use is paused from the live viewport. Click Resume in the viewport to continue.");
       assertNoPrompt(name, args);
@@ -2504,7 +2532,7 @@ async function callTool(params, bindWhen = null) {
           }
         } else {
           data = await withStepPacing(pacing, () => (name === "type"
-            ? invokeType((tool, a) => backend[BACKEND_METHOD[tool] ?? tool](a), cleanPrepared, typingRoute(computer, backend.lineInput === true, backend))
+            ? invokeType((tool, a) => backend[BACKEND_METHOD[tool] ?? tool](a), cleanPrepared, typingRoute(computer, backend.lineInput === true, backend), beforeEdit)
             : backend[backendMethod](cleanPrepared)));
         }
         trackedOk = true;
@@ -2910,6 +2938,7 @@ async function callTool(params, bindWhen = null) {
     }
     // Local input may have landed before cancellation or timeout too.
     let outcomeUnknown = !!(err.requestDispatched || err.inputMayHaveBeenSent);
+    if (dispatched && currentSignal()?.aborted && mayDeliverInput(name) && err.requestDispatched !== false && !err.extra?.action_sent) outcomeUnknown = true;
     if (dispatched && !outcomeUnknown) {
       // A transport/backend can fail after delivering input. Reconcile its
       // captured route on failure too, without replacing the original error
@@ -4000,6 +4029,11 @@ const HANDLERS = {
         tools: { listChanged: false },
         resources: { listChanged: false, subscribe: false },
         extensions: { "io.modelcontextprotocol/skills": {} },
+        experimental: {
+          "codewhale/timeout_ms": true,
+          ...(process.platform === "linux" && process.env.CODEWHALE_CU_APP === "off" &&
+            process.env.CODEWHALE_CU_INPUT_EXECUTABLES !== undefined ? { "codewhale/input_executables": true } : {}),
+        },
       },
       instructions: [lead, baseSkill].filter(Boolean).join("\n\n"),
       serverInfo: { name: SERVER_NAME, version: APP_VERSION, ...(health ? { health } : {}), platforms: ["darwin", "win32", "linux", "harmonyos"], transports: ["local", "ssh", "hdc"] },
@@ -4044,15 +4078,24 @@ const HANDLERS = {
     if (pending) return callToolRecorded(params ?? {}, promptRefused(params?.name, pending));
     promptTickets.set(currentSignal(), nativePrompt.ticket);
     const previous = dispatch;
-    let release;
-    dispatch = new Promise((resolve) => { release = resolve; });
+    const signal = currentSignal();
+    let release, started = false;
+    const turn = new Promise((resolve) => { release = resolve; });
+    // A cancelled waiter may return promptly, but never allows the next
+    // request to jump ahead of the operation that still owns the queue.
+    dispatch = previous.then(() => turn);
     try {
-      await previous;
+      const cancelled = new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      await Promise.race([previous, cancelled]);
       throwIfAborted();
+      started = true;
       return await callToolRecorded(params ?? {});
     } catch (err) {
       if (err?.code !== "cancelled") throw err;
-      return { content: [{ type: "text", text: JSON.stringify(fail(null, cancelledCode(), err.message)) }], isError: true };
+      const code = cancelledCode();
+      const message = code === "caller_timeout" ? "The caller's time limit expired." : err.message;
+      const effect = started && mayDeliverInput(params?.name) ? { outcome_unknown: true } : { action_sent: false };
+      return { content: [{ type: "text", text: JSON.stringify(fail(null, code, message, effect)) }], isError: true };
     } finally { release(); }
   },
   "notifications/cancelled"(params) {
@@ -4195,6 +4238,16 @@ async function handleLine(line) {
   // Cancelled before dispatch: per MCP, respond nothing.
   if (id != null && cancelled.has(id)) { cancelled.delete(id); return; }
   const controller = new AbortController();
+  const budget = method === "tools/call" ? params?._meta?.["codewhale/timeout_ms"] : undefined;
+  let timer;
+  if (budget !== undefined && params?.name !== "stop_computer_control") {
+    if (!Number.isInteger(budget) || budget < 1 || budget > 2_147_483_647) {
+      if (id != null) respondError(id, -32602, "codewhale/timeout_ms must be a positive 32-bit integer");
+      return;
+    }
+    callerDeadlines.set(controller.signal, Date.now() + budget);
+    timer = setTimeout(() => controller.abort("caller_timeout"), budget);
+  }
   if (id != null) requests.set(id, { controller, name: method === "tools/call" ? params?.name : null });
   try {
     const result = await withSignal(controller.signal, () => handler(params));
@@ -4206,6 +4259,7 @@ async function handleLine(line) {
   } catch (err) {
     if (id != null && !cancelled.delete(id)) respondError(id, Number.isInteger(err?.rpcCode) ? err.rpcCode : -32603, err?.message ?? String(err));
   } finally {
+    clearTimeout(timer);
     if (id != null) requests.delete(id);
   }
 }

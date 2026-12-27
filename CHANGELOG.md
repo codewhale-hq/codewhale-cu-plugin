@@ -1,5 +1,13 @@
 # Release notes
 
+## 0.17.11 — candidate
+
+- On Linux, short observations surface a verified active dialog and return reusable X11 window IDs. Keyboard input stays pinned to its original target. Incomplete foreground checks report why they stopped and how much they inspected.
+- Use a focused-field or active-cell condition on the same step as an edit to check the live destination before typing. Pointer actions refuse missing or unusable rectangles while semantic actions remain available.
+- Batch steps share one parser for explicit tools, shorthand and named targets. Use `observe` to read the result in the same call. No new public tools.
+- Hosts can send a remaining time budget in MCP request metadata. Queued and in-progress calls distinguish caller expiry from the batch time limit.
+- The opt-in Linux evaluation runner can restrict input by the receiving executable. Its reports separate raw scores, interaction policy and uncertain delivery.
+
 ## 0.17.10 — candidate
 
 - A batch has one time limit for input, waits, checks and the final observation. On timeout, inspect the completed steps and any uncertain input before continuing.

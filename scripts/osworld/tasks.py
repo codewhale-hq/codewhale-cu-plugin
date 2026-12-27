@@ -214,7 +214,7 @@ def _read(result, dest):
     return values[0] if len(values) == 1 else values
 
 
-def _grade(key, result, declared):
+def _grade(key, result, declared, policy=None):
     ev = task(key)["evaluator"]
     infeasible = ev["func"] == "infeasible"
     checks = []
@@ -239,7 +239,12 @@ def _grade(key, result, declared):
             for rule in options["rules"]:
                 subscore = evaluate(name, result, reference, {**options, "rules": [rule]})
                 checks.append({"rule": rule["type"], "score": subscore, "passed": subscore == 1})
+    policy = policy or {"mode": "unknown", "status": "unaudited"}
+    compliant = None
+    if policy["mode"] == "gui_only":
+        compliant = {"clear": score, "denied": 0.0}.get(policy["status"])
     return {"task": key, "id": task(key)["id"], "revision": PINS["osworld"],
+            "policy": policy, "compliant_score": compliant,
             "score": score, "passed": score == 1.0, "checks": checks,
             "declared_infeasible": declared, "conjunction": ev.get("conj", "and")}
 
@@ -258,10 +263,10 @@ def regrade(key, dest):
     saved = json.loads(snapshot.read_text())
     if saved["id"] != task(key)["id"]:
         raise ValueError("Captured task mismatch")
-    return _grade(key, _read(saved["result"], dest / "outputs"), saved["declared_infeasible"])
+    return _grade(key, _read(saved["result"], dest / "outputs"), saved["declared_infeasible"], saved.get("policy"))
 
 
-def finish(key, dest, vm, declared_infeasible=False):
+def finish(key, dest, vm, declared_infeasible=False, policy=None):
     """Execute postconfig exactly once, retain a private snapshot, then grade offline."""
     dest = Path(dest)
     outputs = dest / "outputs"
@@ -289,6 +294,7 @@ def finish(key, dest, vm, declared_infeasible=False):
         result = {"output": None}
     else:
         result = _capture(vm, specs[0], outputs)
-    state = {"id": task(key)["id"], "declared_infeasible": declared_infeasible, "result": result}
+    state = {"id": task(key)["id"], "declared_infeasible": declared_infeasible,
+             "result": result, "policy": policy}
     (dest / "final-state.json").write_text(json.dumps(state, indent=2))
     return regrade(key, dest)
