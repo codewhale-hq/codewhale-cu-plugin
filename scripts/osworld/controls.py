@@ -23,7 +23,7 @@ class TraceControls(unittest.TestCase):
     def test_guest_session_budget_and_capabilities(self):
         guest = Guest(1234, Mock())
         guest.post = Mock()
-        caps = {relay.CALLER_TIMEOUT: True, "codewhale/input_executables": True}
+        caps = {relay.CALLER_TIMEOUT: {}, "codewhale/input_executables": {}}
 
         def run(*args):
             if args[0] == "find":

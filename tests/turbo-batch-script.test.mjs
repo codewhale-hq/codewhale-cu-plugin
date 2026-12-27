@@ -208,7 +208,11 @@ test("a caller budget includes queueing, without letting a successor overtake an
 test("the shorter caller or batch deadline preserves acknowledgements and skips subsequent work", async t => {
   const { rpc } = startMcpServer(t);
   const init = await rpc("initialize", { capabilities: {} });
-  assert.equal(init.result.capabilities.experimental["codewhale/timeout_ms"], true);
+  // Strict MCP clients require an object for each experimental capability.
+  assert.deepEqual(init.result.capabilities.experimental["codewhale/timeout_ms"], {});
+  for (const value of Object.values(init.result.capabilities.experimental)) {
+    assert.ok(value && typeof value === "object" && !Array.isArray(value));
+  }
   const run = (caller, batch) => rpc("tools/call", {
     name: "run_actions", _meta: { "codewhale/timeout_ms": caller },
     arguments: { timeout_ms: batch, steps: [.01, 4, .01].map(seconds => ({ tool: "wait", args: { seconds } })) },

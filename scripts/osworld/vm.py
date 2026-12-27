@@ -124,7 +124,7 @@ class Guest:
         init = self.rpc("initialize", {"clientInfo": {"name": "osworld", "version": "1"},
                                        "protocolVersion": "2025-06-18", "capabilities": {}})
         caps = init.get("capabilities", {}).get("experimental", {})
-        if caps.get(CALLER_TIMEOUT) is not True or (executables and caps.get("codewhale/input_executables") is not True):
+        if not isinstance(caps.get(CALLER_TIMEOUT), dict) or (executables and not isinstance(caps.get("codewhale/input_executables"), dict)):
             raise RuntimeError("CU did not confirm the requested session controls")
         self.rpc("notifications/initialized")
         tools = [t for t in self.rpc("tools/list")["tools"] if t["name"] in TOOLS]

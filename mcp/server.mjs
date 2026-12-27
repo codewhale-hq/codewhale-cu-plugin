@@ -4030,9 +4030,9 @@ const HANDLERS = {
         resources: { listChanged: false, subscribe: false },
         extensions: { "io.modelcontextprotocol/skills": {} },
         experimental: {
-          "codewhale/timeout_ms": true,
+          "codewhale/timeout_ms": {},
           ...(process.platform === "linux" && process.env.CODEWHALE_CU_APP === "off" &&
-            process.env.CODEWHALE_CU_INPUT_EXECUTABLES !== undefined ? { "codewhale/input_executables": true } : {}),
+            process.env.CODEWHALE_CU_INPUT_EXECUTABLES !== undefined ? { "codewhale/input_executables": {} } : {}),
         },
       },
       instructions: [lead, baseSkill].filter(Boolean).join("\n\n"),
