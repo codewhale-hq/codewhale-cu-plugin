@@ -111,8 +111,8 @@ test("without a window manager the owner is unknown and input fails closed", asy
 test("keyboard input is refused while an open menu item is showing", async (t) => {
   x11Env(t);
   const desk = fakeDesktop({
-    onCommand: (cmd, args) => (cmd === "python3" && args[1].includes("STATE_SHOWING") && args[1].includes("popup"))
-      ? { code: 0, stdout: '{"found": true, "popup": {"role": "menu item", "label": "Save As..."}, "visited": 9}\n', stderr: "", timedOut: false, signal: null }
+    onCommand: (cmd, args) => (cmd === "python3" && args[2] === "atspi_popup")
+      ? { code: 0, stdout: '{"ok": true, "found": true, "popup": {"role": "menu item", "label": "Save As..."}, "visited": 9}\n', stderr: "", timedOut: false, signal: null }
       : null,
   });
   const backend = create({ exec: { run: desk.run, have } });
@@ -135,7 +135,7 @@ test("focus reports whether the focused element's window is active; it never act
   x11Env(t);
   const desk = fakeDesktop({
     active: "0x800003",
-    onCommand: (cmd, args) => (cmd === "python3" && args[1].includes("target_path") && args[1].includes("grabFocus"))
+    onCommand: (cmd, args) => (cmd === "python3" && args[2] === "atspi_action" && JSON.parse(args[3]).op === "focus")
       ? { code: 0, stdout: '{"ok": true}\n', stderr: "", timedOut: false, signal: null }
       : null,
   });
@@ -152,10 +152,10 @@ test("get_value and select_text pass their arguments to AT-SPI and return what i
   const seen = [];
   const desk = fakeDesktop({
     onCommand: (cmd, args) => {
-      if (cmd !== "python3" || !args[1].includes("target_path")) return null;
-      seen.push(args);
-      // The select script also calls getText, so match on the call only it makes.
-      if (args[1].includes("setSelection") || args[1].includes("setCaretOffset")) return { code: 0, stdout: '{"ok": true, "selected": {"start": 1, "end": 3}, "text": "el"}\n', stderr: "", timedOut: false, signal: null };
+      if (cmd !== "python3" || args[2] !== "atspi_action") return null;
+      const request = JSON.parse(args[3]);
+      seen.push(request);
+      if (request.op === "select_text") return { code: 0, stdout: '{"ok": true, "selected": {"start": 1, "end": 3}, "text": "el"}\n', stderr: "", timedOut: false, signal: null };
       return { code: 0, stdout: '{"ok": true, "kind": "text", "value": "hello", "characters": 5, "truncated": false}\n', stderr: "", timedOut: false, signal: null };
     },
   });
@@ -166,14 +166,14 @@ test("get_value and select_text pass their arguments to AT-SPI and return what i
   const selected = await backend.select_text({ target, text_range: [1, 2] });
   assert.deepEqual(selected.selected, { start: 1, end: 3 });
   // The range reaches the generated Python as JSON, never spliced into the script.
-  assert.equal(seen.at(-1)[4], "[1,2]");
+  assert.deepEqual(seen.at(-1).range, [1, 2]);
   await assert.rejects(backend.select_text({ target, text_range: [-1, 2] }), (err) => err.code === "bad_args");
 });
 
 test("get_value reports a missing value interface as no_value", async (t) => {
   x11Env(t);
   const desk = fakeDesktop({
-    onCommand: (cmd, args) => (cmd === "python3" && args[1].includes("target_path"))
+    onCommand: (cmd, args) => (cmd === "python3" && args[2] === "atspi_action")
       ? { code: 0, stdout: '{"ok": false, "code": "no_value_interface"}\n', stderr: "", timedOut: false, signal: null }
       : null,
   });
@@ -389,7 +389,7 @@ function swayEnv(t, tree = SWAY_TREE) {
   const ok = (v) => ({ code: 0, stdout: JSON.stringify(v), stderr: "", timedOut: false, signal: null });
   return fakeDesktop({ onCommand: (cmd, args) => {
     if (cmd === "hyprctl") return { code: 1, stdout: "", stderr: "", timedOut: false, signal: null };
-    if (cmd === "python3") return ok({ found: false, popup: null });
+    if (cmd === "python3") return ok({ ok: true, found: false, popup: null });
     if (cmd !== "swaymsg") return null;
     if (args.includes("get_tree")) return ok(typeof tree === "function" ? tree() : tree);
     if (args.includes("get_outputs")) return ok([{ name: "DP-1", active: true, rect: { x: 0, y: 0, width: 1280, height: 800 } }, { name: "DP-2", active: true, rect: { x: 1280, y: 0, width: 1280, height: 800 } }]);
@@ -435,7 +435,7 @@ test("sway refuses a point where XWayland windows of two apps overlap, whatever 
 test("sway owners, captures and listings know an app by its accessibility name", async (t) => {
   let apps = [{ name: "org.gnome.TextEditor", pid: 10165 }];
   const desk = swayEnv(t);
-  const run = async (cmd, args, opts) => cmd === "python3" && args[1]?.includes("print(json.dumps({\"apps\"")
+  const run = async (cmd, args, opts) => cmd === "python3" && args[2] === "atspi_apps"
     ? { code: apps ? 0 : 1, stdout: apps ? JSON.stringify({ apps }) : "", stderr: "" } : desk.run(cmd, args, opts);
   const backend = create({ exec: { run, have } });
   for (const query of [{ kind: "keyboard" }, { kind: "pointer", point: { x: 20, y: 700 } }]) {

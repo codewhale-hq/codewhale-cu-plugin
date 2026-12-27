@@ -6,7 +6,7 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import url from "node:url";
 import { exec } from "./remote-runtime.mjs";
-import { withSignal, throwIfAborted } from "./exec.mjs";
+import { withSignal, throwIfAborted, inputReceipt } from "./exec.mjs";
 import { checkAppScript } from "./app-script-policy.mjs";
 import { launchRefusal } from "./launch-policy.mjs";
 import * as consent from "./consent.mjs";
@@ -484,7 +484,8 @@ function hasMalformedOrUnsupportedSelector(tool, args) {
     if (WINDOW_INDEX_TOOLS.has(tool) && windowIndex !== undefined && windowIndex !== 0) return true;
   }
   if (platform === "linux" && SELECTOR_TOOLS.has(tool)) {
-    if (windowId !== undefined) return true;
+    if (windowId !== undefined && ((!WINDOW_INDEX_TOOLS.has(tool) && tool !== "get_app_state") ||
+        !appRef?.name || !Number.isSafeInteger(windowId) || windowId <= 1)) return true;
     if (WINDOW_INDEX_TOOLS.has(tool) && windowIndex !== undefined && windowIndex !== 0) return true;
     if (appRef !== undefined && (Object.keys(appRef).some((k) => k !== "name") || typeof appRef.name !== "string" || !appRef.name.trim())) return true;
   }
@@ -1175,6 +1176,9 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       const instance = await backend(computerId, sessionId, persistentInputOwner);
       throwIfAborted();
       let rawArgs = req.args ?? {};
+      if (tool === "open_application" && rawArgs.window_id !== undefined && (instance.platform ?? process.platform) !== "linux") {
+        throw Object.assign(new Error("Window activation by ID requires Linux X11."), { code: "unsupported_selector" });
+      }
       if (tool === "get_app_state" && rawArgs.app_ref === undefined && rawArgs.window_id === undefined && instance.focused_app_ref) {
         const ref = await instance.focused_app_ref();
         if (ref) rawArgs = { ...rawArgs, app_ref: ref };
@@ -1394,7 +1398,7 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
       return { ok: true, platform: process.platform, tool, data };
     }));
   } catch (err) {
-    return { ok: false, platform: process.platform, tool, error: { code: err?.code ?? "tool_error", message: String(err?.message ?? err), ...(err?.inputMayHaveBeenSent || err?.requestDispatched ? { request_dispatched: true } : {}) } };
+    return { ok: false, platform: process.platform, tool, error: { code: err?.code ?? "tool_error", message: String(err?.message ?? err), ...inputReceipt(err?.extra), ...(err?.inputMayHaveBeenSent || err?.requestDispatched ? { request_dispatched: true } : {}) } };
   } finally {
     signal?.removeEventListener("abort", abort);
     session.requests.delete(controller);

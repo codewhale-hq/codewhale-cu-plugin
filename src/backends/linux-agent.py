@@ -7,6 +7,8 @@ import math
 import operator
 import os
 import random
+import re
+import select
 import struct
 import sys
 import time
@@ -18,6 +20,12 @@ try:
 except Exception:
     pyatspi = None
     HAS_ATSPI = False
+
+
+def input_pipe():
+    pipe = select.poll()
+    pipe.register(sys.stdin, select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0))
+    return pipe
 
 
 class XWindowAttributes(ctypes.Structure):
@@ -414,11 +422,11 @@ class X11Client:
         ry = ctypes.c_int(0)
         child = ctypes.c_ulong(0)
         _x_err_flag[0] = 0
-        self.xlib.XTranslateCoordinates(
+        translated = self.xlib.XTranslateCoordinates(
             self.display, wid, self.root, 0, 0,
             ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child),
         )
-        if _x_err_flag[0]:
+        if not translated or _x_err_flag[0]:
             return None
         return {
             "x": int(rx.value),
@@ -726,17 +734,29 @@ class X11Client:
         shift_sym = self.xlib.XStringToKeysym(b"Shift_L")
         self.shift_kc = int(self.xlib.XKeysymToKeycode(self.display, shift_sym)) if shift_sym else 0
 
-    def _key_window_active(self, expected):
-        # Check after pacing, immediately before XTest. The backend also
-        # verifies the PID via XRes for clients without _NET_WM_PID.
+    def check_pin(self, expected):
+        """Re-read only the managed, viewable window receiving this input."""
+        lost = {"ok": False, "code": "window_not_active"}
+        if not self.ready() or not expected.get("pid"):
+            return lost
         active, fmt = self._get_prop(self.root, "_NET_ACTIVE_WINDOW", 4)
         if fmt != 32 or not active or norm_win_id(active[0]) != expected["x11_window"]:
-            return False
-        pid, fmt = self._get_prop(active[0], "_NET_WM_PID", 4)
-        if fmt == 32 and pid and pid[0] and pid[0] != expected["pid"]:
-            return False
-        geom = self._window_geometry(active[0])
-        return bool(geom and geom["viewable"])
+            return lost
+        wid = active[0]
+        stack, fmt = self._get_prop(self.root, "_NET_CLIENT_LIST_STACKING")
+        if fmt != 32 or not stack or wid not in stack:
+            return lost
+        geom = self._window_geometry(wid)
+        if not geom or not geom["viewable"] or geom["w"] <= 0 or geom["h"] <= 0:
+            return lost
+        pid, fmt = self._get_prop(wid, "_NET_WM_PID", 4)
+        if fmt == 0 or (fmt == 32 and not (pid and pid[0])):
+            # The JS backend resolves clients without _NET_WM_PID via XRes.
+            if not expected.get("xres_verified"):
+                return {"ok": False, "code": "need_xres"}
+        elif fmt != 32 or pid[0] != expected["pid"]:
+            return lost
+        return {"ok": True}
 
     def send_key(self, text, repeat=1, delay_ms=25, down_only=False, up_only=False, expected=None):
         if not self.ready() or not self.xtst:
@@ -765,6 +785,8 @@ class X11Client:
                     return {"ok": False, "fallback": True}
                 keycodes.append(kc)
         if down_only:
+            if expected and not self.check_pin(expected)["ok"]:
+                return {"ok": False, "code": "window_not_active"}
             for kc in keycodes:
                 self.xtst.XTestFakeKeyEvent(self.display, kc, 1, 0)
             self.xlib.XSync(self.display, 0)
@@ -775,10 +797,13 @@ class X11Client:
             self.xlib.XSync(self.display, 0)
             return {"ok": True}
         n = max(1, min(100, int(repeat)))
+        pipe = input_pipe()
         for i in range(n):
             if i > 0 and delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
-            if expected and not self._key_window_active(expected):
+            if pipe.poll(0):
+                return {"ok": False, "code": "cancelled", "completed_repeats": i}
+            if expected and not self.check_pin(expected)["ok"]:
                 return {"ok": False, "code": "window_not_active", "completed_repeats": i}
             for kc in keycodes:
                 self.xtst.XTestFakeKeyEvent(self.display, kc, 1, 0)
@@ -788,40 +813,42 @@ class X11Client:
             self.xlib.XSync(self.display, 0)
         return {"ok": True}
 
-    def type_ascii(self, text, delay_ms=2, demo_mode=False):
-        if not self.ready() or not self.xtst:
+    def ascii_key(self, char):
+        sym = self.xlib.XStringToKeysym(ASCII_KEYSYMS.get(char, char).encode("ascii"))
+        entry = self.keymap.get(int(sym))
+        return entry if entry and (not entry[1] or self.shift_kc) else None
+
+    def tap_character(self, kc, need_shift, demo_mode=False):
+        send = self.xtst.XTestFakeKeyEvent
+        if need_shift and not send(self.display, self.shift_kc, 1, 0):
+            raise RuntimeError("x11_input_failed")
+        pressed = send(self.display, kc, 1, 0)
+        if demo_mode:
+            self.xlib.XFlush(self.display)
+            time.sleep(random.uniform(0.008, 0.018))
+        released = send(self.display, kc, 0, 0)
+        shifted = not need_shift or send(self.display, self.shift_kc, 0, 0)
+        self.xlib.XFlush(self.display)
+        if not (pressed and released and shifted):
+            raise RuntimeError("x11_input_failed")
+
+    def type_ascii(self, text, delay_ms=2, demo_mode=False, expected=None):
+        if not self.ready() or not self.xtst or not text.isascii():
             return {"ok": False, "fallback": True}
         self._ensure_keymap()
-        plan = []
-        for ch in str(text):
-            code = ord(ch)
-            if code > 127:
-                return {"ok": False, "fallback": True}
-            sym_name = ASCII_KEYSYMS.get(ch, ch)
-            sym = self.xlib.XStringToKeysym(sym_name.encode("ascii"))
-            if not sym:
-                return {"ok": False, "fallback": True}
-            entry = self.keymap.get(int(sym))
-            if not entry:
-                return {"ok": False, "fallback": True}
-            kc, need_shift = entry
-            if need_shift and not self.shift_kc:
-                return {"ok": False, "fallback": True}
-            plan.append((ch, kc, need_shift))
-        for ch, kc, need_shift in plan:
-            if need_shift:
-                self.xtst.XTestFakeKeyEvent(self.display, self.shift_kc, 1, 0)
-            self.xtst.XTestFakeKeyEvent(self.display, kc, 1, 0)
-            if demo_mode:
-                self.xlib.XFlush(self.display)
-                time.sleep(random.uniform(0.008, 0.018))
-            self.xtst.XTestFakeKeyEvent(self.display, kc, 0, 0)
-            if need_shift:
-                self.xtst.XTestFakeKeyEvent(self.display, self.shift_kc, 0, 0)
-            self.xlib.XFlush(self.display)
+        plan = [self.ascii_key(ch) for ch in text]
+        if not all(plan):
+            return {"ok": False, "fallback": True}
+        pipe = input_pipe()
+        for i, (kc, need_shift) in enumerate(plan):
+            if pipe.poll(0):
+                return {"ok": False, "code": "cancelled", "action_sent": i > 0}
+            if expected and not self.check_pin(expected)["ok"]:
+                return {"ok": False, "code": "window_not_active", "action_sent": i > 0}
+            self.tap_character(kc, need_shift, demo_mode)
             if demo_mode:
                 gap = random.uniform(0.024, 0.056)
-                if ch in " .,!?;:\n":
+                if text[i] in " .,!?;:\n":
                     gap += random.uniform(0.025, 0.065)
                 time.sleep(gap)
             elif delay_ms > 0:
@@ -992,6 +1019,26 @@ def resolve_atspi_app_pid(desktop, pid):
     return matches[0] if len(matches) == 1 else None
 
 
+def window_path(root, req, path, *, reading=False):
+    """Match a pinned X11 title to a unique accessible window. Keep paths app-relative."""
+    if "window_title" not in req:
+        return path
+    title = req["window_title"]
+    try:
+        count = root.childCount
+        if not title or count > 256:
+            return None
+        matches = [i for i in range(count) if root.getChildAtIndex(i).name == title]
+        if len(matches) == 1:
+            if reading and not path:
+                return matches
+            if path[:1] == matches:
+                return path
+    except Exception:
+        pass
+    return None
+
+
 def resolve_atspi_path(root, target_path):
     node = root
     for k in target_path:
@@ -1127,12 +1174,153 @@ def fallback_label(node, role):
     return None
 
 
-def visible_cells(node, count, query):
+def control_states(state, role):
+    """Only report negatives when the state is applicable and supported."""
+    flags = {}
+
+    def has(field):
+        key = getattr(pyatspi, "STATE_" + field, None)
+        return bool(state.contains(key)) if key is not None and state is not None else None
+
+    if role in ("check box", "check menu item", "radio button", "radio menu item", "toggle button", "switch") or has("CHECKABLE"):
+        checked = "mixed" if has("INDETERMINATE") else has("CHECKED")
+        if checked is not None:
+            flags["checked"] = checked
+    for flag, applies in (("selected", "SELECTABLE"), ("expanded", "EXPANDABLE")):
+        value = has(flag.upper())
+        if value or (value is False and has(applies)):
+            flags[flag] = value
+    return flags
+
+
+def text_attributes(text, limit, deadline):
+    """Bound both the number of AT-SPI requests and the returned text offsets."""
+    runs = []
+    offset = 0
+    try:
+        total = text.characterCount
+        while offset < min(limit, total) and len(runs) < 32 and time.monotonic() < deadline:
+            attrs, start, end = text.getAttributeRun(offset, True)
+            if not (0 <= start <= offset < end):
+                break
+            run = {"start": offset, "end": min(end, limit, total)}
+            for item in attrs:
+                key, _, value = item.partition(":")
+                if key in ("style", "size", "weight", "underline", "rise", "text-position"):
+                    run[key] = value[:48]
+            runs.append(run)
+            offset = run["end"]
+        return {"text_runs": runs, "text_runs_truncated": offset < total}
+    except Exception:
+        return {"text_runs": runs or None, "text_runs_truncated": bool(runs)}
+
+
+def cell_address(value):
+    address = re.fullmatch(r"([A-Z]{1,4})([1-9][0-9]{0,7})", (value or "").strip().upper())
+    if address:
+        col = 0
+        for letter in address[1]:
+            col = col * 26 + ord(letter) - ord("A") + 1
+        return int(address[2]) - 1, col - 1
+    return None
+
+
+def cell_region(value):
+    parts = value.split(":")
+    if len(parts) in (1, 2):
+        first, last = cell_address(parts[0]), cell_address(parts[-1])
+        if first and last:
+            (top, left), (bottom, right) = first, last
+            if (top <= bottom < 1048576 and left <= right < 16384
+                    and (bottom - top + 1) * (right - left + 1) <= 1024):
+                return first, last
+    return None
+
+
+def sheet_selection(root, path, node, deadline):
+    """Read only the focused table. A visible cell need not be selected."""
+    unknown = {"active_cell": None}
+    multiple = False
+    try:
+        selection = node.querySelection()
+        count = selection.nSelectedChildren
+        multiple = count > 1
+        if count == 1:
+            child = selection.getSelectedChild(0)
+            if child is not None and child.parent == node and child.getRoleName() == "table cell" and cell_address(child.name):
+                return {"active_cell": child.name.upper()}
+    except Exception:
+        pass
+    # Calc can expose no selected child even with a focused sheet. Read
+    # the Name Box in this frame only. Never trust arbitrary text fields or
+    # the formula input, which can contain an address as ordinary text.
+    if not path:
+        return unknown
+    try:
+        pending = collections.deque([(root.getChildAtIndex(path[0]), False)])
+        left = 160
+        while pending and time.monotonic() < deadline:
+            item, in_box = pending.popleft()
+            role = item.getRoleName()
+            if in_box and role in ("text", "entry"):
+                if item.getState().contains(pyatspi.STATE_FOCUSED):
+                    return unknown
+                text = item.queryText()
+                if text.characterCount > 32:
+                    return unknown
+                value = text.getText(0, text.characterCount).strip().upper()
+                if not multiple and cell_address(value):
+                    return {"active_cell": value}
+                parts = value.split(":")
+                if len(parts) == 2 and all(map(cell_address, parts)):
+                    return {"active_cell": None, "selection_range": value}
+                return unknown
+            if role == "tool bar" and item.name in ("Formula Tool Bar", "Formula Bar"):
+                # The first panel is the Name Box. A later panel is the
+                # formula input and must never substitute for a missing box.
+                box = item.getChildAtIndex(0)
+                if box.getRoleName() not in ("panel", "combo box"):
+                    return unknown
+                pending.clear()
+                pending.append((box, True))
+                continue
+            if role not in ("frame", "panel", "filler", "root pane", "combo box"):
+                continue
+            for i in range(min(item.childCount, left)):
+                if time.monotonic() >= deadline:
+                    return unknown
+                left -= 1
+                pending.append((item.getChildAtIndex(i), in_box))
+    except Exception:
+        pass
+    return unknown
+
+
+def visible_cells(node, count, query, region=None):
     """Read the viewport of a virtual table in narrow strips, keeping native indices."""
     table = node.queryTable()
     cols = table.nColumns
     if cols <= 0:
         raise ValueError("table has no column stride")
+
+    def cell(index):
+        try:
+            child = node.getChildAtIndex(index)
+            state = child.getState()
+            if state.contains(pyatspi.STATE_SHOWING):
+                # Some toolkits return the merged origin for all covered cells.
+                if region and cell_address(child.name) != divmod(index, cols):
+                    return None, index, None
+                return child, index, state
+        except Exception:
+            pass
+        return None, index, None
+
+    if region:
+        (top, left), (bottom, right) = region
+        return (cell(row * cols + col) if col < cols and row * cols + col < count else (None, -1, None)
+                for row in range(top, bottom + 1) for col in range(left, right + 1))
+
     try:
         component = node.queryComponent()
         bounds = component.getExtents(pyatspi.DESKTOP_COORDS)
@@ -1180,25 +1368,8 @@ def visible_cells(node, count, query):
 
     # An explicit address may be far down the viewport. Probe it first, but
     # only publish it if the native cell reports that it is actually showing.
-    import re
-    address = re.fullmatch(r"([A-Z]{1,4})([1-9][0-9]{0,7})", (query or "").strip().upper())
-    preferred = None
-    if address:
-        col = 0
-        for letter in address[1]:
-            col = col * 26 + ord(letter) - ord("A") + 1
-        if col <= cols:
-            preferred = (int(address[2]) - 1) * cols + col - 1
-
-    def cell(index):
-        try:
-            child = node.getChildAtIndex(index)
-            state = child.getState()
-            if state.contains(pyatspi.STATE_SHOWING):
-                return child, index, state
-        except Exception:
-            pass
-        return None, index, None
+    address = cell_address(query)
+    preferred = address[0] * cols + address[1] if address and address[1] < cols else None
 
     def visible():
         first_row, first_col = divmod(origin, cols)
@@ -1258,6 +1429,9 @@ def atspi_walk(req):
         return {"ok": True, "found": False}
     root_path = req.get("root_path")
     base_path = [int(k) for k in root_path] if isinstance(root_path, list) and root_path else []
+    base_path = window_path(root, req, base_path, reading=True)
+    if base_path is None:
+        return {"ok": False, "code": "element_stale"}
     start = resolve_atspi_path(root, base_path) if base_path else root
     if start is None:
         return {"ok": False, "code": "element_stale"}
@@ -1265,7 +1439,10 @@ def atspi_walk(req):
     detail = req.get("detail") or "summary"
     interactive = bool(req.get("interactive"))
     include_hidden = bool(req.get("include_hidden"))
-    has_filter = bool(req.get("query") or req.get("role"))
+    region = cell_region(req["cell_range"]) if isinstance(req.get("cell_range"), str) else None
+    if "cell_range" in req and not region:
+        return {"ok": False, "code": "bad_args"}
+    has_filter = bool(req.get("query") or req.get("role") or region)
     if detail == "full":
         max_el, max_visited, max_depth, timeout_s = 1500, 3000, 36, 3.0
     elif has_filter:
@@ -1289,6 +1466,8 @@ def atspi_walk(req):
     surfaces = {}
     facts = app_facts(root)
     requested_role = (req.get("role") or "").casefold()
+    grid_path = None
+    selection = {}
 
     # Queue iterators, never entire child lists. Even a failing call to
     # getChildAtIndex must consume a visit and respect the walk deadline.
@@ -1326,12 +1505,16 @@ def atspi_walk(req):
             role = node.getRoleName() or ""
         except Exception:
             role = ""
+        if region and grid_path is None and role in ("menu bar", "menu", "tool bar", "status bar"):
+            continue
+        publish = not region or (grid_path is not None and role == "table cell")
         try:
-            name = (node.name or "").strip()
+            name = (node.name or "").strip() if publish else ""
         except Exception:
             name = ""
         focused = False
         enabled = True
+        states = {}
         try:
             st = state if state is not None else node.getState()
             if has_focused_const:
@@ -1341,6 +1524,8 @@ def atspi_walk(req):
                     (has_enabled_const and st.contains(pyatspi.STATE_ENABLED))
                     or (has_sensitive_const and st.contains(pyatspi.STATE_SENSITIVE))
                 )
+            if publish:
+                states = control_states(st, role)
         except Exception:
             pass
         try:
@@ -1357,12 +1542,8 @@ def atspi_walk(req):
             if not desc:
                 skip_passive = True
 
-        if not skip_passive:
-            ext = None
-            try:
-                ext = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-            except Exception:
-                pass
+        if publish and not skip_passive:
+            ext = extents(node, "DESKTOP_COORDS")
             collapsed = bool(
                 interactive
                 and detail != "full"
@@ -1374,11 +1555,19 @@ def atspi_walk(req):
             if not collapsed:
                 label = name or fallback_label(node, role)
                 txt = None
+                formatting = {}
                 try:
                     q = node.queryText()
-                    n = min(160, q.characterCount)
+                    total = q.characterCount
+                    n = min(160, total)
                     if n > 0:
                         txt = q.getText(0, n)
+                        if req.get("include_formatting") and (not requested_role or requested_role in role.casefold()):
+                            formatting = text_attributes(q, n, deadline)
+                        if total > n:
+                            formatting["value_truncated"] = True
+                    elif region and n == 0:
+                        txt = ""
                 except Exception:
                     pass
                 acts = []
@@ -1395,20 +1584,36 @@ def atspi_walk(req):
                     "value": txt,
                     "focused": focused,
                     "enabled": enabled,
+                    **states,
+                    **formatting,
                     "position": {"x": ext.x, "y": ext.y} if ext else None,
                     "size": {"w": ext.width, "h": ext.height} if ext else None,
                     "actions": acts,
                     **({"window_position": window_position(node, popup)} if unplaced else {}),
                 })
 
+        if region and grid_path is not None:
+            continue
         if depth < max_depth and child_count > 0:
             cells = None
-            if role == "table" and child_count > max_visited:
-                truncated = True
+            if role == "table" and (child_count > max_visited or region):
+                if not region:
+                    truncated = True
                 try:
-                    cells = visible_cells(node, child_count, req.get("query"))
+                    cells = visible_cells(node, child_count, req.get("query"), region)
                 except Exception:
-                    pass
+                    if region:
+                        continue
+                if cells is not None:
+                    selection.setdefault("active_cell", None)
+                    if focused:
+                        selection = sheet_selection(root, npath, node, deadline)
+                    if region:
+                        # The range is the only requested subtree. Avoid reading
+                        # metadata for unrelated controls and off-range cells.
+                        queue.clear()
+                        deferred.clear()
+                        grid_path = npath
             descend = children(cells if cells is not None else child_nodes(node, child_count), npath, depth, popup)
             # Some applications expose thousands of menu items even when
             # their menus are closed. Read the document body first.
@@ -1430,8 +1635,9 @@ def atspi_walk(req):
         "name": root.name,
         "tree_pid": facts["pid"],
         "elements": els,
-        "truncated": truncated,
+        "truncated": truncated or bool(region and grid_path is None),
         "visited": visited,
+        **selection,
     }
     if base_path:
         out["root_path"] = base_path
@@ -1448,7 +1654,9 @@ def atspi_resolve(req):
     root = resolve_atspi_app(desktop, req.get("app_name") or None, req.get("pid") or 0)
     if root is None:
         return {"ok": True, "found": False, "element": None, "reason": "app_not_found"}
-    target_path = req.get("path") or []
+    target_path = window_path(root, req, req.get("path") or [])
+    if target_path is None:
+        return {"ok": True, "found": True, "element": None, "reason": "element_stale"}
     node = resolve_atspi_path(root, target_path)
     if node is None:
         return {"ok": True, "found": True, "element": None, "reason": "element_stale"}
@@ -1476,95 +1684,77 @@ def atspi_resolve(req):
     }
 
 
-def atspi_popup(req):
+def inspect_control(req, field, max_depth):
+    """Only a completed search can establish the absence of a popup or focus."""
     if not HAS_ATSPI:
         return {"ok": False, "code": "no_atspi"}
-    desktop = pyatspi.Registry.getDesktop(0)
-    pid = int(req.get("pid") or 0)
-    root = (resolve_atspi_app_pid(desktop, pid) if pid > 0 else None) or resolve_atspi_app(desktop, req.get("app_name") or None)
-    if root is None:
-        return {"ok": True, "found": False, "popup": None}
-    popup = None
-    seen = 0
     deadline = time.monotonic() + 1.2
-    queue = collections.deque([(root, 0)])
-    while queue and popup is None and seen < 1000:
-        if (seen & 15) == 0 and time.monotonic() >= deadline:
-            break
-        node, depth = queue.popleft()
-        if depth > 8:
-            continue
-        try:
+    seen = 0
+
+    def incomplete():
+        return {"ok": False, "code": "probe_incomplete", "visited": seen}
+
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+        pid = int(req.get("pid") or 0)
+        root = (resolve_atspi_app_pid(desktop, pid) if pid > 0 else None) or resolve_atspi_app(desktop, req.get("app_name") or None)
+        if time.monotonic() >= deadline:
+            return incomplete()
+        if root is None:
+            return {"ok": True, "found": False, field: None}
+        queue = collections.deque([(root, 0, False)])
+        while queue:
+            if time.monotonic() >= deadline:
+                return incomplete()
+            node, depth, in_menu = queue.popleft()
             count = node.childCount
-        except Exception:
-            continue
-        # A virtual grid may expose a billion children. Never enumerate them here.
-        if count > 1000 and node.getRoleName() == "table":
-            continue
-        for i in range(min(count, 1000 - seen)):
-            try:
+            # Search the controls around a virtual grid, never its entire body.
+            if count > (1000 if field == "popup" else 2000) and node.getRoleName() == "table":
+                continue
+            for i in range(count):
+                if seen >= 4096 or time.monotonic() >= deadline:
+                    return incomplete()
+                seen += 1
                 child = node.getChildAtIndex(i)
-            except Exception:
-                continue
-            if child is None:
-                continue
-            seen += 1
-            role = child.getRoleName() or ""
-            if role in ("menu item", "popup menu"):
-                try:
-                    showing = child.getState().contains(pyatspi.STATE_SHOWING)
-                except Exception:
-                    showing = False
-                if showing:
-                    popup = {"role": role, "label": (child.name or "").strip() or None}
-                    break
-            queue.append((child, depth + 1))
-    return {"ok": True, "found": True, "popup": popup, "visited": seen}
+                if child is None:
+                    return incomplete()
+                if field == "popup":
+                    # A closed menu can expose hundreds of non-showing entries.
+                    # Test these before a second round trip for each role. Avoid
+                    # pruning unrelated panels where toolkit states can differ.
+                    if in_menu and not child.getState().contains(pyatspi.STATE_SHOWING):
+                        continue
+                    role = child.getRoleName()
+                    if not in_menu and role in ("menu", "menu item", "popup menu") and not child.getState().contains(pyatspi.STATE_SHOWING):
+                        continue
+                    match = role in ("menu item", "popup menu")
+                else:
+                    state = child.getState()
+                    if not state.contains(pyatspi.STATE_SHOWING):
+                        continue
+                    match = state.contains(pyatspi.STATE_FOCUSED)
+                if match:
+                    value = {"role": child.getRoleName() or "", "label": (child.name or "").strip() or None}
+                    if field == "control":
+                        value["description"] = (getattr(child, "description", None) or "").strip() or None
+                    if time.monotonic() >= deadline:
+                        return incomplete()
+                    return {"ok": True, "found": True, field: value, "visited": seen}
+                if depth < max_depth:
+                    queue.append((child, depth + 1, field == "popup" and role == "menu"))
+    except Exception:
+        return incomplete()
+    if time.monotonic() >= deadline:
+        return incomplete()
+    return {"ok": True, "found": True, field: None, "visited": seen}
+
+
+def atspi_popup(req):
+    return inspect_control(req, "popup", 8)
 
 
 def atspi_focused(req):
-    if not HAS_ATSPI:
-        return {"ok": False, "code": "no_atspi"}
-    desktop = pyatspi.Registry.getDesktop(0)
-    pid = int(req.get("pid") or 0)
-    root = (resolve_atspi_app_pid(desktop, pid) if pid > 0 else None) or resolve_atspi_app(desktop, req.get("app_name") or None)
-    if root is None:
-        return {"ok": True, "found": False, "control": None}
-    control = None
-    seen = 0
-    deadline = time.monotonic() + 1.2
-    queue = collections.deque([(root, 0)])
-    while queue and control is None and seen < 2000:
-        if (seen & 15) == 0 and time.monotonic() >= deadline:
-            break
-        node, depth = queue.popleft()
-        if depth > 12:
-            continue
-        try:
-            count = node.childCount
-        except Exception:
-            continue
-        # A virtual grid may expose a billion children. Never enumerate them here.
-        if count > 2000 and node.getRoleName() == "table":
-            continue
-        for i in range(min(count, 2000 - seen)):
-            try:
-                child = node.getChildAtIndex(i)
-                state = child.getState()
-            except Exception:
-                continue
-            seen += 1
-            if not state.contains(pyatspi.STATE_SHOWING):
-                continue
-            if state.contains(pyatspi.STATE_FOCUSED):
-                control = {
-                    "role": child.getRoleName() or "",
-                    "label": (child.name or "").strip() or None,
-                    "description": (getattr(child, "description", None) or "").strip() or None,
-                }
-                break
-            queue.append((child, depth + 1))
-    return {"ok": True, "found": True, "control": control, "visited": seen}
+    return inspect_control(req, "control", 12)
 
 
 def atspi_app_pid(req):
@@ -1586,10 +1776,12 @@ def atspi_action(req):
     root = resolve_atspi_app(desktop, req.get("app_name") or None, req.get("pid") or 0)
     if root is None:
         return {"ok": False, "code": "app_not_found"}
-    found = resolve_atspi_path(root, req.get("path") or [])
+    path = window_path(root, req, req.get("path") or [])
+    found = resolve_atspi_path(root, path) if path is not None else None
     if found is None:
         return {"ok": False, "code": "element_stale"}
     op = req.get("op")
+    dispatched = False
     try:
         if op == "set_value":
             extra = str(req.get("value", ""))
@@ -1603,28 +1795,32 @@ def atspi_action(req):
             if editor is not None:
                 if not state.contains(pyatspi.STATE_EDITABLE):
                     raise RuntimeError("element_read_only")
+                dispatched = True
                 if not editor.setTextContents(extra):
-                    raise RuntimeError("value_rejected")
+                    return {"ok": False, "code": "value_rejected"}
                 text = found.queryText()
                 after = text.getText(0, text.characterCount)
                 if after != extra:
-                    raise RuntimeError("value_verification_failed")
+                    return {"ok": False, "code": "value_verification_failed", "sent": True}
             else:
                 desired = float(extra)
                 if not math.isfinite(desired):
                     raise RuntimeError("invalid_value")
                 numeric = found.queryValue()
+                dispatched = True
                 numeric.currentValue = desired
                 after = numeric.currentValue
                 if after != desired:
-                    raise RuntimeError("value_verification_failed")
+                    return {"ok": False, "code": "value_verification_failed", "sent": True}
             return {"ok": True, "after": after}
 
         if op == "focus":
             if not found.getState().contains(pyatspi.STATE_FOCUSABLE):
                 raise RuntimeError("element_not_focusable")
-            if not found.queryComponent().grabFocus():
-                raise RuntimeError("focus_refused")
+            component = found.queryComponent()
+            dispatched = True
+            if not component.grabFocus():
+                return {"ok": False, "code": "focus_refused"}
             return {"ok": True}
 
         if op == "get_value":
@@ -1637,6 +1833,7 @@ def atspi_action(req):
                     "value": text.getText(0, min(total, 4000)),
                     "characters": total,
                     "truncated": total > 4000,
+                    **(text_attributes(text, 4000, time.monotonic() + 1) if req.get("include_formatting") else {}),
                 }
             except Exception:
                 try:
@@ -1649,21 +1846,27 @@ def atspi_action(req):
             text = found.queryText()
             total = text.characterCount
             rng = req.get("range")
-            if rng is None:
-                if not text.setCaretOffset(total):
-                    raise RuntimeError("caret_rejected")
-                return {"ok": True, "caret": total, "characters": total}
-            start, length = int(rng[0]), int(rng[1])
-            if start + length > total:
+            start, length = (int(rng[0]), int(rng[1])) if rng is not None else (total, 0)
+            if min(start, length) < 0 or start + length > total:
                 raise RuntimeError("range_out_of_bounds")
-            if text.getNSelections() == 0:
-                selected = text.addSelection(start, start + length)
-            else:
-                selected = text.setSelection(0, start, start + length)
+            if not length:
+                dispatched = True
+                if not text.setCaretOffset(start):
+                    return {"ok": False, "code": "caret_rejected"}
+                if text.caretOffset != start or text.getNSelections() != 0:
+                    return {"ok": False, "code": "caret_verification_failed", "sent": True}
+                return {"ok": True, "caret": start, "characters": total}
+            count = text.getNSelections()
+            if count > 1:
+                return {"ok": False, "code": "multiple_selections"}
+            dispatched = True
+            selected = text.setSelection(0, start, start + length) if count else text.addSelection(start, start + length)
             if not selected:
-                raise RuntimeError("selection_rejected")
+                return {"ok": False, "code": "selection_rejected"}
             begin, end = text.getSelection(0)
-            return {"ok": True, "selected": {"start": begin, "end": end}, "text": text.getText(begin, end)[:500]}
+            if (begin, end) != (start, start + length) or text.getNSelections() != 1:
+                return {"ok": False, "code": "selection_verification_failed", "sent": True}
+            return {"ok": True, "selected": {"start": begin, "end": end}, "text": text.getText(begin, min(end, begin + 500))}
 
         if op == "perform_action":
             a = found.queryAction()
@@ -1674,16 +1877,22 @@ def atspi_action(req):
                 match = next((n for n in names if n.lower() in ("click", "press", "activate")), None)
             if match is None:
                 return {"ok": False, "code": "action_not_found: " + ",".join(names)}
-            a.doAction(names.index(match))
+            dispatched = True
+            result = a.doAction(names.index(match))
+            if result is False:
+                return {"ok": False, "code": "action_refused", "sent": False}
+            if result is not True:
+                return {"ok": False, "code": "action_unconfirmed", "outcome_unknown": True}
             return {"ok": True, "sent": True}
 
         return {"ok": False, "code": f"unknown_op:{op}"}
     except Exception as e:
-        return {"ok": False, "code": str(e)}
+        return {"ok": False, "code": str(e), **({"outcome_unknown": True} if dispatched else {})}
 
 
 def main():
     x11 = X11Client()
+    unicode_helper = os.path.join(os.path.dirname(__file__), "x11-unicode.py")
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -1701,9 +1910,13 @@ def main():
                 reply = {
                     "ok": True,
                     "x11": x11.ready(),
+                    "x11_pin": True,
+                    "x11_unicode": os.path.isfile(unicode_helper),
                     "xtest": bool(x11.ready() and x11.xtst is not None),
                     "pyatspi": HAS_ATSPI,
                 }
+            elif cmd == "x11_pin":
+                reply = x11.check_pin(req["expected"])
             elif cmd == "x11_snapshot":
                 reply = x11.snapshot()
             elif cmd == "x11_pointer_move":
@@ -1741,7 +1954,12 @@ def main():
                     req.get("text", ""),
                     delay_ms=req.get("delay_ms", 2),
                     demo_mode=bool(req.get("demo_mode")),
+                    expected=req.get("expected"),
                 )
+            elif cmd == "x11_type_unicode":
+                import runpy
+                reply = runpy.run_path(unicode_helper)["type_unicode"](req, x11)
+                x11.keymap = None
             elif cmd == "x11_activate_window":
                 reply = x11.activate_window(req.get("window_id"))
             elif cmd == "x11_close_window":

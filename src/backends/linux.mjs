@@ -63,7 +63,7 @@ function appName(ref) {
   return ref.name;
 }
 
-/** Linux selects windows by exact app name (app_ref.name); numeric window ids are not exposed. */
+/** Screenshots and list_windows take an app selector, never a window index. */
 function rejectWindowSelectors(args) {
   if (Object.hasOwn(args, "window_id")) throw Object.assign(new ExecError("Linux window selection is by app_ref.name only; window_id is unavailable"), { code: "unsupported_selector" });
 }
@@ -78,10 +78,6 @@ function wmInstance(wmClass) {
 /** Exact, case-insensitive app-name match used everywhere a name is compared. */
 function sameName(a, b) {
   return typeof a === "string" && typeof b === "string" && a.trim().length > 0 && a.trim().replace(/\.app$/i, "").toLowerCase() === b.trim().replace(/\.app$/i, "").toLowerCase();
-}
-
-function assertAppRootWindow(index, windowId) {
-  if (windowId !== undefined || (index !== undefined && index !== 0)) throw Object.assign(new ExecError("Linux accessibility paths start at the app root; window selectors are unavailable"), { code: "unsupported_selector" });
 }
 
 function outputPath(file) {
@@ -166,7 +162,9 @@ export function create({ exec } = {}) {
         const hasAtspiBus = pong.atspi_ready === true || (pong.pyatspi === true && atspiBusReady === true);
         agentCaps = {
           x11: pong.x11 === true,
+          pin: pong.x11 === true && pong.x11_pin === true,
           xtest: pong.xtest === true,
+          unicode: pong.xtest === true && pong.x11_unicode === true,
           pyatspi: hasAtspiBus,
           atspi_ready: hasAtspiBus,
         };
@@ -185,12 +183,14 @@ export function create({ exec } = {}) {
     const link = await ensureAgent();
     if (!link?.alive) return null;
     const res = await link.request(cmd, body, timeoutMs, { signal: currentSignal() });
-    throwIfAborted();
-    if (res === null) {
-      try { link.close(); } catch {}
-      agentLink = null;
-      agentCaps = { x11: false, xtest: false, pyatspi: false, atspi_ready: false };
+    // Closing the input pipe stops further repeats/characters and restores the Unicode keymap.
+    const input = cmd === "x11_key" || cmd === "x11_type_ascii" || cmd === "x11_type_unicode";
+    const cancelled = currentSignal()?.aborted;
+    if (agentLink === link && (res === null || (input && cancelled))) closeAgent();
+    if (cancelled && input && res?.request_dispatched !== false) {
+      throw Object.assign(new ExecError("Input cancelled after dispatch"), { code: "cancelled", requestDispatched: true });
     }
+    throwIfAborted();
     return res;
   }
 
@@ -244,13 +244,23 @@ export function create({ exec } = {}) {
     if (!heldKeys.has(key)) return;
     const viaAgent = heldKeys.get(key) === "agent";
     await withSignal(null, async () => {
-      if (viaAgent && agentLink?.alive) {
-        const r = await agentLink.request("x11_key", { text: key, up_only: true }, 2_000);
+      if (viaAgent) {
+        const link = await ensureAgent();
+        const r = await link?.request("x11_key", { text: key, up_only: true }, 2_000);
         if (r?.ok) return;
       }
       await xdotool(["keyup", key], { timeoutMs: 2_000 });
     });
     heldKeys.delete(key);
+  }
+
+  async function releaseAfterError(key, err) {
+    try { await releaseKey(key); } catch (cleanup) {
+      // Keep dispatch status if a replacement input owner is unavailable.
+      if (err.requestDispatched) cleanup.requestDispatched = true;
+      throw cleanup;
+    }
+    throw err;
   }
 
   async function releaseInput() {
@@ -520,6 +530,26 @@ export function create({ exec } = {}) {
     throw ownerUnknown("The focused window has no unique accessibility identity. Pass app_ref.name from list_apps.");
   }
 
+  // Use the actual XID, never the current stacking index. AT-SPI paths use
+  // the app root, so the native frame title and owner must also be unique.
+  async function selectedWindow(windowId, name, expected = null, requireActive = false) {
+    if (!Number.isSafeInteger(windowId) || windowId <= 1 || !name) {
+      throw Object.assign(new ExecError("Use app_ref.name and the numeric X11 window_id from list_windows"), { code: "unsupported_selector" });
+    }
+    await probeSession();
+    if (session !== "x11") throw Object.assign(new ExecError("This window selector requires X11"), { code: "unsupported_selector" });
+    const { windows, win: front } = await activeX11Window();
+    const win = windows?.find(w => w.id === normWindowId(windowId));
+    if (!win?.viewable || !win.frame || !win.title || !(win.pid > 0) || !await ownerIsApp(win, name)
+      || windows.some(w => w !== win && w.pid === win.pid && w.title === win.title)
+      || (expected && (expected.pid !== win.pid || expected.x11_window !== win.id || expected.title !== win.title))) {
+      throw Object.assign(new ExecError("Cannot uniquely identify this document. Check list_windows again."), { code: "window_not_found" });
+    }
+    if (requireActive && front?.id !== win.id) throw focusLost(0);
+    await assertNoRelatedDialog(win, windows);
+    return { ...win, active: front?.id === win.id };
+  }
+
   /** The app whose window has keyboard focus. Fails closed: never guesses. */
   async function keyboardOwner() {
     await probeSession();
@@ -602,7 +632,7 @@ export function create({ exec } = {}) {
       const res = await agentCall("atspi_app_pid", { app_name: name }, 10_000);
       if (res?.ok) return res.pid === owner.pid;
     }
-    const r = await run(pythonBin, ["-c", PYATSPI_APP_PID, name], { timeoutMs: 10_000 });
+    const r = await run(pythonBin, ["-c", PYATSPI_CALL, "atspi_app_pid", JSON.stringify({ app_name: name })], { timeoutMs: 10_000 });
     throwIfAborted();
     return tryJson(r.stdout.trim().split("\n").pop() ?? "", null)?.pid === owner.pid;
   }
@@ -621,6 +651,22 @@ export function create({ exec } = {}) {
     if (expected && (win?.id !== expected.x11_window || win.pid !== expected.pid || !win.viewable || !win.frame)) {
       throw focusLost(completed);
     }
+  }
+
+  async function recheckPin(pin, completed = 0) {
+    if (!agentCaps.pin) {
+      checkBinding((await activeX11Window()).win, pin, completed);
+      return pin;
+    }
+    // Never cache focus or trust a previous XRes lookup for a reused window ID.
+    const expected = { x11_window: pin.x11_window, pid: pin.pid };
+    const r = await agentCall("x11_pin", { expected }, 2_000);
+    if (r?.ok) return expected;
+    if (r?.code === "need_xres" && expected.pid > 0 && await windowClientPid(expected.x11_window) === expected.pid) {
+      expected.xres_verified = true;
+      if ((await agentCall("x11_pin", { expected }, 2_000))?.ok) return expected;
+    }
+    throw focusLost(completed);
   }
 
   /** Refuse keystrokes when an open menu would take them, or when the element's window is not the active one. */
@@ -648,21 +694,24 @@ export function create({ exec } = {}) {
     }
     // Both the dialog and menu probes can outlive the original focus.
     const pin = expected ?? (target?.app_ref?.name && activeWin ? { pid: activeWin.pid, x11_window: activeWin.id } : null);
-    if (pin) checkBinding((await activeX11Window()).win, pin);
-    return { owner, activeWin, pin };
+    return { activeWin, pin: pin && await recheckPin(pin) };
+  }
+
+  async function probeControl(command, owner) {
+    const request = { app_name: owner.name, pid: owner.pid > 0 ? owner.pid : 0 };
+    if (agentCaps.pyatspi) {
+      const res = await agentCall(command, request, 2_000);
+      // A lost or incomplete reply must not restart the scan with a fresh budget.
+      if (res?.code !== "no_atspi") return res?.ok ? res : null;
+    }
+    const r = await run(pythonBin, ["-c", PYATSPI_CALL, command, JSON.stringify(request)], { timeoutMs: 2_500 });
+    throwIfAborted();
+    const out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
+    return r.code === 0 && !r.timedOut && out?.ok ? out : null;
   }
 
   async function assertNoPopup(owner) {
-    let out = null;
-    if (agentCaps.pyatspi) {
-      const res = await agentCall("atspi_popup", { app_name: owner.name, pid: owner.pid > 0 ? owner.pid : 0 }, 10_000);
-      if (res?.ok) out = res;
-    }
-    if (!out) {
-      const r = await run(pythonBin, ["-c", PYATSPI_POPUP, owner.name, String(owner.pid > 0 ? owner.pid : 0)], { timeoutMs: 10_000 });
-      throwIfAborted();
-      out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
-    }
+    const out = await probeControl("atspi_popup", owner);
     // An app with no AT-SPI presence has no menus to see (found:false); a
     // probe that did not answer cannot vouch that no menu is open.
     if (!out) throw Object.assign(new ExecError(`could not check ${owner.name} for an open menu (the AT-SPI probe did not answer), so keystrokes are refused; retry, or send Escape first`), { code: "popup_unknown" });
@@ -752,195 +801,10 @@ export function create({ exec } = {}) {
   }
 
   // ---------- AT-SPI tree ----------
-  const PYATSPI_APP = `def resolve_app(desktop, app_name, pid=0):
-    if pid:
-        return resolve_app_pid(desktop, pid)
-    apps = [desktop.getChildAtIndex(i) for i in range(desktop.childCount)]
-    if app_name:
-        matches = [app for app in apps if app and app_name.casefold() == (app.name or "").casefold()]
-        return matches[0] if len(matches) == 1 else None
-    return next((app for app in apps if app and app.childCount), None)
-
-def resolve_app_pid(desktop, pid):
-    matches = []
-    for i in range(desktop.childCount):
-        app = desktop.getChildAtIndex(i)
-        try:
-            if app and app.get_process_id() == pid:
-                matches.append(app)
-        except Exception:
-            pass
-    return matches[0] if len(matches) == 1 else None
-
-def unpack_path(text):
-    value = json.loads(text)
-    return (value["path"], value["pid"]) if isinstance(value, dict) else (value, 0)
-
-def extents(node, coords):
-    try:
-        return node.queryComponent().getExtents(getattr(pyatspi, coords))
-    except Exception:
-        return None
-
-def in_popup(node):
-    try:
-        return int(node.queryComponent().getLayer()) == 5
-    except NotImplementedError:
-        return False
-    except Exception:
-        return True
-
-def app_facts(app):
-    facts = {"pid": 0, "gtk4": None}
-    try:
-        facts["pid"] = app.get_process_id()
-    except Exception:
-        pass
-    try:
-        toolkit = app.get_toolkit_name()
-        if toolkit:
-            facts["gtk4"] = toolkit.lower() == "gtk" and int(app.get_toolkit_version().split(".")[0]) >= 4
-    except Exception:
-        pass
-    return facts
-
-def unplaced_surface(app, facts, index):
-    if facts["gtk4"] is False:
-        return None
-    top, name = None, ""
-    try:
-        top = app.getChildAtIndex(index)
-        name = top.name or ""
-    except Exception:
-        pass
-    ext = extents(top, "DESKTOP_COORDS")
-    if facts["gtk4"] is None and (ext is None or ext.x != 0 or ext.y != 0):
-        return None
-    return {"name": name, "w": ext.width if ext else None, "h": ext.height if ext else None}
-
-def window_position(node, popup):
-    ext = None if popup else extents(node, "WINDOW_COORDS")
-    return {"x": ext.x, "y": ext.y} if ext else None
-
-def named_apps(desktop):
-    apps = []
-    for i in range(desktop.childCount):
-        entry = {"name": None, "pid": 0}
-        try:
-            app = desktop.getChildAtIndex(i)
-            if app is None:
-                continue
-            entry["pid"] = app.get_process_id()
-        except Exception:
-            pass
-        try:
-            entry["name"] = app.name or ""
-        except Exception:
-            pass
-        apps.append(entry)
-    return apps
-`;
-  const PYATSPI_APPS = `import json, pyatspi
-${PYATSPI_APP}
-print(json.dumps({"apps": named_apps(pyatspi.Registry.getDesktop(0))}))`;
-  // The popup probe looks for menu items and popup menus that are showing.
-  // Menu-bar entries stay "showing" while closed, so only items count.
-  const PYATSPI_POPUP = `import json, sys, pyatspi
-${PYATSPI_APP}
-desktop = pyatspi.Registry.getDesktop(0)
-pid = int(sys.argv[2]) if len(sys.argv) > 2 else 0
-root = (resolve_app_pid(desktop, pid) if pid > 0 else None) or resolve_app(desktop, sys.argv[1] if len(sys.argv) > 1 else None)
-if root is None:
-    print(json.dumps({"found": False, "popup": None}))
-    sys.exit(0)
-popup = None
-seen = 0
-queue = [(root, 0)]
-while queue and popup is None and seen < 1000:
-    node, depth = queue.pop(0)
-    if depth > 8:
-        continue
-    try:
-        count = node.childCount
-    except Exception:
-        continue
-    # A virtual grid may expose a billion children. Never enumerate them here.
-    if count > 1000 and node.getRoleName() == "table":
-        continue
-    for i in range(min(count, 1000 - seen)):
-        try:
-            child = node.getChildAtIndex(i)
-        except Exception:
-            continue
-        if child is None:
-            continue
-        seen += 1
-        role = child.getRoleName() or ""
-        if role in ("menu item", "popup menu"):
-            try:
-                showing = child.getState().contains(pyatspi.STATE_SHOWING)
-            except Exception:
-                showing = False
-            if showing:
-                popup = {"role": role, "label": (child.name or "").strip() or None}
-                break
-        queue.append((child, depth + 1))
-print(json.dumps({"found": True, "popup": popup, "visited": seen}))`;
-
-  const PYATSPI_APP_PID = `import json, sys, pyatspi
-${PYATSPI_APP}
-app = resolve_app(pyatspi.Registry.getDesktop(0), sys.argv[1])
-pid = None
-try:
-    pid = app.get_process_id() if app else None
-except Exception:
-    pass
-print(json.dumps({"pid": pid}))`;
-
-  // The control holding keyboard focus inside the app, so a bare Return or
-  // space is judged by what it would press.
-  const PYATSPI_FOCUSED = `import json, sys, pyatspi
-${PYATSPI_APP}
-desktop = pyatspi.Registry.getDesktop(0)
-pid = int(sys.argv[2]) if len(sys.argv) > 2 else 0
-root = (resolve_app_pid(desktop, pid) if pid > 0 else None) or resolve_app(desktop, sys.argv[1] if len(sys.argv) > 1 else None)
-if root is None:
-    print(json.dumps({"found": False, "control": None}))
-    sys.exit(0)
-control = None
-seen = 0
-queue = [(root, 0)]
-while queue and control is None and seen < 2000:
-    node, depth = queue.pop(0)
-    if depth > 12:
-        continue
-    try:
-        count = node.childCount
-    except Exception:
-        continue
-    # A virtual grid may expose a billion children. Never enumerate them here.
-    if count > 2000 and node.getRoleName() == "table":
-        continue
-    for i in range(min(count, 2000 - seen)):
-        try:
-            child = node.getChildAtIndex(i)
-            state = child.getState()
-        except Exception:
-            continue
-        seen += 1
-        if not state.contains(pyatspi.STATE_SHOWING):
-            continue
-        if state.contains(pyatspi.STATE_FOCUSED):
-            control = {"role": child.getRoleName() or "", "label": (child.name or "").strip() or None, "description": (child.description or "").strip() or None}
-            break
-        queue.append((child, depth + 1))
-print(json.dumps({"found": True, "control": control, "visited": seen}))`;
-
-  // Run the same reader once without opening X11 or starting an agent.
-  // The remote runtime ships linux-agent.py alongside this backend too.
-  const PYATSPI_WALK = `import json, runpy, sys, pyatspi
-walk = runpy.run_path(${JSON.stringify(LINUX_AGENT_SCRIPT)})["atspi_walk"]
-print(json.dumps(walk(dict(json.loads(sys.argv[2]), app_name=sys.argv[1]))))`;
+  // Use the same accessibility functions and limits with or without a resident agent.
+  const PYATSPI_CALL = `import json, runpy, sys
+probe = runpy.run_path(${JSON.stringify(LINUX_AGENT_SCRIPT)})[sys.argv[1]]
+print(json.dumps(probe(json.loads(sys.argv[2]))))`;
 
   async function atspiApps() {
     if (agentCaps.pyatspi) {
@@ -948,7 +812,7 @@ print(json.dumps(walk(dict(json.loads(sys.argv[2]), app_name=sys.argv[1]))))`;
       if (res?.ok && Array.isArray(res.apps)) { atspiBusReady = true; return res.apps; }
     }
     if (!tools.pyatspi) return null;
-    const r = await run(pythonBin, ["-c", PYATSPI_APPS], { timeoutMs: 10_000 });
+    const r = await run(pythonBin, ["-c", PYATSPI_CALL, "atspi_apps", "{}"], { timeoutMs: 10_000 });
     throwIfAborted();
     const out = tryJson(r.stdout?.trim().split("\n").pop() ?? "", null);
     if (!Array.isArray(out?.apps)) return null;
@@ -1061,105 +925,47 @@ print(json.dumps(walk(dict(json.loads(sys.argv[2]), app_name=sys.argv[1]))))`;
     }
   }
 
-  async function atspiResolve(target, pythonBody, extraArg = null, agentPayload = null) {
+  // Resolution and actions use the same native path, including the top-level
+  // index of a pinned window. Only an unambiguous lookup miss can try an alias.
+  async function atspiTarget(target, action = null) {
     const name = appName(target.app_ref);
-    assertAppRootWindow(target.windowIndex, target.window_id);
+    if (target.windowIndex !== undefined && target.windowIndex !== 0) {
+      throw Object.assign(new ExecError("Linux accessibility paths start at the app root"), { code: "unsupported_selector" });
+    }
+    const win = target.window_id !== undefined ? await selectedWindow(target.window_id, name, target.window_pin, true) : null;
     await probeSession();
-    need("python3", "semantic element actions (AT-SPI)");
-    return byAppName(name, (pid) => atspiAttempt(name, pid, target.path ?? [], pythonBody, extraArg, agentPayload), (out) => out.code === "app_not_found");
-  }
-
-  async function atspiAttempt(name, pid, targetPath, pythonBody, extraArg, agentPayload) {
-    if (agentPayload && agentCaps.pyatspi) {
-      const res = await agentCall("atspi_action", {
-        app_name: name,
-        ...(pid ? { pid } : {}),
-        path: targetPath,
-        ...agentPayload,
-      }, 30_000);
-      if (res) return res;
-    }
-    const script = `import json, sys, pyatspi
-${PYATSPI_APP}
-desktop = pyatspi.Registry.getDesktop(0)
-app_name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
-target_path, target_pid = unpack_path(sys.argv[2])
-extra = sys.argv[3] if len(sys.argv) > 3 else None
-node = resolve_app(desktop, app_name, target_pid)
-if node is None:
-    print(json.dumps({"ok": False, "code": "app_not_found"}))
-    sys.exit(0)
-found = node
-for k in target_path:
-    nxt = None
-    try:
-        if 0 <= k < found.childCount:
-            nxt = found.getChildAtIndex(k)
-    except Exception:
-        nxt = None
-    if nxt is None:
-        found = None
-        break
-    found = nxt
-if found is None:
-    print(json.dumps({"ok": False, "code": "element_stale"}))
-    sys.exit(0)
-try:
-${pythonBody}
-except Exception as e:
-    print(json.dumps({"ok": False, "code": str(e)}))`;
-    const argv = ["-c", script, name, JSON.stringify(pid ? { path: targetPath, pid } : targetPath)];
-    if (extraArg != null) argv.push(String(extraArg));
-    const r = await run(pythonBin, argv, { timeoutMs: 30_000 });
-    const out = tryJson((r.stdout.trim().split("\n").pop() ?? ""), null);
-    if (!out) throw new ExecError(`AT-SPI action failed: ${(r.stderr || r.stdout).slice(0, 250)}`, r);
-    return out;
-  }
-
-  async function resolveAttempt(name, pid, targetPath) {
-    if (agentCaps.pyatspi) {
-      const res = await agentCall("atspi_resolve", { app_name: name, ...(pid ? { pid } : {}), path: targetPath }, 30_000);
-      if (res?.ok) return { found: res.found, reason: res.reason ?? null, element: res.element ?? null, ...(res.surfaces ? { surfaces: res.surfaces } : {}) };
-    }
-    const script = `import json, sys, pyatspi
-${PYATSPI_APP}
-desktop = pyatspi.Registry.getDesktop(0)
-app_name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
-target_path, target_pid = unpack_path(sys.argv[2])
-root = resolve_app(desktop, app_name, target_pid)
-if root is None:
-    print(json.dumps({"found": False, "element": None, "reason": "app_not_found"}))
-    sys.exit(0)
-node = root
-popup = False
-ok = True
-for k in target_path:
-    found = None
-    try:
-        if 0 <= k < node.childCount:
-            found = node.getChildAtIndex(k)
-    except Exception:
-        found = None
-    if found is None:
-        ok = False
-        break
-    node = found
-    popup = popup or in_popup(node)
-if not ok:
-    print(json.dumps({"found": True, "element": None, "reason": "element_stale"}))
-    sys.exit(0)
-ext = extents(node, "DESKTOP_COORDS")
-facts = app_facts(root)
-surface = unplaced_surface(root, facts, target_path[0]) if target_path else None
-print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "windows": {str(target_path[0]): surface}}} if surface else {}), "element": {
-    "role": node.getRoleName() or None, "label": node.name or None,
-    "position": {"x": ext.x, "y": ext.y} if ext else None,
-    "size": {"w": ext.width, "h": ext.height} if ext else None,
-    **({"window_position": window_position(node, popup)} if surface else {})}}))`;
-    const r = await run(pythonBin, ["-c", script, name, JSON.stringify(pid ? { path: targetPath, pid } : targetPath)], { timeoutMs: 30_000 });
-    const out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
-    if (!out) throw new ExecError(`AT-SPI resolve failed: ${(r.stderr || r.stdout).slice(0, 250)}`, r);
-    return out;
+    need("python3", "accessibility elements (AT-SPI)");
+    const command = action ? "atspi_action" : "atspi_resolve";
+    const mutation = action && action.op !== "get_value";
+    const attempt = async (pid) => {
+      const request = {
+        app_name: name, path: target.path ?? [], ...(pid ? { pid } : {}),
+        ...(win ? { window_title: win.title } : {}), ...action,
+      };
+      let out;
+      try {
+        if (agentCaps.pyatspi) out = await agentCall(command, request, 30_000);
+        else {
+          const r = await run(pythonBin, ["-c", PYATSPI_CALL, command, JSON.stringify(request)], { timeoutMs: 30_000 });
+          throwIfAborted();
+          out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
+        }
+        if (typeof out?.ok !== "boolean" || out.outcome_unknown) {
+          throw Object.assign(new ExecError(out?.code ?? "AT-SPI did not confirm the request"), { code: mutation ? "input_outcome_unknown" : "atspi_unavailable" });
+        }
+      } catch (err) {
+        // A lost reply cannot safely be retried against the same control.
+        if (mutation) err.requestDispatched = true;
+        throw err;
+      }
+      if (!out.ok && out.sent) {
+        throw Object.assign(new ExecError(`${action.op} failed: ${out.code}`), {
+          code: `${action.op}_failed`, reason: out.code, extra: { action_sent: true, verified: false },
+        });
+      }
+      return out;
+    };
+    return win ? attempt(win.pid) : byAppName(name, attempt, (out) => (out.reason ?? out.code) === "app_not_found");
   }
 
   async function tryLinuxChromiumPointer(win, steps) {
@@ -1348,12 +1154,14 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
         accessibility_tree: tools.pyatspi,
         held_input: exec?.persistentInputOwner === true && (session === "x11" ? x11InputReady : !!wlInput?.ok),
         raw_input: session === "x11" ? x11InputReady : !!wlInput?.ok,
+        ...(s === "x11" ? { unicode_input: !!(tools.python3 && tools.xmodmap && (agentCaps.unicode || tools.xdotool)) } : {}),
         resident_agent: Boolean(agentLink?.alive),
         chromium_cdp: allowCdp,
       };
       const missing = [];
       if (exec?.persistentInputOwner !== true) missing.push("connected Computer Use desktop helper (held keys, held buttons and drag)");
       if (session === "x11" && !x11InputReady) missing.push("xdotool (input)");
+      if (x11InputReady && !caps.unicode_input) missing.push("Python, xmodmap and XTest or xdotool (Unicode input on X11)");
       if (session === "wayland" && !tools.grim) missing.push("grim (screenshots)");
       if (session === "x11" && !x11ShotReady) missing.push("scrot or imagemagick (screenshots)");
       if (!(session === "x11" && tools.ffmpeg)) missing.push("ffmpeg with x11grab (screen recording; X11 only)");
@@ -1498,7 +1306,7 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
         // screenshot and recording paths crop to.
         const all = (await x11Windows()) ?? (await wmctrlWindows()).map((w) => ({ ...w, frame: null, viewable: null, comm: procComm(w.pid) }));
         const windows = (app ? await windowsNamed(all, app) : [...all]).reverse().map((w) => ({
-          id: w.id, title: w.title, wm_class: w.wm_class, pid: w.pid, process: w.comm ?? null,
+          id: w.id, window_id: Number(w.id), name: w.name, title: w.title, wm_class: w.wm_class, pid: w.pid, process: w.comm ?? null,
           position: w.frame ? { x: w.frame.x, y: w.frame.y } : null,
           size: w.frame ? { w: w.frame.w, h: w.frame.h } : null,
           viewable: w.viewable,
@@ -1571,7 +1379,26 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       );
       return { window_id, id: win.id, title: win.title, before: win.frame ?? null, after, requested, verified };
     },
-    open_application: async ({ name, bundle_id: bid, url: urlArg, activate } = {}) => {
+    open_application: async ({ name, bundle_id: bid, url: urlArg, activate, pid, window_id } = {}) => {
+      if (window_id !== undefined) {
+        if (activate !== true || bid != null || urlArg != null || pid != null || typeof name !== "string" || !name.trim()) {
+          throw Object.assign(new ExecError("An existing X11 window needs name, window_id and activate:true only"), { code: "bad_args" });
+        }
+        const win = await selectedWindow(window_id, name);
+        const resolved = { name, pid: win.pid, x11_window: win.id, title: win.title };
+        if (!win.active) {
+          if (agentCaps.x11) await agentCall("x11_activate_window", { window_id: win.id }, 3_000);
+          else await run("wmctrl", ["-i", "-a", win.id], { timeoutMs: 3_000 });
+          // The WM processes the activation request asynchronously. Send
+          // only once, then wait for focus and revalidate the whole identity.
+          for (let i = 0; i < 12; i++) {
+            if ((await activeX11Window()).win?.id === win.id) break;
+            await wait(35);
+          }
+        }
+        await selectedWindow(window_id, name, resolved, true);
+        return { name, window_id, activated: true, activate: true, launched: false, resolved };
+      }
       const target = name ?? bid;
       if (!target || !/^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(target)) throw new ExecError("open_application needs a plain executable/desktop name");
       // activate defaults to background: on X11 a new window grabs focus, so
@@ -1607,13 +1434,16 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       }
       return { launched: true, name: target, url: urlArg ?? null, activate: activate === true, ...(activate === true ? {} : { focus_restored: focusRestored }) };
     },
-    get_app_state: async ({ app_ref, window_id, detail, compact, interactive, query, role, root_path, root_window_index, max_elements, max_depth, timeout_ms, include_hidden } = {}) => {
-      if (window_id !== undefined) throw Object.assign(new ExecError("Linux app-state window_id selection is unavailable"), { code: "unsupported_selector" });
+    get_app_state: async ({ app_ref, window_id, window_pin, cell_range, include_formatting, detail, compact, interactive, query, role, root_path, root_window_index, max_elements, max_depth, timeout_ms, include_hidden } = {}) => {
+      const selected = window_id !== undefined ? await selectedWindow(window_id, appName(app_ref), window_pin) : null;
       if (root_window_index !== undefined && root_window_index !== 0) {
         throw Object.assign(new ExecError("Linux accessibility paths start at the app root; window selectors are unavailable"), { code: "unsupported_selector" });
       }
       const name = appName(app_ref === undefined ? await focusedAppRef({ allowUnmanaged: true }) ?? undefined : app_ref);
       const walkOpts = {
+        ...(selected ? { window_title: selected.title } : {}),
+        ...(cell_range ? { cell_range } : {}),
+        ...(include_formatting === true ? { include_formatting } : {}),
         ...(detail ? { detail } : {}),
         ...(compact === true ? { compact: true } : {}),
         ...(interactive === true ? { interactive: true } : {}),
@@ -1633,19 +1463,27 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
         let t = null;
         if (allowAgent && agentCaps.pyatspi) {
           const res = await agentCall("atspi_walk", { app_name: name, ...opts }, 45_000);
-          if (res?.ok) t = res;
-          else if (res?.code === "element_stale") throw Object.assign(new ExecError("root_ref element is no longer present in the accessibility tree"), { code: "element_stale" });
-        }
-        t ??= await run(pythonBin, ["-c", PYATSPI_WALK, name, JSON.stringify(opts)], { timeoutMs: 45_000 }).then((r) =>
+          if (!res) throw Object.assign(new ExecError("The accessibility read timed out. Narrow the observation."), { code: "observe_failed" });
+          if (res.ok || res.code !== "no_atspi") t = res;        }
+        t ??= await run(pythonBin, ["-c", PYATSPI_CALL, "atspi_walk", JSON.stringify({ app_name: name, ...opts })], { timeoutMs: 45_000 }).then((r) =>
           tryJson((r.stdout.trim().split("\n").pop() ?? ""), null));
         if (!t) throw new ExecError("AT-SPI walk failed — is python3-pyatspi installed and the desktop running an accessibility bus (AT_SPI_BUS)?");
         if (t.code === "element_stale") throw Object.assign(new ExecError("root_ref element is no longer present in the accessibility tree"), { code: "element_stale" });
+        if (t.ok === false) throw Object.assign(new ExecError(t.message ?? "AT-SPI could not verify the selected view"), { code: t.code ?? "observe_failed" });
         return t.found && pid ? { ...t, name, accessibility_name: t.name } : t;
       };
       if (name) await probeSession().catch(() => {});
-      const { surfaces, tree_pid, ...t } = await byAppName(name, walk, (out) => !out.found);
+      const { surfaces, tree_pid, ...t } = selected ? await walk(selected.pid) : await byAppName(name, walk, (out) => !out.found);
       if (!t.found) throw await appNotFound();
       await placeOnScreen(surfaces, t.elements);
+      if (selected) {
+        if (tree_pid !== selected.pid) throw ownerUnknown("Window and accessibility process differ");
+        const pin = { name, pid: tree_pid, title: selected.title, x11_window: selected.id };
+        const checked = await selectedWindow(window_id, name, pin);
+        t.window_pin = pin;
+        if (checked.active) t.auto_bound = pin;
+        return t;
+      }
       // An observation can stand in for opening an already focused app only
       // when this tree and a single visible X11 window identify the same PID.
       // Keep the internal PID out of app_ref (Linux refs are name-only).
@@ -1725,15 +1563,11 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       rasters = new Map([[file, lastRaster]]);
       return { ...lastRaster, ...(windowInfo ? { window: windowInfo, occluded_by: occludedBy, occlusion_note: occludedBy.length ? "windows listed in occluded_by are stacked above this window and appear in the crop" : null } : {}) };
     },
-    resolve_element: async ({ app_ref, windowIndex, window_id, path: pathArr } = {}) => {
-      const name = appName(app_ref);
-      assertAppRootWindow(windowIndex, window_id);
-      await probeSession();
-      need("python3", "element resolution (AT-SPI)");
-      const resolved = await byAppName(name, (pid) => resolveAttempt(name, pid, pathArr ?? []), (out) => out.reason === "app_not_found");
-      const { surfaces, ...out } = resolved;
+    resolve_element: async (target = {}) => {
+      const { surfaces, ok, id, ...out } = await atspiTarget(target);
+      if (!ok) throw new ExecError(`AT-SPI resolve failed: ${out.code}`);
       if (out.element) {
-        await placeOnScreen(surfaces, [Object.assign(out.element, { path: pathArr ?? [] })]);
+        await placeOnScreen(surfaces, [Object.assign(out.element, { path: target.path ?? [] })]);
         delete out.element.path;
       }
       return out;
@@ -1894,7 +1728,7 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
     type: async ({ text, target, expected }) => {
       if (!text) return { action_sent: false, note: "empty text" };
       await probeSession();
-      const { owner, activeWin } = await assertKeyboardReady({ target, expected });
+      const { pin, activeWin } = await assertKeyboardReady({ target, expected });
       if (activeWin) {
         const cdpRes = await tryLinuxChromiumType(activeWin, text);
         if (cdpRes) {
@@ -1906,21 +1740,30 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
         if (/[^\x00-\x7f]/u.test(text)) {
           need("python3", "Unicode input on X11");
           need("xmodmap", "Unicode input on X11");
-          need("xdotool", "Unicode input on X11");
-          const kbOwner = owner ?? await keyboardOwner();
-          const helper = fileURLToPath(new URL("./x11-unicode.py", import.meta.url));
-          if (!fs.existsSync(helper)) throw Object.assign(new ExecError("Update Computer Use to send Unicode on X11."), { code: "app_upgrade_required" });
+          const bound = pin ?? await recheckPin({ pid: activeWin.pid, x11_window: activeWin.id });
+          const payload = { text, expected: bound };
           const nonAscii = [...String(text)].filter((ch) => ch.codePointAt(0) > 127).length;
           const timeoutMs = Math.min(120_000, 20_000 + text.length * 15 + nonAscii * 400);
-          const result = await run(pythonBin, [helper], {
-            ownerPipe: true, timeoutMs,
-            onSpawn: (child) => child.stdin.write(JSON.stringify({ text, window: kbOwner.window }) + "\n"),
-          });
-          const reply = tryJson(result.stdout.trim().split("\n").pop() ?? "", null);
-          if (!reply?.ok || result.aborted || result.timedOut) {
-            throw Object.assign(new ExecError("Unicode input did not complete; observe the target before retrying."), {
-              code: reply?.error ?? (result.aborted ? "cancelled" : "input_outcome_unknown"),
+          const native = agentCaps.unicode;
+          let reply = native && await agentCall("x11_type_unicode", payload, timeoutMs);
+          // A different keyboard layout may lack an ASCII mapping. A retry
+          // is safe only after an explicit preflight failure with zero input.
+          if (!native || (reply?.fallback && reply.action_sent === false && tools.xdotool)) {
+            need("xdotool", "Unicode input on X11");
+            const helper = fileURLToPath(new URL("./x11-unicode.py", import.meta.url));
+            if (!fs.existsSync(helper)) throw Object.assign(new ExecError("Update Computer Use to send Unicode on X11."), { code: "app_upgrade_required" });
+            const result = await run(pythonBin, [helper], {
+              ownerPipe: true, timeoutMs,
+              onSpawn: (child) => child.stdin.write(JSON.stringify(payload) + "\n"),
+            });
+            reply = tryJson(result.stdout.trim().split("\n").pop() ?? "", null);
+            if (result.aborted || result.timedOut) reply = { ...reply, ok: false, error: result.aborted ? "cancelled" : "input_outcome_unknown" };
+          }
+          if (!reply?.ok) {
+            throw Object.assign(new ExecError("Unicode input did not complete. Check the application before sending more input."), {
+              code: reply?.error ?? "input_outcome_unknown",
               requestDispatched: reply?.action_sent !== false,
+              ...(reply?.action_sent ? { extra: { action_sent: true } } : {}),
             });
           }
           lastTypedAt = Date.now();
@@ -1930,11 +1773,15 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
           const demo = isDemoPacing();
           const fast = currentStepPacing().batched && !demo;
           const timeoutMs = Math.min(120_000, 10_000 + text.length * (demo ? 120 : 25));
-          const res = await agentCall("x11_type_ascii", { text, delay_ms: fast ? 1 : 6, demo_mode: demo }, timeoutMs);
+          const res = await agentCall("x11_type_ascii", { text, delay_ms: fast ? 1 : 6, demo_mode: demo, ...(pin ? { expected: pin } : {}) }, timeoutMs);
           if (res?.ok) {
             lastTypedAt = Date.now();
             return { action_sent: true, chars: text.length };
           }
+          if (!res?.fallback) throw Object.assign(new ExecError("Typing was not confirmed. Check the application before sending more input."), {
+            code: res?.code ?? "input_outcome_unknown", requestDispatched: res?.action_sent !== false,
+            ...(res?.action_sent ? { extra: { action_sent: true } } : {}),
+          });
         }
         await xdotool(["type", "--delay", currentStepPacing().batched && !isDemoPacing() ? "2" : "12", "--", text]);
         lastTypedAt = Date.now();
@@ -1965,8 +1812,7 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
               code: "input_outcome_unknown", requestDispatched: true,
             });
           } catch (err) {
-            await releaseKey(k);
-            throw err;
+            return releaseAfterError(k, err);
           }
         }
         // xdotool --repeat cannot check whether the previous key closed the
@@ -1975,14 +1821,13 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
         for (let i = 0; i < (pin ? n : 1); i++) {
           try {
             if (i) await wait(delay);
-            if (pin) checkBinding((await activeX11Window()).win, pin, i);
+            if (pin) await recheckPin(pin, i);
             heldKeys.set(k, "xdotool");
             await xdotool(["key", "--repeat", String(pin ? 1 : n), "--delay", String(delay), k]);
             heldKeys.delete(k);
           } catch (err) {
             if (i) err.requestDispatched = true;
-            await releaseKey(k);
-            throw err;
+            return releaseAfterError(k, err);
           }
         }
       } else await wl.key(text, { repeat: n });
@@ -1991,19 +1836,27 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
     hold_key: async ({ text, duration, expected }) => {
       requireInputOwner();
       await probeSession();
-      await assertKeyboardReady({ expected });
+      const { pin } = await assertKeyboardReady({ expected });
       const k = xdotoolKey(text);
       const d = Math.max(0.05, Math.min(30, Number(duration) || 1));
       if (session === "x11") {
         throwIfAborted();
         if (agentCaps.xtest) {
-          const res = await agentCall("x11_key", { text: k, down_only: true }, 5_000);
-          if (res?.ok) {
-            heldKeys.set(k, "agent");
-            try { await wait(d * 1000); } finally { await releaseKey(k); }
-            return { action_sent: true, key: k, heldSec: d };
-          }
+          heldKeys.set(k, "agent");
+          try {
+            const res = await agentCall("x11_key", { text: k, down_only: true, ...(pin ? { expected: pin } : {}) }, 5_000);
+            if (res?.ok) {
+              await wait(d * 1000);
+              return { action_sent: true, key: k, heldSec: d };
+            }
+            if (res?.fallback || res?.code === "window_not_active") heldKeys.delete(k);
+            if (res?.code === "window_not_active") throw focusLost();
+            if (!res?.fallback) throw Object.assign(new ExecError("Key hold was not confirmed."), {
+              code: "input_outcome_unknown", requestDispatched: true,
+            });
+          } finally { await releaseKey(k); }
         }
+        if (pin) await recheckPin(pin);
         heldKeys.set(k, "xdotool");
         try {
           await xdotool(["keydown", k]);
@@ -2015,42 +1868,12 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
     set_value: async ({ target, value }) => {
       // Select a supported interface before sending input. A refused write or
       // failed readback must never trigger a second, ambiguously applied edit.
-      const out = await atspiResolve(target, `    state = found.getState()
-    if not state.contains(pyatspi.STATE_ENABLED):
-        raise RuntimeError("element_disabled")
-    try:
-        editor = found.queryEditableText()
-    except NotImplementedError:
-        editor = None
-    if editor is not None:
-        if not state.contains(pyatspi.STATE_EDITABLE):
-            raise RuntimeError("element_read_only")
-        if not editor.setTextContents(extra):
-            raise RuntimeError("value_rejected")
-        text = found.queryText()
-        after = text.getText(0, text.characterCount)
-        if after != extra:
-            raise RuntimeError("value_verification_failed")
-    else:
-        import math
-        desired = float(extra)
-        if not math.isfinite(desired):
-            raise RuntimeError("invalid_value")
-        numeric = found.queryValue()
-        numeric.currentValue = desired
-        after = numeric.currentValue
-        if after != desired:
-            raise RuntimeError("value_verification_failed")
-    print(json.dumps({"ok": True, "after": after}))`, String(value), { op: "set_value", value: String(value) });
+      const out = await atspiTarget(target, { op: "set_value", value: String(value) });
       if (!out.ok) throw new ExecError(`set_value failed: ${out.code}`);
       return { action_sent: true, strategy: "a11y", verified: true, after: out.after };
     },
     focus: async ({ target }) => {
-      const out = await atspiResolve(target, `    if not found.getState().contains(pyatspi.STATE_FOCUSABLE):
-        raise RuntimeError("element_not_focusable")
-    if not found.queryComponent().grabFocus():
-        raise RuntimeError("focus_refused")
-    print(json.dumps({"ok": True}))`, null, { op: "focus" });
+      const out = await atspiTarget(target, { op: "focus" });
       if (!out.ok) throw Object.assign(new ExecError(`focus failed: ${out.code}`), { code: "focus_failed", reason: out.code });
       // Focusing an element inside a background window does not make that
       // window active. Report it honestly: keystrokes would still go to the
@@ -2061,65 +1884,28 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       return { action_sent: true, strategy: "a11y", focused: true, window_active: windowActive,
         ...(windowActive ? {} : { note: `the element is focused inside ${targetApp || "its app"}, but that window is not the active one, so keystrokes would go elsewhere` }) };
     },
-    get_value: async ({ target }) => {
-      const out = await atspiResolve(target, `    result = {"ok": False, "code": "no_value_interface"}
-    try:
-        text = found.queryText()
-        total = text.characterCount
-        result = {"ok": True, "kind": "text", "value": text.getText(0, min(total, 4000)), "characters": total, "truncated": total > 4000}
-    except Exception:
-        try:
-            numeric = found.queryValue()
-            result = {"ok": True, "kind": "numeric", "value": numeric.currentValue}
-        except Exception:
-            pass
-    print(json.dumps(result))`, null, { op: "get_value" });
+    get_value: async ({ target, include_formatting }) => {
+      const out = await atspiTarget(target, { op: "get_value", ...(include_formatting === true ? { include_formatting } : {}) });
       if (!out.ok) throw Object.assign(new ExecError(`get_value failed: ${out.code}`), { code: out.code === "no_value_interface" ? "no_value" : "get_value_failed" });
-      return { strategy: "a11y", kind: out.kind, value: out.value, characters: out.characters ?? null, truncated: out.truncated ?? false };
+      return { strategy: "a11y", kind: out.kind, value: out.value, characters: out.characters ?? null, truncated: out.truncated ?? false,
+        ...(include_formatting ? { text_runs: out.text_runs ?? null, text_runs_truncated: !!out.text_runs_truncated } : {}) };
     },
     select_text: async ({ target, text_range }) => {
       const range = text_range == null ? null : text_range.map((n) => Math.trunc(Number(n)));
       if (range && (range.length !== 2 || range.some((n) => !Number.isFinite(n) || n < 0))) {
         throw Object.assign(new ExecError("text_range must be [start, length] with non-negative integers"), { code: "bad_args" });
       }
-      const out = await atspiResolve(target, `    text = found.queryText()
-    total = text.characterCount
-    rng = None if extra in (None, "null") else json.loads(extra)
-    if rng is None:
-        if not text.setCaretOffset(total):
-            raise RuntimeError("caret_rejected")
-        print(json.dumps({"ok": True, "caret": total, "characters": total}))
-    else:
-        start, length = rng
-        if start + length > total:
-            raise RuntimeError("range_out_of_bounds")
-        # AT-SPI replaces an existing selection with setSelection, but a widget
-        # with none (GTK's usual state) only accepts addSelection.
-        if text.getNSelections() == 0:
-            selected = text.addSelection(start, start + length)
-        else:
-            selected = text.setSelection(0, start, start + length)
-        if not selected:
-            raise RuntimeError("selection_rejected")
-        begin, end = text.getSelection(0)
-        print(json.dumps({"ok": True, "selected": {"start": begin, "end": end}, "text": text.getText(begin, end)[:500]}))`, range ? JSON.stringify(range) : "null", { op: "select_text", range });
-      if (!out.ok) throw Object.assign(new ExecError(`select_text failed: ${out.code}`), { code: "select_text_failed", reason: out.code });
-      return { action_sent: true, strategy: "a11y", ...(range ? { selected: out.selected, text: out.text } : { caret: out.caret, characters: out.characters }) };
+      const out = await atspiTarget(target, { op: "select_text", range });
+      if (!out.ok) throw Object.assign(new ExecError(`select_text failed: ${out.code}`), {
+        code: "select_text_failed", reason: out.code,
+      });
+      return { action_sent: true, strategy: "a11y", ...(range?.[1] ? { selected: out.selected, text: out.text } : { caret: out.caret, characters: out.characters }) };
     },
     /** The focused control of the app with keyboard focus, or null when it has none or no AT-SPI presence. */
     focused_control: async () => {
       const owner = await keyboardOwner();
       if (!tools.pyatspi) return null; // without AT-SPI no control is recognized, as with an app that has none
-      let out = null;
-      if (agentCaps.pyatspi) {
-        const res = await agentCall("atspi_focused", { app_name: owner.name, pid: owner.pid > 0 ? owner.pid : 0 }, 10_000);
-        if (res?.ok) out = res;
-      }
-      if (!out) {
-        const r = await run(pythonBin, ["-c", PYATSPI_FOCUSED, owner.name, String(owner.pid > 0 ? owner.pid : 0)], { timeoutMs: 10_000 });
-        throwIfAborted();
-        out = tryJson(r.stdout.trim().split("\n").pop() ?? "", null);
-      }
+      const out = await probeControl("atspi_focused", owner);
       if (!out) throw Object.assign(new ExecError(`could not read the focused control in ${owner.name} (the AT-SPI probe did not answer)`), { code: "focused_control_unknown" });
       return out.control ? { ...out.control, app: { name: owner.name, pid: owner.pid } } : null;
     },
@@ -2190,19 +1976,8 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       };
     },
     perform_action: async ({ target, action }) => {
-      const body = `    a = found.queryAction()
-    names = [a.getName(i) for i in range(a.nActions)]
-    want = (extra or "click").lower()
-    match = next((n for n in names if n.lower() == want), None)
-    if match is None and want == "click":
-        match = next((n for n in names if n.lower() in ("click", "press", "activate")), None)
-    if match is None:
-        print(json.dumps({"ok": False, "code": "action_not_found: " + ",".join(names)}))
-    else:
-        a.doAction(names.index(match))
-        print(json.dumps({"ok": True, "sent": True}))`;
-      const out = await atspiResolve(target, body, String(action), { op: "perform_action", action: String(action) });
-      if (!out.ok) throw new ExecError(`perform_action failed: ${out.code}`);
+      const out = await atspiTarget(target, { op: "perform_action", action: String(action) });
+      if (!out.ok) throw Object.assign(new ExecError(`perform_action failed: ${out.code}`), { code: "perform_action_failed", reason: out.code });
       return { action_sent: true, strategy: "a11y", action };
     },
     read_clipboard: async () => {

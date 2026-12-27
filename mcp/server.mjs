@@ -14,7 +14,7 @@ import * as consent from "../src/consent.mjs";
 import { backendFor, installRemoteAgent, executorFor, appExec, closeAppSession, routeFingerprint, closeSshChannel, SESSION_ID, onLocalSessionReconnect, setSessionBlocks, syncSessionBlocks } from "../src/transport.mjs";
 import { spawnDockerComputer, destroyDockerComputer, destroySessionSpawns } from "../src/spawn.mjs";
 import { TOOLS, TOOL_NAMES, REQUIRED_ARGS, ELEMENT_ONLY_TARGET, READ_ONLY_TOOLS, REMOTE_TOOLS, BACKEND_METHOD, resolveTool, elementRefTarget, ELEMENT_REF_PATTERN, parseGrant, MERGED_EXPANSION, LEASE_GATED_TOOLS, UI_VIEWPORT_URI, listedTools } from "../src/tools.mjs";
-import { tryJson, withSignal, throwIfAborted, wait, currentSignal } from "../src/exec.mjs";
+import { tryJson, withSignal, throwIfAborted, wait, currentSignal, inputReceipt } from "../src/exec.mjs";
 import { inputRefusal, watchLease, HUMAN_DRIVING } from "../src/lease.mjs";
 import { APP_VERSION, helperStaleness, helperBuildDrift, liveHelperHealth, hello, setAppHostIdentity } from "../src/app-socket.mjs";
 import { launchRefusal } from "../src/launch-policy.mjs";
@@ -415,6 +415,7 @@ function receipt(computer, extra) {
 function fail(computer, code, message, extra = {}) {
   const hintSpec = recoveryHint(code, {
     ...extra,
+    textOnly: Boolean(GRANT && !GRANT.has("screenshot")),
     app_ref: extra.app_ref ?? extra.app ?? (computer ? boundApps.get(computer.id) : null),
   });
   let nextCall = null;
@@ -554,7 +555,9 @@ class ServerError extends Error {
 function currentRaster(computerId, rasterId) {
   const latest = lastRasters.get(computerId);
   const family = validRasters.get(computerId);
-  if (!latest && !family?.size) throw new ServerError("no_raster", "no screenshot bound on this computer yet — call screenshot first so pixel targets have a frame");
+  if (!latest && !family?.size) throw new ServerError("no_raster", GRANT && !GRANT.has("screenshot")
+    ? 'Pixel input needs a screenshot. This grant supports element refs or accessibility coordinates with space:"screen".'
+    : 'No screenshot bound. Capture one for pixel targets, or specify space:"screen" for accessibility points.');
   if (rasterId !== undefined) {
     if (typeof rasterId !== "string" || !rasterId || rasterId.length > 128) {
       throw new ServerError("bad_target", "raster_id must be the string returned by screenshot, zoom or OCR");
@@ -600,13 +603,14 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
   }
   if (target?.type === "element") {
     const { state, element, stateId } = resolveElement(target, computer);
+    const scope = state.windowPin ? { window_id: Number(state.windowPin.x11_window), window_pin: state.windowPin } : {};
     // The receipt must name the observation actually resolved — a bare index
     // binds the computer's latest state, so reporting `target.state_id` would
     // say "undefined" for the common case.
     const where = `state ${stateId} (${state.app_ref?.name ?? state.app_ref?.bundle_id ?? `pid ${state.app_ref?.pid}`})`;
     let fresh = null;
     if (resolve) {
-      const res = await resolve({ app_ref: state.app_ref, windowIndex: element.windowIndex ?? 0, path: element.path,
+      const res = await resolve({ ...scope, app_ref: state.app_ref, windowIndex: element.windowIndex ?? 0, path: element.path,
         ...(element.native_ref ? { native_ref: element.native_ref, role: element.role, label: element.label } : {}),
         ...(element.runtime_id ? { runtime_id: element.runtime_id, window_runtime_id: element.window_runtime_id, role: element.role, label: element.label } : {}) });
       const latestId = latestStateByComputer.get(computer.id);
@@ -629,7 +633,7 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
     if (kind === "semantic") {
       if (sink) sink.keyboardWindow = state.keyboardWindow;
       return {
-        app_ref: state.app_ref, windowIndex: element.windowIndex ?? 0, path: element.path,
+        ...scope, app_ref: state.app_ref, windowIndex: element.windowIndex ?? 0, path: element.path,
         strategy: "a11y", role: element.role, label: element.label, reacquired: false,
         ...(element.runtime_id ? { runtime_id: element.runtime_id, window_runtime_id: element.window_runtime_id } : {}),
         native_ref: element.native_ref,
@@ -645,7 +649,7 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
     // Keep the element identity as well as geometry: semantic clicks must not
     // substitute whichever element happens to occupy an oversized AX center.
     const c = { x: Math.round(pos.x + sz.w / 2), y: Math.round(pos.y + sz.h / 2) };
-    return { ...c, strategy: "a11y-center", role: element.role, label: element.label, app_ref: state.app_ref,
+    return { ...c, ...scope, strategy: "a11y-center", role: element.role, label: element.label, app_ref: state.app_ref,
       windowIndex: element.windowIndex ?? 0, path: element.path, native_ref: element.native_ref, reacquired: moved,
       ...(element.runtime_id ? { runtime_id: element.runtime_id, window_runtime_id: element.window_runtime_id } : {}) };
   }
@@ -707,8 +711,8 @@ function rememberState(computer, app_ref, result) {
   for (const key of ["pid", "bundle_id", "name"]) if (result[key] != null && result[key] !== "") resolved[key] = result[key];
   // Linux app refs are name-only. Keep the observed window separately so
   // an older element ref never inherits a newer observation's keyboard pin.
-  const keyboardWindow = result.auto_bound?.x11_window ? result.auto_bound : null;
-  appStates.set(id, { computerId: computer.id, app_ref: resolved, keyboardWindow, elements: result.elements ?? [], ts: Date.now() });
+  const keyboardWindow = result.window_pin ?? (result.auto_bound?.x11_window ? result.auto_bound : null);
+  appStates.set(id, { computerId: computer.id, app_ref: resolved, keyboardWindow, windowPin: result.window_pin, elements: result.elements ?? [], ts: Date.now() });
   latestStateByComputer.set(computer.id, id);
   if (appStates.size > 24) {
     for (const k of appStates.keys()) { appStates.delete(k); break; }
@@ -810,7 +814,10 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
     if (typeof rest.description === "string" && rest.description.trim() !== "" && ![rest.label, rest.value, rest.help].includes(rest.description)) row.description = rest.description.slice(0, 80);
     if (rest.focused === true) row.focused = true;
     if (rest.enabled === false) row.enabled = false;
-    if (rest.selected === true) row.selected = true;
+    if (rest.role === "table cell" && rest.value === "") row.value = "";
+    for (const key of ["selected", "checked", "text_runs", "text_runs_truncated"]) {
+      if (rest[key] !== undefined) row[key] = rest[key];
+    }
     if (typeof rest.expanded === "boolean") row.expanded = rest.expanded;
     if (rest.offscreen === true) row.offscreen = true;
     if (Array.isArray(rest.actions) && rest.actions.length > 0) row.actions = rest.actions;
@@ -931,7 +938,8 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null, roo
   const compact = args.detail === "compact" || args.compact === true;
   const detail = args.detail === "full" ? "full" : compact ? "compact" : "summary";
   const format = args.format === "markdown" ? "markdown" : "json";
-  const options = { detail, window_id: args.window_id ?? null, query: effectiveQuery ?? null, role: args.role ?? null,
+  const options = { detail, cell_range: args.cell_range ?? null, include_formatting: args.include_formatting === true,
+    window_id: args.window_id ?? null, query: effectiveQuery ?? null, role: args.role ?? null,
     interactive: args.interactive === true, exact: args.exact === true,
     limit: args.limit ?? null, offset: args.offset ?? 0, include_ocr: args.include_ocr === true,
     root: root ?? null };
@@ -965,7 +973,11 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null, roo
   if (format === "markdown") {
     const partialFooter = "[partial tree: listed controls are real; narrow with query, role, interactive:true, or root_ref]";
     const buildMd = (list, truncatedFlag, extra = {}) => {
-      const rendered = formatMarkdownTree(list, { rawElements: result.elements, stateId: state_id, presorted: true });
+      const grid = args.cell_range && compact && !args.include_formatting && list.every(el => el.role === "table cell");
+      const rendered = grid ? {
+        count: list.length,
+        markdown: list.map(el => `[${el.index}] ${el.label}=${el.value == null ? "?" : JSON.stringify(el.value)}${el.value_truncated ? "…" : ""}`).join("\n"),
+      } : formatMarkdownTree(list, { rawElements: result.elements, stateId: state_id, presorted: true });
       const treeMarkdown = result.truncated === true
         ? (rendered.markdown ? `${rendered.markdown}\n${partialFooter}` : partialFooter)
         : rendered.markdown;
@@ -986,6 +998,7 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null, roo
           : `Pass an element ref [s-...:<index>] as target. Refs pin this observation and computer; re-observe after UI changes.${webNote}`,
         ...extra,
       };
+      if (grid && state_id) out.note = 'Use state_id:index for each cell ref. "" means blank. Missing cells and ? are unknown.';
       delete out.elements;
       if (compact && out.ocr && args.include_ocr !== true) delete out.ocr;
       return out;
@@ -1106,7 +1119,7 @@ function parseObserveOption(computer, option, { defaultSince = false, checkGrant
     ...(option === true ? {} : option),
     computer: computer.id,
   };
-  if (Object.keys(obs).some((key) => !Object.hasOwn(TOOLS.find((tool) => tool.name === "get_app_state").inputSchema.properties, key))) {
+  if (Object.keys(obs).some((key) => key !== "name" && !Object.hasOwn(TOOLS.find((tool) => tool.name === "get_app_state").inputSchema.properties, key))) {
     throw new ServerError("bad_args", "observe accepts get_app_state arguments only");
   }
   validateToolArgs(computer, "get_app_state", obs);
@@ -1165,7 +1178,7 @@ async function runActions(computer, args, switched) {
  */
 function validateWaitArgs(args) {
   const { role } = args;
-  if (args.query != null && args.name != null) throw new ServerError("bad_args", "wait_for accepts query or name, not both");
+  if (args.query != null && args.name != null) throw new ServerError("bad_args", 'Use query for text and app_ref:{name:"app"} for the application. Omit top-level name when query is present.');
   const query = args.query !== undefined ? args.query : args.name;
   if (query == null && role == null) throw new ServerError("bad_args", "wait_for needs a query and/or role to watch for");
   if (query != null && typeof query !== "string") throw new ServerError("bad_args", "query must be a string");
@@ -2366,7 +2379,7 @@ async function callTool(params, bindWhen = null) {
         const invoke = async (tool, a) => {
           const r = await remoteCall({ tool, args: a }, { timeoutMs });
           if (!r.ok) {
-            const error = new ServerError(r.error?.code ?? "remote_error", r.error?.message ?? "remote agent failed");
+            const error = new ServerError(r.error?.code ?? "remote_error", r.error?.message ?? "remote agent failed", inputReceipt(r.error));
             // The helper's backend reported that input may already have landed.
             if (r.error?.request_dispatched === true) error.requestDispatched = true;
             throw error;
@@ -2630,6 +2643,10 @@ async function callTool(params, bindWhen = null) {
         }
       }
     }
+    if (name === "get_app_state" && data?.window_pin && !data.auto_bound && data.state_id) {
+      // A background read must not leave an older document as the implicit keyboard target.
+      boundApps.set(computer.id, data.window_pin);
+    }
     if (name !== "open_application" && data?.auto_bound?.pid) {
       boundApps.set(computer.id, data.auto_bound);
       if (data?.container) boundContainers.set(computer.id, { ...data.container });
@@ -2664,7 +2681,9 @@ async function callTool(params, bindWhen = null) {
     if (name === "open_application" && openObserveArgs) {
       try {
         const plat = computerPlatform(computer, resolvedBackend);
-        let obsArgs = openObserveArgs;
+        let obsArgs = plat === "linux" && data?.resolved?.x11_window
+          ? { ...openObserveArgs, app_ref: { name: data.resolved.name }, window_id: Number(data.resolved.x11_window) }
+          : openObserveArgs;
         let skipObserve = false;
         if (!data?.resolved && openObserveArgs.app_ref === undefined) {
           if (plat === "harmonyos") {
@@ -2918,9 +2937,29 @@ async function callTool(params, bindWhen = null) {
   }
 }
 
+function validCellRange(value) {
+  if (typeof value !== "string" || !/^[A-Z]{1,3}[1-9]\d{0,6}(?::[A-Z]{1,3}[1-9]\d{0,6})?$/i.test(value)) return false;
+  const [start, end = start] = value.toUpperCase().split(":").map(address => {
+    const column = address.match(/^[A-Z]+/)[0];
+    return [Array.from(column).reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0), Number(address.slice(column.length))];
+  });
+  return end[0] >= start[0] && end[0] <= 16384 && end[1] >= start[1] && end[1] <= 1048576 &&
+    (end[0] - start[0] + 1) * (end[1] - start[1] + 1) <= 1024;
+}
+
 // Shared side-effect-free argument checks. Live targets and backend constraints
 // remain dispatch-time checks, so a batch may retain earlier completed effects.
 function validateToolArgs(computer, name, out) {
+  if ((name === "get_app_state" || name === "get_value") && out.include_formatting !== undefined && typeof out.include_formatting !== "boolean") {
+    throw new ServerError("bad_args", "include_formatting must be boolean");
+  }
+  if (name === "get_app_state" && out.cell_range !== undefined && !validCellRange(out.cell_range)) {
+    throw new ServerError("bad_args", "cell_range needs a visible A1 range of up to 1024 cells, e.g. B1:E30");
+  }
+  if (name === "open_application" && out.window_id !== undefined &&
+      (computerPlatform(computer) !== "linux" || !Number.isSafeInteger(out.window_id) || out.window_id <= 1 || out.activate !== true || !out.name || out.url != null || out.pid != null || out.bundle_id != null)) {
+    throw new ServerError("bad_args", "Use name, window_id and activate:true for an existing X11 window");
+  }
   if (out.post_action_wait != null && !["default", "none"].includes(out.post_action_wait)) {
     throw new ServerError("bad_args", 'post_action_wait must be "default" or "none"');
   }
@@ -2940,7 +2979,7 @@ function validateToolArgs(computer, name, out) {
     if (out.offset != null && (!Number.isSafeInteger(out.offset) || out.offset < 0)) throw new ServerError("bad_args", "offset must be a non-negative integer");
     if (out.query != null && typeof out.query !== "string") throw new ServerError("bad_args", "query must be a string");
     if (out.name != null && typeof out.name !== "string") throw new ServerError("bad_args", "name must be a string");
-    if (out.query != null && out.name != null) throw new ServerError("bad_args", "pass query or name, not both");
+    if (out.query != null && out.name != null) throw new ServerError("bad_args", 'Use query for text and app_ref:{name:"app"} for the application. Omit top-level name when query is present.');
     if (out.role != null && typeof out.role !== "string") throw new ServerError("bad_args", "role must be a string");
     if (out.ocr_region != null && (!Array.isArray(out.ocr_region) || out.ocr_region.length !== 4)) throw new ServerError("bad_args", "ocr_region must be [x, y, w, h] in screen points");
     if (out.root_ref != null && out.parent_ref != null) throw new ServerError("bad_args", "pass root_ref or parent_ref, not both");
@@ -3055,6 +3094,12 @@ async function prepareArgs(computer, name, args, resolve, sink) {
         if (pidMismatch || bidMismatch) {
           throw new ServerError("bad_target", "root_ref belongs to a different application than app_ref — omit app_ref or pass a ref from the same app");
         }
+      }
+      if (state.windowPin) {
+        const id = Number(state.windowPin.x11_window);
+        if (out.window_id != null && out.window_id !== id) throw new ServerError("bad_target", "root_ref belongs to a different window");
+        out.window_id = id;
+        out.window_pin = state.windowPin;
       }
       out.root_window_index = element.windowIndex ?? 0;
       out.root_path = Array.isArray(element.path) ? element.path : [];

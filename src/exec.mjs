@@ -12,6 +12,16 @@ export const withSignal = (signal, fn) => requests.run({ signal }, fn);
 export function throwIfAborted(signal = currentSignal()) {
   if (signal?.aborted) throw Object.assign(new Error("computer request cancelled"), { code: "cancelled" });
 }
+// The helper and MCP boundary must agree about already delivered input.
+// Never merge arbitrary error fields from a remote computer into a receipt.
+export function inputReceipt(extra) {
+  const out = {};
+  if (extra?.action_sent === true) out.action_sent = true;
+  if (extra?.verified === false) out.verified = false;
+  if (Number.isSafeInteger(extra?.completed_repeats) && extra.completed_repeats >= 0) out.completed_repeats = extra.completed_repeats;
+  return out;
+}
+
 export async function wait(ms) {
   try { await delay(ms, undefined, { signal: currentSignal() ?? undefined }); }
   catch (err) { throwIfAborted(); throw err; }

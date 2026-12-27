@@ -133,6 +133,8 @@ function diffSemanticSignature(el, raw) {
     enabled: el.enabled === false || raw?.enabled === false ? false : true,
     selected: (el.selected ?? raw?.selected) === true,
     expanded: el.expanded ?? raw?.expanded ?? null,
+    checked: el.checked ?? raw?.checked ?? null,
+    text_runs: el.text_runs ?? raw?.text_runs ?? null,
     offscreen: (el.offscreen ?? raw?.offscreen) === true,
     actions,
   };
@@ -166,6 +168,9 @@ export function formatElementLine(el, { rawEl = null, stateId = null, prefix = "
   if (helpStr && helpStr !== label && helpStr !== valStr) line += ` help="${helpStr}"`;
   const desc = cleanInline(el.description ?? src.description ?? "", 80);
   if (desc && ![label, valStr, helpStr].includes(desc)) line += ` desc="${desc}"`;
+  const checked = el.checked ?? src.checked;
+  if (checked != null) line += checked === "mixed" ? " (mixed)" : checked ? " (checked)" : " (unchecked)";
+  if (Array.isArray(el.text_runs)) line += " styles=" + JSON.stringify(el.text_runs) + (el.text_runs_truncated ? "…" : "");
   if ((el.focused ?? src.focused) === true) line += " (focused)";
   if (el.enabled === false || src.enabled === false) line += " (disabled)";
   if ((el.selected ?? src.selected) === true) line += " (selected)";
