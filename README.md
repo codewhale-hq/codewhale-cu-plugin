@@ -7,11 +7,10 @@
 
 **By Codewhale · macOS beta (notarized app and source) · Windows experimental unsigned preview · Linux experimental: X11 verified on a virtual desktop (Xvfb + openbox) and in the Docker test image, from source; Wayland input on sway (verified on headless sway), other Wayland desktops observation only**
 
-The [0.16.3 release](https://github.com/codewhale-hq/codewhale-cu-plugin/releases/tag/v0.16.3)
-provides the notarized universal Mac app and an **unsigned Windows x64 preview**.
-The Windows ZIP bundles Node and includes setup instructions; it is intended
+Check the assets on [GitHub releases](https://github.com/codewhale-hq/codewhale-cu-plugin/releases)
+for the notarized universal Mac app or the **unsigned Windows x64 preview**.
+The Windows ZIP bundles Node and includes setup instructions. It is intended
 for testing, with physical-device, mixed-DPI and signing acceptance still open.
-
 
 Let Codewhale see and operate your apps — through whichever interface fits
 each step: app scripting (AppleScript/JXA) where apps ship a dictionary,
@@ -54,10 +53,9 @@ Install the helper and connect your host, or build from source:
    Recording), and run the background check. No terminal, no Node, no
    compiler needed.
 2. **Inside Codewhale.** Install the Mac app above, then use the
-   [Codewhale setup](#codewhale-cli-setup) for your installed CLI version.
-   The published CLI v0.10.2 has an older built-in plugin; installing the
-   marketplace entry does not replace it with this release. A helper app,
-   plugin bundle and CLI can have different versions.
+   [Codewhale setup](#codewhale-cli-setup) for your installed CLI. Some
+   builds include an older plugin that takes precedence over the marketplace
+   copy. The helper app, plugin bundle and CLI can have different versions.
 3. **From source.** Clone, test, install:
    ```bash
    git clone https://github.com/codewhale-hq/codewhale-cu-plugin
@@ -131,13 +129,10 @@ and expired observations refuse before input, even when labels match. See the
 [agent-desktop comparison](docs/AGENT_DESKTOP.md) and
 see [qualification and restrictions](docs/CUA_PARITY.md#october-31-macos-phase-3-source-candidate).
 
-**Status.** Release status is recorded in [CHANGELOG.md](CHANGELOG.md). The
-notarized Mac app is published on this repository's
-[GitHub releases](https://github.com/codewhale-hq/codewhale-cu-plugin/releases)
-(stable release: v0.16.3); remaining
-gates are tracked in [the release checklist](docs/RELEASE_CHECKLIST.md). The
-[setup page](https://codewhale.net/computer-use) offers the notarized disk
-image directly.
+**Status.** Check [GitHub releases](https://github.com/codewhale-hq/codewhale-cu-plugin/releases)
+for published builds. The [changelog](CHANGELOG.md) can include candidates.
+See the [release checklist](docs/RELEASE_CHECKLIST.md) for test results and
+remaining approval steps by version.
 
 The native setup panel, background check and updater require **macOS 13.5+**
 for the self-contained bundle. The source MCP server includes experimental
@@ -153,7 +148,7 @@ the cursor or taking focus where the app allows it. Everything else takes the
 foreground briefly, says so in the result, and restores the person's window
 and cursor. Windows semantic mutations bind the observed window and element
 runtime identities and refuse stale paths. See the
-[publication review](docs/PUBLICATION_REVIEW.md) and
+[original 0.3.1 publication review](docs/PUBLICATION_REVIEW.md) and
 [porting plan](docs/PORTING.md).
 The SSH route remains experimental. See the platform-specific
 [limitations](docs/LIMITATIONS.md).
@@ -193,15 +188,23 @@ only from a published stable release whose `release.json` receipt qualifies;
 the ZIP archive on the same release is what the in-app updater installs.
 The plugin marketplace links there, and the
 [setup page](https://codewhale.net/computer-use) offers the image directly.
-Release status is recorded in [CHANGELOG.md](CHANGELOG.md). To build and install
-from source instead, use door 3 in [Install](#install). See
+To build and install from source, use option 3 in [Install](#install). See
 [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) for the packaging,
 notarization and release procedure.
 
 ## Codewhale CLI setup
 
-For the published CLI v0.10.2, connect the current app's MCP server directly.
-The Mac app includes Node, so this route needs no separately installed runtime:
+First check [which plugin copy is running](docs/TROUBLESHOOTING.md#which-plugin-copy-is-running).
+
+**CLI without a built-in copy.** Install `computer-use` from the marketplace,
+inspect its capabilities, run the exact hash-bound trust confirmation, then
+enable it. The marketplace uses a reviewed version that can differ from the
+latest helper. The portable plugin requires Node 20 or newer on the host's PATH.
+
+**CLI with an older built-in copy.** Some v0.10.2 builds load that copy even
+when a newer marketplace version is installed. Disabling it alone does not
+select the marketplace version. On Mac, connect the app's MCP server directly.
+The app includes Node, so this route needs no separately installed runtime.
 
 ```bash
 APP="/Applications/Codewhale Computer Use.app"
@@ -220,17 +223,11 @@ missing permissions. Follow its setup hint if the helper is absent or
 unreachable; do not bypass it. A permission probe does not establish that
 arbitrary app actions work.
 
-The November 7 check used published CLI0.10.2 with the current installed
-CU0.16.1 server/helper: discovery and a real `request_access` call passed.
-A local synthetic model selected the call; no external model service or
-computer input was used. This was an existing-helper check, not a clean-Mac
-installation or an app-task qualification.
-
-On the unreleased CLI source candidate that removes the built-in copy, the
-ordinary marketplace route is available: install `computer-use`, inspect its
-capabilities, run the exact hash-bound trust confirmation, then enable it.
-See [catalog version and trust details](https://github.com/codewhale-hq/Codewhale/blob/main/docs/PLUGIN_MARKETPLACE.md#computer-use-across-versions).
-That source transition is not a published CLI migration.
+The November 7 check used CLI 0.10.2 and the installed Computer Use 0.16.1
+server and helper. Discovery and a real `request_access` call passed. A local
+synthetic model selected the call. The check used no external model service or
+computer input. It covered an existing helper only. Clean installation and app
+tasks were outside its scope.
 
 ## Developer quick start
 
@@ -239,7 +236,7 @@ your host at the server:
 
 | Host | Configuration |
 |---|---|
-| Codewhale | Use the [version-specific CLI setup](#codewhale-cli-setup); configure the current app directly over MCP on v0.10.2. |
+| Codewhale | Follow the [CLI setup](#codewhale-cli-setup) for your build’s plugin source. |
 | Kimi Code | Run `/plugins install /path/to/codewhale-cu-plugin`, then `/reload`. The native `kimi.plugin.json` registers the server and skills. |
 | DeepSeek Harness (`dsh`) | `dsh plugin --profile web add @codewhale/computer-use-dsh`, then link `skills/` into `~/.dsh/skills`. See [DeepSeek Harness](#deepseek-harness-dsh). |
 | Claude Code | `claude mcp add computer -- node /path/to/mcp/server.mjs` |

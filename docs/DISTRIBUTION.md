@@ -1,13 +1,14 @@
 # Plugin and native helper distribution
 
-Release status is recorded in [CHANGELOG.md](../CHANGELOG.md). Each stable
-release includes the notarized macOS helper and the portable plugin asset.
+Check [published releases](https://github.com/codewhale-hq/codewhale-cu-plugin/releases)
+for assets and the [release checklist](RELEASE_CHECKLIST.md) for qualification.
+The [changelog](../CHANGELOG.md) can include unpublished candidates.
 
-Computer Use is an ordinary plugin, installed and updated through Codewhale's
-**Connectors** from a stable published release using the existing plugin
-installer. The separate native helper owns macOS permissions, approval and
-Pause/Stop controls. Neither component is embedded in Engine, and neither
-requires an Engine release to update.
+In Codewhale, use **Connectors** to install or update the plugin from a
+reviewed catalog release. The separate native helper owns macOS permissions, approval
+and Pause/Stop controls. These components can update independently of Engine.
+Some older CLI builds give an embedded plugin precedence over user installs.
+See [CLI setup](../README.md#codewhale-cli-setup) before choosing a route.
 
 Since 0.13.0 each stable release carries a portable `computer-use.tar.gz` asset
 alongside the native installers. It supplies the plugin runtime, MCP entry point and skills for the
