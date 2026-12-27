@@ -932,11 +932,14 @@ print(json.dumps(probe(json.loads(sys.argv[2]))))`;
     if (target.windowIndex !== undefined && target.windowIndex !== 0) {
       throw Object.assign(new ExecError("Linux accessibility paths start at the app root"), { code: "unsupported_selector" });
     }
-    const win = target.window_id !== undefined ? await selectedWindow(target.window_id, name, target.window_pin, true) : null;
+    // Only a value read (and its read-only preflight) may inspect an inactive
+    // document. Never trust a caller's resolver flag for an edit.
+    const requireActive = action ? action.op !== "get_value" : target.read_only !== true;
+    const win = target.window_id !== undefined ? await selectedWindow(target.window_id, name, target.window_pin, requireActive) : null;
     await probeSession();
     need("python3", "accessibility elements (AT-SPI)");
     const command = action ? "atspi_action" : "atspi_resolve";
-    const mutation = action && action.op !== "get_value";
+    const mutation = action && requireActive;
     const attempt = async (pid) => {
       const request = {
         app_name: name, path: target.path ?? [], ...(pid ? { pid } : {}),

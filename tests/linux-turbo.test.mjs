@@ -821,6 +821,12 @@ test("X11 document selection verifies a unique live window and activates it only
       assert.equal(args.pid, first.pid);
       return { ok: true, found: true, name: "editor", elements: [], tree_pid: args.pid };
     }
+    if (cmd === "atspi_resolve") return { ok: true, found: true, element: { label: "Title" } };
+    if (cmd === "atspi_action") {
+      assert.equal(args.window_title, "Two");
+      assert.equal(args.op, "get_value");
+      return { ok: true, kind: "text", value: "Background" };
+    }
     if (cmd === "atspi_apps") return { ok: true, apps: [{ name: "editor", pid: 99 }] };
     throw Error(cmd);
   });
@@ -833,6 +839,12 @@ test("X11 document selection verifies a unique live window and activates it only
   const state = await backend.get_app_state(target);
   assert.equal(state.auto_bound, undefined);
   assert.equal(state.window_pin.title, "Two");
+  const pinned = { ...target, window_pin: state.window_pin, path: [1], read_only: true };
+  assert.equal((await backend.resolve_element(pinned)).element.label, "Title");
+  assert.equal((await backend.get_value({ target: pinned })).value, "Background");
+  await assert.rejects(backend.resolve_element({ ...pinned, read_only: false }), { code: "window_not_active" });
+  await assert.rejects(backend.set_value({ target: pinned, value: "Changed" }), { code: "window_not_active" });
+  assert.equal(active, first);
   await assert.rejects(backend.open_application({ name: "editor", window_id: 43 }), { code: "bad_args" });
   const opened = await backend.open_application({ name: "editor", window_id: 43, activate: true });
   assert.equal(opened.launched, false);

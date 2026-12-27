@@ -589,7 +589,7 @@ const REFUSED_BEFORE_LOOKING = new Set(["control_paused", "control_stopped", "ap
  * moved-but-identical elements are re-aimed at their fresh center
  * (sink.reacquired = true so the receipt can say target_reacquired).
  */
-async function normalizeTarget(computer, target, kind, resolve, sink) {
+async function normalizeTarget(computer, target, kind, resolve, sink, readOnly) {
   if (target?.type === "coordinate") {
     if (!Number.isFinite(target.x) || !Number.isFinite(target.y)) throw new ServerError("bad_target", "coordinates need a finite x and y");
     if (target.space === "screen") {
@@ -610,7 +610,7 @@ async function normalizeTarget(computer, target, kind, resolve, sink) {
     const where = `state ${stateId} (${state.app_ref?.name ?? state.app_ref?.bundle_id ?? `pid ${state.app_ref?.pid}`})`;
     let fresh = null;
     if (resolve) {
-      const res = await resolve({ ...scope, app_ref: state.app_ref, windowIndex: element.windowIndex ?? 0, path: element.path,
+      const res = await resolve({ ...scope, ...(readOnly && state.windowPin ? { read_only: true } : {}), app_ref: state.app_ref, windowIndex: element.windowIndex ?? 0, path: element.path,
         ...(element.native_ref ? { native_ref: element.native_ref, role: element.role, label: element.label } : {}),
         ...(element.runtime_id ? { runtime_id: element.runtime_id, window_runtime_id: element.window_runtime_id, role: element.role, label: element.label } : {}) });
       const latestId = latestStateByComputer.get(computer.id);
@@ -807,7 +807,7 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
     if (rest.value != null && String(rest.value) !== "") {
       const s = String(rest.value);
       row.value = s.slice(0, 200);
-      if (s.length > 200) row.value_truncated = true;
+      if (s.length > 200 || rest.value_truncated === true) row.value_truncated = true;
     }
     if (typeof rest.identifier === "string" && rest.identifier.trim() !== "") row.identifier = rest.identifier.slice(0, 80);
     if (typeof rest.help === "string" && rest.help.trim() !== "") row.help = rest.help.slice(0, 80);
@@ -3073,7 +3073,7 @@ async function prepareArgs(computer, name, args, resolve, sink) {
       throw new ServerError("bad_target", `${name} accepts element refs only — observe the control with get_app_state and pass its ref`);
     }
     const kind = key === "target" && semantic.has(name) ? "semantic" : "pointer";
-    out[key] = { ...given, ...(await normalizeTarget(computer, given, kind, resolve, sink)) };
+    out[key] = { ...given, ...(await normalizeTarget(computer, given, kind, resolve, sink, name === "get_value")) };
     delete out[key].raster_id;
   }
   if (KEYBOARD_INPUT_TOOLS.has(name)) {
