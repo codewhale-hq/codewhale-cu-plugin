@@ -181,23 +181,39 @@ function pathKey(winIdx, pathArr) {
   return `${winIdx ?? 0}:${JSON.stringify(pathArr)}`;
 }
 
-function comparePlace(a, b, windowRank) {
+function comparePlace(a, b, windowRank, sheets) {
   const window = (el) => (el.windowIndex === -1 ? Number.MAX_SAFE_INTEGER : windowRank.get(el.windowIndex ?? 0) ?? 0);
   if (window(a) !== window(b)) return window(a) - window(b);
-  for (let i = 0; i < Math.min(a.path.length, b.path.length); i += 1) if (a.path[i] !== b.path[i]) return a.path[i] - b.path[i];
+  for (let i = 0; i < Math.min(a.path.length, b.path.length); i += 1) {
+    if (a.path[i] === b.path[i]) continue;
+    if (sheets.size) {
+      const inSheet = (el) => sheets.has(pathKey(el.windowIndex, el.path.slice(0, i + 1)));
+      const priority = Number(inSheet(b)) - Number(inSheet(a));
+      if (priority) return priority;
+    }
+    return a.path[i] - b.path[i];
+  }
   return a.path.length - b.path.length;
 }
 
-export function readingOrder(elements, rawElements) {
+export function readingOrder(elements, rawElements, { sheetsFirst = true } = {}) {
   const raw = new Map((rawElements ?? []).map((el, i) => [el?.index ?? i, el]));
   const place = (el) => raw.get(el.index) ?? el;
   if (!elements.every((el) => Array.isArray(place(el).path))) return elements;
   const windowRank = new Map();
-  for (const el of rawElements ?? elements) if (!windowRank.has(el?.windowIndex ?? 0)) windowRank.set(el?.windowIndex ?? 0, windowRank.size);
-  return [...elements].sort((a, b) => comparePlace(place(a), place(b), windowRank));
+  const sheets = new Set();
+  for (const el of rawElements ?? elements) {
+    if (!windowRank.has(el?.windowIndex ?? 0)) windowRank.set(el?.windowIndex ?? 0, windowRank.size);
+    // A Mac sheet blocks its siblings. Show its subtree before a long list
+    // behind it can consume the first page. Leave native paths and refs intact.
+    if (sheetsFirst && el?.role === "AXSheet" && !el.offscreen && Array.isArray(el.path)) {
+      sheets.add(pathKey(el.windowIndex, el.path));
+    }
+  }
+  return [...elements].sort((a, b) => comparePlace(place(a), place(b), windowRank, sheets));
 }
 
-export function formatMarkdownTree(elements, { rawElements = null, stateId = null, collapseWrappers = true } = {}) {
+export function formatMarkdownTree(elements, { rawElements = null, stateId = null, collapseWrappers = true, presorted = false } = {}) {
   const list = Array.isArray(elements) ? elements : [];
   const rawByIndex = new Map();
   const rawList = Array.isArray(rawElements) ? rawElements : list;
@@ -205,7 +221,8 @@ export function formatMarkdownTree(elements, { rawElements = null, stateId = nul
     const r = rawList[i];
     if (r && typeof r === "object") rawByIndex.set(r.index ?? i, r);
   }
-  const kept = readingOrder(collapseWrappers ? list.filter((el) => !isPassiveWrapper(rawByIndex.get(el.index) ?? el)) : list, rawList);
+  const visible = collapseWrappers ? list.filter((el) => !isPassiveWrapper(rawByIndex.get(el.index) ?? el)) : list;
+  const kept = presorted ? visible : readingOrder(visible, rawList);
   const emittedKeys = new Set();
   for (const el of kept) {
     const raw = rawByIndex.get(el.index) ?? el;

@@ -11,12 +11,12 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { run, runOk, ExecError, tryJson, have, withSignal, wait, throwIfAborted, currentSignal } from "../exec.mjs";
+import { runOk, ExecError, tryJson, withSignal, wait, throwIfAborted, currentSignal } from "../exec.mjs";
 import { stateDir } from "../registry.mjs";
 import { isStrict } from "../approval-mode.mjs";
 import { effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion, effectiveUnbranded, effectiveDemoMode } from "../settings.mjs";
 import * as consent from "../consent.mjs";
-import { createBrowser } from "../browser-cdp.mjs";
+import { browserMethods, createBrowser } from "../browser-cdp.mjs";
 import { chromiumPointer, clearCdpPool, hasCachedNegativeEndpoint } from "./darwin-chromium.mjs";
 import { liveMarker, isPromptProcess } from "../native-prompt.mjs";
 import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
@@ -152,6 +152,9 @@ export function nativeErrorCode(message) {
   if (/^user_busy:/.test(m)) return "user_busy";
   if (/^screen_locked:/.test(m)) return "screen_locked";
   if (/^element_stale:/.test(m)) return "element_stale";
+  if (/^editor_focus_unconfirmed:/.test(m)) return "editor_focus_unconfirmed";
+  if (/^select_text_failed:/.test(m)) return "select_text_failed";
+  if (/^selection_not_verified:/.test(m)) return "selection_not_verified";
   for (const code of ["pointer_reading_toolkit", "window_minimized", "chromium_pointer_unavailable", "drag_session_active", "drag_session_detected", "menu_item_not_found", "menu_item_disabled", "menu_item_ambiguous", "key_window_unconfirmed", "text_focus_unconfirmed", "sharing_stopped", "screen_recording_missing"]) if (m.startsWith(`${code}:`)) return code;
   if (/ambiguous/i.test(m)) return "window_ambiguous";
   if (/not capturable/i.test(m)) return "window_not_capturable";
@@ -544,11 +547,11 @@ export function create({ exec }) {
     }
   }
 
-  function assertBoundNotDenied(tool, safeArgs) {
+  function assertBoundNotDenied(tool, safeArgs, owner = state.inputApp) {
     if (BOUND_CLEANUP_OR_META_TOOLS.has(tool)) return;
     const ref = (EXPLICIT_APP_REF_TOOLS.has(tool) && safeArgs?.app_ref && typeof safeArgs.app_ref === "object")
       ? safeArgs.app_ref
-      : state.inputApp;
+      : owner;
     if (!ref) return;
     const keys = consent.appKeys(ref);
     if (keys.length && consent.decisionFor("local", keys, { pidName: ref.name ?? null }).state === "denied") {
@@ -909,7 +912,6 @@ export function create({ exec }) {
   async function rollbackBinding() {
     state.inputApp = null;
     state.foregroundInput = false;
-    state.explicitBackground = false;
     state.priorFrontApp = null;
     state.heldDrag = null;
     await detachContainer().catch(() => {});
@@ -1134,7 +1136,8 @@ export function create({ exec }) {
     assertSharingActive(tool);
     const safeArgs = stripInternalArgs(args);
     assertNotPrompt(safeArgs?.app_ref, safeArgs?.target?.app_ref, safeArgs?.from_target?.app_ref, safeArgs?.to?.app_ref, tool === "kill_app" ? safeArgs : null, state.inputApp);
-    assertBoundNotDenied(tool, safeArgs);
+    const inputOwner = state.inputApp ?? (tool === "select_text" ? safeArgs.target?.app_ref : null);
+    assertBoundNotDenied(tool, safeArgs, inputOwner);
     if (["bg_pointer", "hid_pointer", "bg_key"].includes(tool)) requireFocusControl();
     const effectiveForeground = opts.foreground_input === true || state.foregroundInput;
     if (tool === "type" && !effectiveForeground && isStrict() && (await native("input_capabilities"))?.background_focus_guard !== 1) {
@@ -1161,11 +1164,11 @@ export function create({ exec }) {
       }
     }
     const inputTool = GUARDED_TOOLS.has(tool) || (tool === "hit_test" && safeArgs.perform);
-    const guarded = inputTool && state.inputApp && !effectiveForeground;
+    const guarded = inputTool && inputOwner && !effectiveForeground;
     const intentional = (inputTool && effectiveForeground) || (tool === "app_info" && safeArgs.activate) || tool === "hid_pointer";
-    const link = await agent();
+    const link = tool === "permissions" && !sharedAgent?.alive ? null : await agent();
     if (intentional) await link?.request("intent");
-    const armed = guarded ? await link?.request("arm", { target_pid: state.inputApp.pid, awake_s: awakeSeconds }) : null;
+    const armed = guarded ? await link?.request("arm", { target_pid: inputOwner.pid, awake_s: awakeSeconds }) : null;
     let r;
     let helperStopped = false;
     try {
@@ -1174,7 +1177,7 @@ export function create({ exec }) {
         ...safeArgs,
         ...currentYieldArgs(wantsYield),
         ...(agentPointer ? { agent_pointer: agentPointer } : {}),
-        ...(state.inputApp ? { input_app_ref: state.inputApp } : {}),
+        ...(inputOwner ? { input_app_ref: inputOwner } : {}),
         foreground_input: effectiveForeground,
         ...(opts.activate_if_needed ? { activate_if_needed: true } : {}),
         ...(opts.allow_frontmost ? { allow_frontmost: true } : {}),
@@ -1187,7 +1190,7 @@ export function create({ exec }) {
         ? Math.min(120_000, Math.max(25_000, String(safeArgs?.text ?? "").length * 140 + 10_000))
         : opts.demo_mode && (tool === "bg_pointer" || tool === "hid_pointer")
           ? 45_000
-          : tool === "recognize_text" ? 12_000 : 20_000;
+          : tool === "recognize_text" ? 12_000 : tool === "permissions" ? 750 : 20_000;
       if (link?.nativeRpc && tool !== "recognize_text") {
         let reply = await link.request("execute", { tool, args: input }, rpcTimeoutMs, { signal: currentSignal() });
         if (!reply && !link.alive) {
@@ -1219,7 +1222,7 @@ export function create({ exec }) {
         await withSignal(null, () => detachContainer()).catch(() => {});
       }
       const postsPress = (tool === "key_event" && safeArgs.down) || ["type", "perform_action", "click_element", "scroll_element", "set_value", "focus_element", "select_text", "bg_pointer", "hid_pointer", "bg_key", "invoke_menu"].includes(tool) || (tool === "hit_test" && safeArgs.perform);
-      error.inputMayHaveBeenSent = postsPress && r.spawned === true && (r.aborted || r.timedOut || /^drag_session_detected:|^(?:menu )?accessibility .+ failed: -25204\b/.test(r.stderr));
+      error.inputMayHaveBeenSent = error.code === "selection_not_verified" || (postsPress && r.spawned === true && (r.aborted || r.timedOut || /^drag_session_detected:|^(?:menu )?accessibility .+ failed: -25204\b/.test(r.stderr)));
       if (error.inputMayHaveBeenSent) error.message += "; input may already have been sent — observe the target before doing anything else";
       throw error;
     }
@@ -1239,6 +1242,29 @@ export function create({ exec }) {
       try { await updatePreview(!previewVisible); } catch (error) { result.preview_error = error.message; }
     }
     return result;
+  }
+
+  async function selectTextRange(target, text_range) {
+    const pid = target.app_ref?.pid;
+    if (!Number.isInteger(pid) || pid <= 0 || (state.inputApp && pid !== state.inputApp.pid)) {
+      throw new ExecError("element does not belong to the bound application — open_application and observe again");
+    }
+    const result = await native("select_text", { target, text_range });
+    if (result?.verified !== true || !Array.isArray(result.text_range) || result.text_range.length !== 2
+        || result.text_range.some((n, i) => n !== text_range[i])) {
+      throw Object.assign(new ExecError("The selection was dispatched but the requested range could not be confirmed. Observe the field before editing or selecting again."), {
+        code: "selection_not_verified", inputMayHaveBeenSent: true,
+      });
+    }
+    return result;
+  }
+
+  async function readTextValue(target) {
+    const result = await native("get_value", { target });
+    if (result?.ok === false || typeof result?.value !== "string") {
+      throw Object.assign(new ExecError("The field's text could not be read. Observe the control before editing again."), { code: "text_value_unavailable" });
+    }
+    return result.value;
   }
 
   async function requireBackgroundActions() {
@@ -1755,7 +1781,6 @@ export function create({ exec }) {
     const holds = (x) => x.points && region[0] + region[2] / 2 >= x.points.x && region[0] + region[2] / 2 < x.points.x + x.points.w
       && region[1] + region[3] / 2 >= x.points.y && region[1] + region[3] / 2 < x.points.y + x.points.h;
     const d = displays ? ((region && displays.find(holds)) ?? displays.find((x) => x.index === (disp === "all" ? 1 : disp)) ?? displays[0]) : null;
-    const scale = d?.scale ?? 1;
     const raster = {
       file,
       ...(window ? {
@@ -2257,26 +2282,28 @@ export function create({ exec }) {
 
   // ---------- probe ----------
   async function probe() {
-    const caps = { screenshot: true, recording: true, accessibility_tree: true, clipboard: true, displays: true, app_script: true };
-    const perms = {};
+    let grants;
     try {
-      const ax = await native("permissions");
-      perms.accessibility = ax.trusted ? "granted" : "denied";
-    } catch { perms.accessibility = "denied_or_unavailable"; }
-    caps.accessibility_tree = perms.accessibility === "granted";
-    caps.raw_input = caps.accessibility_tree;
-    try {
-      const t = os.tmpdir() + `/cu-probe-${crypto.randomBytes(3).toString("hex")}.png`;
-      const r = await runL("screencapture", ["-x", "-R0,0,2,2", "-t", "png", t], { timeoutMs: 8_000 });
-      perms.screen_capture = r.code === 0 ? "ok" : "failed";
-      try { fs.rmSync(t, { force: true }); } catch {}
-    } catch { perms.screen_capture = "failed"; }
-    caps.screenshot = perms.screen_capture === "ok";
-    caps.recording = caps.screenshot;
-    const bundles = perms.screen_capture === "ok" ? [] : process.execPath.split(path.sep).filter((part) => part.endsWith(".app"));
+      grants = await native("permissions");
+    } catch (error) {
+      if (error?.code === "cancelled") throw error;
+    }
+    const status = (value, granted) => value === true ? granted : value === false ? "denied" : "unknown";
+    const perms = { accessibility: status(grants?.trusted, "granted"), screen_capture: status(grants?.screen_recording, "ok") };
+    const ax = perms.accessibility === "granted";
+    const capture = perms.screen_capture === "ok";
+    const caps = { screenshot: capture, recording: capture, accessibility_tree: ax, raw_input: ax, clipboard: true, displays: true, app_script: true };
+    const bundles = perms.screen_capture === "denied" ? process.execPath.split(path.sep).filter((part) => part.endsWith(".app")) : [];
     const screenRecordingApp = bundles[0]?.slice(0, -4);
     const setup = screenRecordingApp ? { screen_recording_app: screenRecordingApp, setup_hint: `Ask the person to turn on ${screenRecordingApp} in System Settings > Privacy & Security > Screen & System Audio Recording${bundles.length > 1 ? `. macOS grants screen capture to ${screenRecordingApp} because Computer Use runs inside it` : ""}, then quit and reopen it.` } : {};
-    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: perms.accessibility === "granted" && perms.screen_capture === "ok" ? "Ready. Apps are read and controlled in the background; the person keeps their pointer and front app unless you pass activate:true." : "Computer Use needs Accessibility and Screen & System Audio Recording access. The person grants both in System Settings > Privacy & Security." };
+    const missing = [];
+    if (perms.accessibility === "denied") missing.push("Accessibility");
+    if (perms.screen_capture === "denied") missing.push("Screen & System Audio Recording");
+    const notes = [];
+    if (ax && capture) notes.push("Ready. Apps are read and controlled in the background. The person keeps their pointer and front app unless you pass activate:true.");
+    if (missing.length) notes.push(`Grant ${missing.join(" and ")} access in System Settings > Privacy & Security.`);
+    if (Object.values(perms).includes("unknown")) notes.push("The helper could not check all permissions. Retry request_access to check the unknown status.");
+    return { platform: "darwin", capabilities: caps, permissions: perms, ...setup, note: notes.join(" ") };
   }
 
   const api = {
@@ -2336,7 +2363,7 @@ export function create({ exec }) {
       return r?.control ? { ...r.control, app: state.inputApp ? { ...state.inputApp } : (r.app ?? null) } : null;
     },
     open_application: openApplication,
-    get_app_state: async ({ app_ref, detail, depth, window_id, query, role, interactive, root_window_index, root_path, max_elements, max_depth, timeout_ms, include_hidden, include_ocr = false, ocr_region } = {}) => {
+    get_app_state: async ({ app_ref, detail, window_id, query, role, interactive, root_window_index, root_path, max_elements, max_depth, timeout_ms, include_hidden, include_ocr = false, ocr_region } = {}) => {
       const t0 = Date.now();
       const t = await native("get_app_state", {
         app_ref: app_ref === undefined ? state.inputApp ?? undefined : app_ref,
@@ -2645,6 +2672,12 @@ export function create({ exec }) {
       try {
         const res = await native("type", safe, demoOpts);
         if (useDemo) noteDemoActionDone();
+        if (res?.verification_scope === "editor-value" && res.verified !== true) {
+          const detail = res.interrupted ? `Input stopped after ${res.chars} UTF-16 units.` : "Editor text could not be confirmed.";
+          throw Object.assign(new ExecError(`${detail} Observe before continuing. Do not repeat text that already arrived.`), {
+            code: "editor_focus_unconfirmed", inputMayHaveBeenSent: true,
+          });
+        }
         return res;
       } catch (error) {
         if (!state.foregroundInput && canForegroundFallback() && isRecoverableBackgroundError(error)) {
@@ -2655,7 +2688,7 @@ export function create({ exec }) {
         throw error;
       }
     },
-    key: async ({ text, repeat = 1, target } = {}) => {
+    key: async ({ text, repeat = 1, target, expected_editor } = {}) => {
       assertUnboundAllowed();
       const { flags, code, key, char } = parseChord(text);
       const n = Math.max(1, Math.min(100, repeat));
@@ -2663,6 +2696,9 @@ export function create({ exec }) {
       const paceDemo = useDemo && shouldPaceDemo();
       if (paceDemo) await demoBeat();
       const repeatGap = () => (paceDemo ? 55 + Math.floor(Math.random() * 35) : 30);
+      if (expected_editor && (!state.inputApp || state.foregroundInput || isStrict() || n !== 1 || code !== 36 || flags !== 0)) {
+        throw Object.assign(new ExecError("The editor binding changed before Return. Observe before continuing."), { code: "editor_focus_unconfirmed" });
+      }
       if (!state.inputApp && canForegroundFallback()) {
         let yieldMs = 0;
         let receipt = {};
@@ -2696,9 +2732,9 @@ export function create({ exec }) {
         let press;
         if (routed && !usedFallback) {
           try {
-            press = await native("bg_key", { code, flags, ...char, ...(target != null ? { target } : {}) });
+            press = await native("bg_key", { code, flags, ...char, ...(target != null ? { target } : {}), ...(expected_editor ? { expected_editor } : {}) });
           } catch (error) {
-            if (!state.foregroundInput && canForegroundFallback() && isRecoverableBackgroundError(error)) {
+            if (!expected_editor && !state.foregroundInput && canForegroundFallback() && isRecoverableBackgroundError(error)) {
               usedFallback = true;
               fallbackFrom = error.code ?? "background_unavailable";
               press = await withPressedKey(code, flags, char, () => (paceDemo ? wait(18 + Math.floor(Math.random() * 18)) : undefined), { foreground_input: true, activate_if_needed: Boolean(state.inputApp), allow_frontmost: !state.inputApp });
@@ -2709,6 +2745,10 @@ export function create({ exec }) {
         }
         receipt = press ?? {};
         if (Number.isFinite(press?.yield_ms)) yieldMs = Math.max(yieldMs, press.yield_ms);
+        if (receipt.verified === false && ["editor-opened", "editor-closed"].includes(receipt.verification_scope)) {
+          if (useDemo) noteDemoActionDone();
+          return { ...receipt, action_sent: true, key, repeat: i + 1 };
+        }
         if (i < n - 1) await wait(repeatGap());
       }
       if (useDemo) noteDemoActionDone();
@@ -2739,21 +2779,16 @@ export function create({ exec }) {
           if (pt) cursorTarget = { ...target, x: pt.x, y: pt.y };
         }
         if (direct !== true && demoHumanize() && shouldPaceDemo() && typeof value === "string" && ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXWebArea"].includes(target.role)) {
+          let clicked = false;
           try {
             await demoBeat();
             await requireBackgroundActions();
             await native("click_element", { target: cursorTarget });
-            const cur = await native("get_value", { target }).catch(() => null);
-            const existing = typeof cur?.value === "string" ? cur.value : "";
+            clicked = true;
+            const existing = await readTextValue(target);
             if (existing.length > 0) {
-              try {
-                await native("select_text", { target, text_range: [0, existing.length] });
-              } catch (selErr) {
-                if (NON_FALLBACK_ELEMENT_CODES.has(selErr?.code)) throw selErr;
-                if (state.foregroundInput) await withPressedKey(KEY_CODES.a, MODIFIERS.cmd, { char: "a" }, () => wait(22));
-                else await native("bg_key", { code: KEY_CODES.a, flags: MODIFIERS.cmd, char: "a", target });
-              }
               await wait(55 + Math.floor(Math.random() * 45));
+              await selectTextRange(target, [0, existing.length]);
             }
             if (value.length === 0) {
               if (existing.length > 0) {
@@ -2764,8 +2799,7 @@ export function create({ exec }) {
               await native("type", { text: value, delivery: "events", target: cursorTarget }, { demo_mode: true });
             }
             noteDemoActionDone();
-            const afterRead = await native("get_value", { target }).catch(() => null);
-            const after = afterRead?.value ?? null;
+            const after = await readTextValue(target);
             const verified = after === value;
             return {
               action_sent: true,
@@ -2779,6 +2813,7 @@ export function create({ exec }) {
               ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}),
             };
           } catch (demoErr) {
+            if (clicked) demoErr.inputMayHaveBeenSent = true;
             if (demoErr?.inputMayHaveBeenSent || NON_FALLBACK_ELEMENT_CODES.has(demoErr?.code) || !isRecoverableBackgroundError(demoErr)) {
               throw demoErr;
             }
@@ -2788,7 +2823,7 @@ export function create({ exec }) {
         return { ...res, ...(demoActive() ? { demo_mode: true } : {}), ...(autoBound ? { auto_bound: autoBound.app, ...(autoBound.container ? { container: autoBound.container } : {}) } : {}) };
       } catch (error) {
         if (autoBound) await withSignal(null, () => rollbackBinding()).catch(() => {});
-        if (!/web area/i.test(error.message)) throw error;
+        if (error.inputMayHaveBeenSent || !/web area/i.test(error.message)) throw error;
         requireForegroundInput();
         throw Object.assign(new ExecError("Update Computer Use for literal web text replacement; the installed helper cannot preserve and verify the requested text"), { code: "app_upgrade_required" });
       }
@@ -2819,7 +2854,7 @@ export function create({ exec }) {
       const hasAppRef = target.app_ref && typeof target.app_ref === "object" && Object.keys(target.app_ref).length > 0;
       const bound = hasAppRef ? target : (state.inputApp ? { ...target, app_ref: state.inputApp } : null);
       if (!bound) throw new ExecError("element does not belong to the bound application — open_application and observe again");
-      return native("select_text", { target: bound, text_range });
+      return selectTextRange(bound, text_range);
     },
     perform_action: async ({ target, action } = {}) => {
       if (target?.type !== "element") throw new ExecError("perform_action needs an element target — {type:'element',index} from get_app_state");
@@ -2888,18 +2923,7 @@ export function create({ exec }) {
       }
       return res;
     },
-    browser_start: browser.start,
-    browser_status: browser.status,
-    browser_navigate: browser.navigate,
-    browser_snapshot: browser.snapshot,
-    browser_click: browser.click,
-    browser_control: browser.control,
-    browser_type: browser.type,
-    browser_key: browser.key,
-    browser_scroll: browser.scroll,
-    browser_wait: browser.wait,
-    browser_screenshot: browser.screenshot,
-    browser_stop: browser.stop,
+    ...browserMethods(browser),
     releaseInput: async () => {
       state.heldDrag = null;
       stopPreviewLoop();

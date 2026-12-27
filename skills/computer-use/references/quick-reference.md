@@ -17,10 +17,12 @@ Use `run_actions {steps, app_ref?, window_id?, delay_ms?, observe?, computer?}` 
 on the step, except `screenshot` with `display`/`region`), `find`, `wait_for`,
 `expect`, and final `observe`.
 
-Step forms:
-- Canonical: `{tool, arguments|args, find?, wait_for?, expect?}`
-- Shorthand action: `{click|type|pointer|key: {..., find?}, find?, wait_for?, expect?}`
-- Check-only: `{wait_for?, expect?}`
+Choose one action format per step. Attach `wait_for` before an action or `expect` after it. You can also use a step with just these checks.
+
+- Put the action name in `tool` and its fields in `args` or `arguments`, e.g. `{"tool":"key","args":{"text":"tab"}}`.
+- The shorthand forms are `click`, `type`, `pointer` and `key`, e.g. `{"click":{"name":"Continue","role":"button"}}`.
+- A click needs a target or a selector. Typing and keystrokes require `text`. A pointer step requires `action`.
+- Selectors, checks and final observations require `get_app_state`. If the session lacks that grant, the batch stops before sending input.
 
 Step resolution and checks:
 - `find`: single selector `{query|name, role?, exact?, interactive?, nth?, timeout_ms? (0..10000, default 3000), app_ref?, window_id?, root_ref?}` or target-field map `{target?, from_target?, to?}` sharing an app/window/root scope (for drags, resolves both ends from one observation). Multi-hit tie-breaking prefers an exact case-insensitive label/title match, then action-compatible roles (editable for `type`/`set_value`/`select_text`, clickable for `click`/`perform_action`). Ambiguity or staleness stops input.
@@ -43,7 +45,7 @@ Use `run_script {code, timeout_ms? (100..120000, default 30000), max_calls? (1..
 - **Reliability & safety:** Calls enforce all normal permission, blocklist, and confirmation gates; code is redacted in trajectories. `kill_app`, `run_script`, `trajectory_replay`, `ui_live_frame`, `ui_control`, consent decisions, and switching computers are forbidden inside scripts. Actions default to batched pacing unless `post_action_wait` is passed, recover once from pre-input `element_stale` (`stale_ref_recovered: true`), and auto-stop any active recordings if the script throws or times out.
 - **Receipt:** Returns `result`, `calls_count`, `elapsed_ms`, `action_sent`, `outcome_unknown`, `trace` (up to 50 `{step, tool, ok, elapsed_ms, target?, error_code?}` entries; `trace_truncated: true` if capped), and `logs` (up to 100 lines).
 
-Repeated direct single actions receive a `batch_nudge` every 2 single actions recommending `run_actions` or `run_script`. Host composition runtimes (e.g. Codewhale `execute_tools`) remain available for cross-tool workflows; keep consent decisions and interactive approvals as direct calls, and stop on denials, cancellation, or unknown input delivery.
+After two single actions, the response may include a `hint` to check the expected change. Stop when the goal is verified. The hint recommends only batching or scripting tools available in this session. Keep approval decisions as direct calls and stop on denials, cancellation or unknown input delivery.
 
 ## Observe, act, verify (full loop)
 
@@ -102,7 +104,7 @@ waiting on explicit UI conditions (`wait_for`/`expect`).
 
 ## Apps & computers
 
-- `open_application {name|bundle_id|pid, url?, activate?, observe?, post_action_wait?}` — bind the target app in background `"window"` container mode by default (launching if needed; opt into virtual display with `CODEWHALE_CU_CONTAINER=virtual`; never shell-launch GUI apps). `observe:true` or a `get_app_state` object observes in one round-trip; `app_not_found` when the selector resolves nowhere.
+- `open_application {name|bundle_id|pid, url?, activate?, observe?, post_action_wait?}` — bind the target app in background `"window"` container mode by default (launching if needed; opt into virtual display with `CODEWHALE_CU_CONTAINER=virtual`; never shell-launch GUI apps). `observe:true` or a `get_app_state` object observes in one round-trip. With the screenshot grant, `observe:{include_screenshot:true}` returns the image inline and its ID in `observation.raster_id`. A missing app returns `app_not_found`.
 - `list_apps {installed:true}` — installed catalog (openable apps, running or not, one subdirectory deep).
 - `kill_app {name|bundle_id|pid, force?}` — quit an app (forbidden inside `run_script`); refuses ambiguous matches (pass `pid`) and the helper. Linux closes the window first (`still_running` if refused; `force:true` sends SIGKILL).
 - `set_window_frame {app_ref?, window_id, frame:{x,y,w,h}}` — move/resize one window across macOS, Windows, and Linux (X11/Wayland); returns before/after readback and `verified`.

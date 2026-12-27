@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { throwIfAborted, wait } from "./exec.mjs";
-import { elementRefTarget } from "./tools.mjs";
+import { elementRefTarget, SHORTHAND_ACTIONS, MERGED_EXPANSION } from "./tools.mjs";
+import { normalizeAppName } from "./consent.mjs";
 import { roleMatches } from "./observation-format.mjs";
 
 export const MAX_BATCH_STEPS = 64;
@@ -11,7 +12,6 @@ export const MAX_FIND_TIMEOUT_MS = 10_000;
 export const STALE_RECOVERY_TIMEOUT_MS = 1_500;
 export const MAX_EXPECT_CHECKS = 4;
 
-const SHORTHAND_ACTIONS = ["click", "type", "pointer", "key"];
 const FIND_KEYS = new Set(["query", "name", "role", "exact", "interactive", "app_ref", "window_id", "root_ref", "timeout_ms", "nth"]);
 const EDITABLE_FIND_ROLES = new Set([
   "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField",
@@ -33,7 +33,7 @@ const CLICKABLE_FIND_ROLES = new Set([
   "Button", "MenuItem", "CheckBox", "RadioButton", "Hyperlink", "TabItem", "ListItem", "TreeItem",
 ]);
 const EDIT_FIND_TOOLS = new Set(["type", "set_value", "select_text"]);
-const CLICK_FIND_TOOLS = new Set(["click", "left_click", "double_click", "triple_click", "right_click", "middle_click", "perform_action"]);
+const CLICK_FIND_TOOLS = new Set(["click", ...MERGED_EXPANSION.click, "perform_action"]);
 const CHECK_KEYS = new Set([
   "query", "name", "role", "text", "gone", "value", "value_contains",
   "enabled", "focused", "exact", "interactive", "app_ref", "window_id",
@@ -47,6 +47,20 @@ const FATAL_POLL_CODES = new Set([
 
 function isPlainObject(v) {
   return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
+// Validate syntax only. A preceding step may create the raster or observation.
+function validClickTarget(target) {
+  if (typeof target === "string") return elementRefTarget(target) !== null;
+  if (!isPlainObject(target)) return false;
+  if (target.type === "element") {
+    return Number.isSafeInteger(target.index) && target.index >= 0 &&
+      (target.state_id === undefined || (typeof target.state_id === "string" && target.state_id.length > 0));
+  }
+  if (target.type !== "coordinate" || !Number.isFinite(target.x) || !Number.isFinite(target.y)) return false;
+  if (target.space === "screen") return target.raster_id === undefined;
+  return (target.space === undefined || target.space === "raster") && target.x >= 0 && target.y >= 0 &&
+    (target.raster_id === undefined || (typeof target.raster_id === "string" && target.raster_id.length > 0 && target.raster_id.length <= 128));
 }
 
 function actionCompatibleHits(hits, toolName) {
@@ -324,6 +338,9 @@ export function validateBatchPlan(args, ctx) {
       if (resolved.args[field] == null && !Object.hasOwn(finds, field)) {
         throw new ServerError("bad_args", `step ${i} ${tool} requires "${field}"`);
       }
+    }
+    if (MERGED_EXPANSION.click.includes(resolved.name) && !finds.target && !validClickTarget(resolved.args.target)) {
+      throw new ServerError("bad_args", `step ${i} ${tool} needs a returned element ref, an element index or a coordinate target with x and y`);
     }
     return { tool, resolvedName: resolved.name, arguments: stepInput, finds, preWait, expects };
   });
@@ -620,6 +637,37 @@ function compactStepReceipt(body) {
   return out;
 }
 
+export function sameApp(ref, bound) {
+  if (Number.isInteger(ref.pid) && Number.isInteger(bound.pid)) return ref.pid === bound.pid;
+  if (ref.bundle_id && bound.bundle_id) {
+    return String(ref.bundle_id).trim().toLowerCase() === String(bound.bundle_id).trim().toLowerCase();
+  }
+  const name = normalizeAppName(ref.name);
+  return name !== "" && name.toLowerCase() === normalizeAppName(bound.name).toLowerCase();
+}
+
+const KEYBOARD_TOOLS = new Set(["type", "key", "hold_key"]);
+
+/**
+ * Keys without a target go to the open application, or to whatever window is
+ * in front when none is open. A batch that names an app must not type into
+ * another one, so say why nothing can be sent, or return null when it can.
+ */
+async function misdirectedKeys(computer, scope, { boundApp, resolveAppIdentity }) {
+  const bound = boundApp(computer.id);
+  const { app_ref: ref } = scope;
+  const label = (app) => app.name ?? app.bundle_id ?? `pid ${app.pid}`;
+  if (bound && (!ref || sameApp(ref, bound))) return null;
+  // Resolve aliases only when the request doesn't contradict a known ID.
+  // A lookup by name must never override a different explicit process.
+  if (bound && !(ref.pid != null && bound.pid != null) && !(ref.bundle_id && bound.bundle_id)) {
+    const named = await resolveAppIdentity(computer, ref);
+    if (named && sameApp(named, bound)) return null;
+  }
+  const where = bound ? `keys now go to ${label(bound)}` : "no application is open for input, so keys would go to whatever window is in front";
+  return `this batch names ${ref ? label(ref) : `window ${scope.window_id}`}, but ${where}; nothing was sent for this step. Call open_application for that app first, or pass an element as target.`;
+}
+
 export async function executeBatch(computer, args, switched, ctx) {
   const {
     callTool, filterElements, appStates, parseObserveOption, prepareArgs,
@@ -629,7 +677,7 @@ export async function executeBatch(computer, args, switched, ctx) {
   try {
     plan = validateBatchPlan(args, { ...ctx, computer });
     if (args.observe !== undefined && args.observe !== false) {
-      observe = parseObserveOption(computer, args.observe, { defaultSince: true });
+      observe = parseObserveOption(computer, args.observe, { defaultSince: true, checkGrant: true });
       if (plan.defaultScope) {
         if (observe.app_ref === undefined && plan.defaultScope.app_ref !== undefined) observe.app_ref = plan.defaultScope.app_ref;
         if (observe.window_id === undefined && plan.defaultScope.window_id !== undefined) observe.window_id = plan.defaultScope.window_id;
@@ -727,6 +775,14 @@ export async function executeBatch(computer, args, switched, ctx) {
           isError = true;
         } else {
           Object.assign(input, found.resolvedTargets);
+        }
+      }
+
+      if (!body && plan.defaultScope && KEYBOARD_TOOLS.has(step.resolvedName) && input.target == null) {
+        const refusal = await misdirectedKeys(computer, plan.defaultScope, ctx);
+        if (refusal) {
+          body = fail(computer, "app_not_bound", refusal, { phase: "action", action_sent: false });
+          isError = true;
         }
       }
 

@@ -388,24 +388,6 @@ export function revokeAllows(computerId) {
   for (const [key, entry] of sm ?? []) if (entry.decision !== "deny") sm.delete(key);
 }
 
-const launched = new Map();
-export function noteLaunched(computerId, app) {
-  if (!Number.isInteger(app?.pid) || app.pid <= 0) return;
-  const key = sessionKey(computerId);
-  if (!launched.has(key)) launched.set(key, new Map());
-  launched.get(key).set(app.pid, { bundle_id: app.bundle_id ?? null, name: app.name ?? null });
-}
-export function ownsKill(computerId, apps, want) {
-  const stripped = (name) => normalizeAppName(name).toLowerCase();
-  const hits = (Array.isArray(apps) ? apps : []).filter((a) => (want.pid == null || a.pid === want.pid)
-    && (!want.bundle_id || String(a.bundle_id ?? "").toLowerCase() === String(want.bundle_id).trim().toLowerCase())
-    && (!want.name || stripped(a.name) === stripped(want.name)));
-  if (hits.length !== 1) return false;
-  const entry = launched.get(sessionKey(computerId))?.get(hits[0].pid);
-  return !!entry && entry.bundle_id === (hits[0].bundle_id ?? null) && entry.name === (hits[0].name ?? null);
-}
-export const KILL_NOT_OWNED = "Computer Use quits only apps it launched in this session. Ask the user to quit this app themselves; in strict approval mode they can allow it for this app.";
-
 export function holdsDeny(computerId, keys) {
   const sm = session.get(sessionKey(computerId));
   const saved = persistedEntries(computerId);
@@ -478,6 +460,5 @@ export function dropSession(computerId, { keepDenials = false } = {}) {
   const denied = keepDenials ? [...(session.get(sessionKey(computerId)) ?? [])].filter(([, entry]) => entry.decision === "deny") : [];
   session.delete(sessionKey(computerId));
   if (denied.length) session.set(sessionKey(computerId), new Map(denied));
-  launched.delete(sessionKey(computerId));
   if (computerId === "local") hostAccess.delete(currentSession());
 }

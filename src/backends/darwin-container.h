@@ -61,14 +61,17 @@ static BOOL cuResolveCoreVideo(void) {
   return cuCVLock && cuCVUnlock && cuCVBase && cuCVWidth && cuCVHeight && cuCVBytesPerRow;
 }
 
-static BOOL cuIsSharingIndicatorWindow(NSDictionary *w) {
+static BOOL cuHasSharingIndicatorShape(NSDictionary *w) {
   if(![w isKindOfClass:NSDictionary.class]) return NO;
-  if([w[(__bridge NSString *)kCGWindowLayer] intValue] != 0) return NO;
   CGRect b = CGRectZero;
   if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], &b)) return NO;
   if(b.size.width < 10 || b.size.height < 10 || b.size.width > 120 || b.size.height > 40) return NO;
   NSString *name = w[(__bridge NSString *)kCGWindowName];
   return [name isKindOfClass:NSString.class] && [name isEqual:@"Window"];
+}
+
+static BOOL cuIsSharingIndicatorWindow(NSDictionary *w) {
+  return cuHasSharingIndicatorShape(w) && [w[(__bridge NSString *)kCGWindowLayer] intValue] == 0;
 }
 
 static id cuContainerDisplay = nil;
@@ -810,24 +813,6 @@ static id cuFindAXWindow(AXUIElementRef appEl, pid_t pid, uint32_t wantWid, CGRe
         return w;
       }
     }
-    if(!CGRectIsEmpty(fallbackFrame)) {
-      for(id w in wins) {
-        AXUIElementRef ref = (__bridge AXUIElementRef)w;
-        CGRect f = CGRectZero;
-        if(!cuFrame(ref, &f)) continue;
-        id minVal = attr(ref, @"AXMinimized");
-        BOOL isMin = [minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
-        if(isMin && !includeMinimized) continue;
-        uint32_t wid = cuWindowIdForAX(w, pid);
-        if(!isMin && cuIsAXWindowSharingIndicator(ref, f, wid)) continue;
-        if(fabs(f.origin.x - fallbackFrame.origin.x) < 4 && fabs(f.origin.y - fallbackFrame.origin.y) < 4 &&
-           fabs(f.size.width - fallbackFrame.size.width) < 4 && fabs(f.size.height - fallbackFrame.size.height) < 4) {
-          if(outWid) *outWid = wid;
-          return w;
-        }
-      }
-    }
-    return nil;
   }
   if(!CGRectIsEmpty(fallbackFrame)) {
     for(id w in wins) {
@@ -846,6 +831,7 @@ static id cuFindAXWindow(AXUIElementRef appEl, pid_t pid, uint32_t wantWid, CGRe
       }
     }
   }
+  if(wantWid > 0) return nil; // Never substitute the primary window for a specified ID.
   return cuSelectPrimaryAXWindow(appEl, wins, pid, 0, NULL, outWid, NULL);
 }
 

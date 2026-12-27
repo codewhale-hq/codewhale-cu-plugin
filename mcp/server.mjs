@@ -13,7 +13,7 @@ import * as registry from "../src/registry.mjs";
 import * as consent from "../src/consent.mjs";
 import { backendFor, installRemoteAgent, executorFor, appExec, closeAppSession, routeFingerprint, closeSshChannel, SESSION_ID, onLocalSessionReconnect, setSessionBlocks, syncSessionBlocks } from "../src/transport.mjs";
 import { spawnDockerComputer, destroyDockerComputer, destroySessionSpawns } from "../src/spawn.mjs";
-import { TOOLS, TOOL_NAMES, REQUIRED_ARGS, ELEMENT_ONLY_TARGET, READ_ONLY_TOOLS, REMOTE_TOOLS, BACKEND_METHOD, resolveTool, elementRefTarget, ELEMENT_REF_PATTERN, parseGrant, MERGED_EXPANSION, LEASE_GATED_TOOLS, UI_VIEWPORT_URI } from "../src/tools.mjs";
+import { TOOLS, TOOL_NAMES, REQUIRED_ARGS, ELEMENT_ONLY_TARGET, READ_ONLY_TOOLS, REMOTE_TOOLS, BACKEND_METHOD, resolveTool, elementRefTarget, ELEMENT_REF_PATTERN, parseGrant, MERGED_EXPANSION, LEASE_GATED_TOOLS, UI_VIEWPORT_URI, batchDescription, batchStepSchema } from "../src/tools.mjs";
 import { tryJson, withSignal, throwIfAborted, wait, currentSignal } from "../src/exec.mjs";
 import { inputRefusal, watchLease, HUMAN_DRIVING } from "../src/lease.mjs";
 import { APP_VERSION, helperStaleness, helperBuildDrift, liveHelperHealth, hello, setAppHostIdentity } from "../src/app-socket.mjs";
@@ -743,7 +743,8 @@ function filterElements(elements, { detail, query, role, limit, offset, compact,
     ...(inner.has(i) ? { text: inner.get(i) } : {}),
     ...(!full && Array.isArray(el.actions) ? { actions: el.actions.map(plainAction) } : {}),
   }));
-  rows = rows.every((el) => Array.isArray(el.path)) ? readingOrder(rows)
+  // Keep positional lookups (including find.nth) in their original order.
+  rows = rows.every((el) => Array.isArray(el.path)) ? readingOrder(rows, undefined, { sheetsFirst: !innerNames && !query && !role })
     : [...rows.filter((el) => el.windowIndex !== -1), ...rows.filter((el) => el.windowIndex === -1)];
   let omittedContainers = 0;
   if (!full) {
@@ -865,13 +866,26 @@ async function invokeType(invoke, prepared, { whole = false, keepTarget = false 
   let textVerified = true;
   try {
     for (let i = 0; i < parts.length; i++) {
+      let editor;
       if (parts[i]) {
         const part = await invoke("type", { ...rest, text: parts[i] });
         steps.push(part);
         textVerified &&= part.verified === true;
+        if (part.verification_scope === "editor-value") {
+          if (!part.verified || !part.editor) throw new ServerError("editor_focus_unconfirmed", "Text was sent but could not be confirmed in the editor. Observe before continuing. No Return was sent for this part.");
+          editor = part.editor;
+        }
       }
       if (i < parts.length - 1 || (pressEnter && i === parts.length - 1)) {
-        steps.push(await invoke("key", { text: "return", ...(keepTarget && rest.target ? { target: rest.target } : {}) }));
+        const key = await invoke("key", { text: "return", ...(keepTarget && rest.target ? { target: rest.target } : {}), ...(editor ? { expected_editor: editor } : {}) });
+        steps.push(key);
+        if (editor && (key.editor_closed !== true || key.verified !== true)) {
+          return { ...key, verified: false, verification_scope: "editor-closed", verification_required: "observation", text_verified: textVerified, newlines_as_return: true, typed_parts: steps.length };
+        }
+        const moreInput = i + 1 < parts.length && (i + 2 < parts.length || parts[i + 1] !== "" || pressEnter);
+        if (moreInput && (editor || key.editor || key.verification_scope === "editor-opened")) {
+          throw new ServerError("editor_focus_unconfirmed", "Return changed the active editor. Remaining input was stopped. Observe the new target before continuing.");
+        }
       }
     }
   } catch (err) {
@@ -940,7 +954,7 @@ function observeState(computer, app_ref, result, args = {}, bindWhen = null, roo
   if (format === "markdown") {
     const partialFooter = "[partial tree: listed controls are real; narrow with query, role, interactive:true, or root_ref]";
     const buildMd = (list, truncatedFlag, extra = {}) => {
-      const rendered = formatMarkdownTree(list, { rawElements: result.elements, stateId: state_id });
+      const rendered = formatMarkdownTree(list, { rawElements: result.elements, stateId: state_id, presorted: true });
       const treeMarkdown = result.truncated === true
         ? (rendered.markdown ? `${rendered.markdown}\n${partialFooter}` : partialFooter)
         : rendered.markdown;
@@ -1104,6 +1118,7 @@ function batchCtx() {
   return {
     childSignal,
     boundApp: (computerId) => boundApps.get(computerId) ?? null,
+    resolveAppIdentity,
     callTool,
     filterElements,
     appStates,
@@ -2576,7 +2591,6 @@ async function callTool(params, bindWhen = null) {
       }
     }
     if (name === "open_application" && data?.resolved) {
-      if (data.launched === true && computer.transport === "local") consent.noteLaunched(computer.id, data.resolved);
       boundApps.set(computer.id, data.resolved);
       unsettledBinds.delete(computer.id);
       // The decision that let this open through covers the resolved identity
@@ -2629,6 +2643,7 @@ async function callTool(params, bindWhen = null) {
       }
     }
 
+    let imageBlock = null;
     if (name === "open_application" && openObserveArgs) {
       try {
         const plat = computerPlatform(computer, resolvedBackend);
@@ -2672,6 +2687,10 @@ async function callTool(params, bindWhen = null) {
             data.observation_error = obs.error ?? { code: "observe_failed", message: "Post-open observation failed" };
           } else {
             data.observation = obs;
+            // Reuse the granted, size-checked capture paired with this exact tree.
+            if (openObserveArgs.include_screenshot === true && obs.screenshot?.ok === true) {
+              imageBlock = obsRes.content.find((block) => block.type === "image");
+            }
           }
         }
       } catch (err) {
@@ -2728,7 +2747,6 @@ async function callTool(params, bindWhen = null) {
     // an over-budget capture degrades to its text receipt: the file is still on
     // disk and still bound, so zoom or a narrower capture returns a viewable
     // image. Never trade the session for one screenshot.
-    let imageBlock = null;
     const omitted = (size) => ({
       reason: "raster_too_large",
       bytes: size,
@@ -2762,8 +2780,16 @@ async function callTool(params, bindWhen = null) {
       const grant = grantReport();
       if (grant) data.grant = grant;
     }
-    const valueUnverified = isStrict() && name === "set_value" && data?.verified === false;
-    if (valueUnverified) {
+    const editorUnverified = (name === "type" || name === "key") && ["editor-value", "editor-opened", "editor-closed"].includes(data?.verification_scope) && data.verified !== true;
+    const valueUnverified = editorUnverified || (isStrict() && name === "set_value" && data?.verified === false);
+    if (editorUnverified) {
+      data = {
+        ...data,
+        ok: false,
+        error: { code: "editor_focus_unconfirmed", message: "The editor did not confirm the requested change. Check its state before continuing." },
+        ...recoveryHint("editor_focus_unconfirmed", { action_sent: true }),
+      };
+    } else if (valueUnverified) {
       const valueHint = recoveryHint("value_not_verified", { action_sent: true })?.hint;
       data = {
         ...data,
@@ -3050,7 +3076,6 @@ function paramError(message) {
 // the safety rules without paying for them in every receipt. The pack is loaded
 // once at startup. An incomplete pack is an installation error, never a
 // silently instruction-free computer-control server.
-const SKILL_NAME = "computer-use";
 const SKILL_ROOT_URI = `skill://codewhale-cu/SKILL.md`;
 
 function parseFrontmatter(text) {
@@ -3091,13 +3116,21 @@ const skillPack = (() => {
   }
   return pack;
 })();
-const SKILL_DESCRIPTION = skillPack.find((f) => f.rel === "SKILL.md")?.frontmatter?.description ?? "Computer-use operating guide";
 const SKILL_TTL_MS = 24 * 60 * 60 * 1000;
 const skillEntry = Object.freeze({
   uri: SKILL_ROOT_URI,
   frontmatter: skillPack.find((f) => f.uri === SKILL_ROOT_URI).frontmatter,
   resources: skillPack.map(({ uri, sha256, size }) => ({ uri, digest: `sha256:${sha256}`, size })),
 });
+
+function actionHint() {
+  const available = (name) => !GRANT || GRANT.has(name);
+  const choices = [];
+  if (available("run_actions")) choices.push(available("get_app_state") ? "run_actions with a focused final observe" : "run_actions");
+  if (available("run_script") && !isRunScriptDisabled()) choices.push("run_script");
+  const batch = choices.length ? ` For remaining known steps use ${choices.join(" or ")}.` : "";
+  return `Check the expected change once. Stop when the goal is verified. Never replay sent input.${batch}`;
+}
 
 /**
  * callTool plus optional trajectory recording. Recording wraps every call the
@@ -3113,8 +3146,8 @@ async function callToolRecorded(params, refused = null) {
     const now = Date.now();
     singleActions = now - lastSingleActionAt < 60_000 ? singleActions + 1 : 1;
     lastSingleActionAt = now;
-    if (singleActions >= 2 && singleActions % 2 === 0) {
-      body.hint = [body.hint, 'For remaining known steps, use run_actions (up to 64 steps with observe: { since: "latest", format: "markdown" }) or run_script (cu.app(...)). Stop for new UI decisions or approval; never replay sent input.'].filter(Boolean).join(" ");
+    if (singleActions % 2 === 0 && !body.hint && !body.outcome_unknown && body.verified !== false) {
+      body.hint = actionHint();
       result.content[0].text = JSON.stringify(body);
     }
   }
@@ -3915,8 +3948,11 @@ const HANDLERS = {
     const batchIndex = tools.findIndex((tool) => tool.name === "run_actions");
     if (batchIndex !== -1) {
       const batch = structuredClone(tools[batchIndex]);
-      const member = batch.inputSchema.properties.steps.items.properties.tool;
-      member.enum = member.enum.filter((name) => tools.some((tool) => tool.name === name));
+      const steps = batch.inputSchema.properties.steps;
+      const names = steps.items.properties.tool.enum.filter((name) => tools.some((tool) => tool.name === name));
+      steps.items = batchStepSchema(names);
+      if (!GRANT.has("get_app_state")) batch.inputSchema.properties.observe = { const: false };
+      batch.description = batchDescription(GRANT);
       tools[batchIndex] = batch;
     }
     return { tools };

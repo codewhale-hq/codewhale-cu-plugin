@@ -248,6 +248,26 @@ test("darwin backend stays background-only by default (auto-binding clicks witho
   assert.equal(keyFallback.keyboard_delivery, "foreground-fallback");
   assert.equal(keyFallback.fallback_from, "key_window_unconfirmed");
 
+  await backend.open_application({ pid: 777, activate: false });
+  const expected_editor = { kind: "excel-cell", native_ref: "check", window: 123 };
+  const guarded = seen.length;
+  await assert.rejects(() => backend.key({ text: "return", expected_editor }), (err) => err.code === "key_window_unconfirmed");
+  assert.deepEqual(seen.slice(guarded).find(r => r.tool === "bg_key").args.expected_editor, expected_editor);
+  behavior = {
+    type: () => ({ code: 1, stdout: "", stderr: "editor_focus_unconfirmed: changed editor" }),
+    bg_key: () => ({ code: 0, stdout: JSON.stringify({ action_sent: true, verified: false, verification_scope: "editor-closed", editor_closed: false }), stderr: "" }),
+  };
+  await assert.rejects(() => backend.type({ text: "9" }), (err) => err.code === "editor_focus_unconfirmed");
+  const failed = await backend.key({ text: "return", repeat: 3 });
+  assert.equal(failed.repeat, 1);
+  assert.equal(failed.verified, false);
+  assert.deepEqual(seen.slice(guarded).filter(r => ["type", "bg_key", "key_event"].includes(r.tool)).map(r => r.tool), ["bg_key", "type", "bg_key"]);
+  const partial = seen.length;
+  behavior = { type: () => ({ code: 0, stdout: JSON.stringify({ action_sent: true, verified: false, interrupted: true, chars: 7, verification_scope: "editor-value" }), stderr: "" }) };
+  await assert.rejects(() => backend.type({ text: "=SUM(D2:D5)" }), (err) =>
+    err.code === "editor_focus_unconfirmed" && err.inputMayHaveBeenSent && err.message.includes("7 UTF-16"));
+  assert.equal(seen.slice(partial).filter(r => r.tool === "type").length, 1);
+
   consent.recordForeground("local", "deny", { remember: false });
   behavior = {
     hit_test: () => ({ code: 1, stdout: "", stderr: "pointer_reading_toolkit: VCL cannot take background clicks" }),

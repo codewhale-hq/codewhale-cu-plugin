@@ -269,6 +269,8 @@ test("darwin backend keeps Demo Mode in background with a second neutral cursor,
 
   const calls = [];
   let fieldValue = "old text";
+  let selectionReceipt = null;
+  let refusedTool = null;
   let failTypeMode = null;
   let refuseWheel = false;
   let outsideWindow = false;
@@ -278,6 +280,7 @@ test("darwin backend keeps Demo Mode in background with a second neutral cursor,
       const req = JSON.parse(argv[0]);
       calls.push(req);
       const { tool, args } = req;
+      if (tool === refusedTool) return { code: 1, stdout: "", stderr: tool === "set_value" ? "selection_not_verified: range changed" : "text_focus_unconfirmed: focus changed" };
       if (tool === "input_capabilities") {
         return { code: 0, stdout: JSON.stringify({ pid_input: 1, agent_cursor: 1, input_lease: 1, element_identity: 1, background_actions: 1, background_focus_guard: 1, window_record: 1, hid_pointer: 1, input_owner: 1, window_text_input: 1, container: 1 }), stderr: "" };
       }
@@ -311,7 +314,7 @@ test("darwin backend keeps Demo Mode in background with a second neutral cursor,
         return { code: 0, stdout: JSON.stringify({ ok: true, value: fieldValue, role: "AXTextField" }), stderr: "" };
       }
       if (tool === "select_text") {
-        return { code: 0, stdout: JSON.stringify({ action_sent: true, strategy: "a11y" }), stderr: "" };
+        return { code: 0, stdout: JSON.stringify(selectionReceipt ?? { action_sent: true, strategy: "a11y", verified: true, text_range: args.text_range }), stderr: "" };
       }
       if (tool === "type") {
         if (failTypeMode === "pre_send_bg_unavailable") {
@@ -439,12 +442,34 @@ test("darwin backend keeps Demo Mode in background with a second neutral cursor,
   assert.equal(replaceTypeCall.args.foreground_input, false);
   assert.equal(replaceTypeCall.args.demo_mode, true);
 
-  failTypeMode = "pre_send_bg_unavailable";
-  const fallbackReplaced = await darwin.set_value({ target: textTarget, value: "Fallback title" });
-  assert.equal(fallbackReplaced.strategy, "a11y");
-  assert.equal(fallbackReplaced.after, "Fallback title");
-  failTypeMode = "mid_stream_timeout";
+  for (selectionReceipt of [{ action_sent: true }, { action_sent: true, verified: true, text_range: [1, 3] }, { action_sent: true, verified: false }]) {
+    await assert.rejects(darwin.select_text({ target: textTarget, text_range: [0, 3] }), { code: "selection_not_verified", inputMayHaveBeenSent: true });
+  }
+  const start = calls.length;
+  await assert.rejects(darwin.set_value({ target: textTarget, value: "No unconfirmed edit" }), { code: "selection_not_verified", inputMayHaveBeenSent: true });
+  assert.equal(calls.slice(start).filter((c) => c.tool === "select_text").length, 1);
+  assert.ok(!calls.slice(start).some((c) => ["bg_key", "key_event", "type", "set_value"].includes(c.tool)));
+  selectionReceipt = null;
+
+  for (fieldValue of [null, undefined, 123]) {
+    const mark = calls.length;
+    await assert.rejects(darwin.set_value({ target: textTarget, value: "Unclear prior value" }), { code: "text_value_unavailable", inputMayHaveBeenSent: true });
+    assert.ok(!calls.slice(mark).some((c) => ["select_text", "bg_key", "key_event", "type", "set_value"].includes(c.tool)));
+  }
+  fieldValue = "previous text";
+  for (refusedTool of ["get_value", "select_text"]) {
+    const mark = calls.length;
+    await assert.rejects(darwin.set_value({ target: textTarget, value: "No fallback" }), { code: "text_focus_unconfirmed", inputMayHaveBeenSent: true });
+    assert.ok(!calls.slice(mark).some((c) => ["bg_key", "key_event", "type", "set_value"].includes(c.tool)));
+  }
+  refusedTool = "set_value";
+  await assert.rejects(darwin.set_value({ target: textTarget, value: "No replacement", direct: true }), { code: "selection_not_verified", inputMayHaveBeenSent: true });
+  refusedTool = null;
   const setValCountBefore = calls.filter((c) => c.tool === "set_value").length;
+  failTypeMode = "pre_send_bg_unavailable";
+  await assert.rejects(darwin.set_value({ target: textTarget, value: "No fallback" }), { code: "bg_dispatch_unavailable", inputMayHaveBeenSent: true });
+  assert.equal(calls.filter((c) => c.tool === "set_value").length, setValCountBefore);
+  failTypeMode = "mid_stream_timeout";
   await assert.rejects(() => darwin.set_value({ target: textTarget, value: "No replay" }), /input may already have been sent/);
   assert.equal(calls.filter((c) => c.tool === "set_value").length, setValCountBefore);
   failTypeMode = null;

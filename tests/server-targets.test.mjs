@@ -191,6 +191,70 @@ test("type treats newlines and press_enter as Return rather than unicode", async
   assert.ok(keyCalls.filter(c => c.args.text === "return").length >= 2);
 });
 
+test("Return is pinned to the verified editor and the internal reference stays private", async (t) => {
+  t.after(() => setBackendState(null));
+  const editor = { kind: "excel-cell", window: 52, document: 52, origin: [10, 20], native_ref: "value-check" };
+  const type_result = { verified: true, editor, verification_scope: "editor-value" };
+  const key_result = { verified: true, editor_closed: true, verification_scope: "editor-closed" };
+  setBackendState({ type_result, key_result });
+  const result = await tool("type", { text: "40", press_enter: true });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  assert.equal(result.text_verified, true);
+  assert.equal(result.editor_closed, true);
+  assert.deepEqual(calls("key").at(-1).args.expected_editor, editor);
+  assert.equal(JSON.stringify(await tool("type", { text: "20" })).includes("value-check"), false);
+  setBackendState({ type_result });
+  const missing = await tool("type", { text: "45", press_enter: true });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.text_verified, true);
+  assert.equal(missing.action_sent, true);
+});
+
+test("an unverified editor stops the batch before any further input", async (t) => {
+  t.after(() => setBackendState(null));
+  const editor = { kind: "finder-rename", window: 88, document: 30 };
+  const type_result = { verified: false, verification_scope: "editor-value" };
+  for (const press_enter of [true, false]) {
+    setBackendState({ type_result });
+    const before = calls("key").length;
+    const failed = await tool("run_actions", { steps: [
+      { tool: "type", args: { text: "Manifest", press_enter } }, { tool: "key", args: { text: "return" } },
+    ] });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.stopped_at, 0);
+    assert.equal(calls("key").length, before);
+  }
+  for (const scope of ["editor-opened", "editor-closed"]) {
+    setBackendState({ type_result: { ...type_result, verified: true, editor }, key_result: { verified: false, verification_scope: scope, editor_closed: false } });
+    const before = calls("type").length;
+    const open = scope === "editor-opened";
+    const failed = await tool("run_actions", { steps: [
+      open ? { tool: "key", args: { text: "return" } } : { tool: "type", args: { text: "Manifest", press_enter: true } },
+      { tool: "type", args: { text: "next" } },
+    ] });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.stopped_at, 0);
+    assert.equal(calls("type").length, before + (open ? 0 : 1));
+  }
+});
+
+test("a transient editor accepts one entry without leaking a second line or a second Return", async (t) => {
+  t.after(() => setBackendState(null));
+  for (const kind of ["finder-rename", "excel-cell"]) {
+    setBackendState({
+      type_result: { verified: true, verification_scope: "editor-value", editor: { kind, window: 88 } },
+      key_result: { verified: true, editor_closed: true, verification_scope: "editor-closed" },
+    });
+    for (const [text, press_enter] of [["one\ntwo", false], ["one\n", true], ["one\n\n", false], ["one\n", false]]) {
+      const n = calls("type").length, k = calls("key").length;
+      const r = await tool("type", { text, press_enter });
+      assert.equal(r.ok, text === "one\n" && !press_enter);
+      assert.deepEqual(calls("type").slice(n).map(c => c.args.text), ["one"]);
+      assert.deepEqual(calls("key").slice(k).map(c => c.args.text), ["return"]);
+    }
+  }
+});
+
 test("since returns a small diff while preserving fresh targetable full records", async () => {
   const first = await tool("get_app_state", { detail: "compact" });
   const diff = await tool("get_app_state", { detail: "compact", since: first.state_id });
@@ -273,6 +337,25 @@ test("a click is refused when the control's current place is unknown, whatever w
     } finally { setControl(null); }
   }
   assert.equal(calls("left_click").length, before);
+});
+
+test("invalid click targets anywhere in a batch stop before an earlier key is sent", async () => {
+  const before = calls("key").length;
+  for (const target of [
+    {}, "not a ref", { type: "coordinate" }, { type: "coordinate", x: 1, y: "2" },
+    { type: "coordinate", x: 1, y: 2, space: "screen", raster_id: "r" },
+    { type: "element" }, { type: "element", index: -1 },
+  ]) {
+    for (const tail of [{ click: { target } }, { tool: "click", args: { target } }, { tool: "right_click", arguments: { target } }]) {
+      const result = await tool("run_actions", { steps: [{ key: { text: "tab" } }, tail] });
+      assert.equal(result.error?.code, "bad_args");
+      assert.equal(result.action_sent, false);
+      assert.equal(result.attempted_steps, 0);
+    }
+  }
+  assert.equal(calls("key").length, before);
+  const target = { type: "coordinate", space: "screen", x: -10, y: 4 };
+  assert.equal((await tool("run_actions", { steps: [{ click: { target } }] })).ok, true);
 });
 
 test("batches prevalidate later steps and refuse ambiguous, missing and stale finds without input", async () => {
@@ -816,6 +899,29 @@ test("open_application observe runs post-bind observation and validates upfront"
   const filtered = await tool("open_application", { name: "FakeApp", observe: { interactive: true, limit: 5 } });
   assert.equal(filtered.ok, true);
   assert.ok(filtered.observation.elements.every((e) => e.index !== 0));
+});
+
+test("open_application forwards one paired image only when the observation captured it", async () => {
+  const open = async (observe) => (await rpc("tools/call", {
+    name: "open_application", arguments: { name: "FakeApp", observe },
+  })).result.content;
+  const before = calls("screenshot").length;
+  const paired = await open({ include_screenshot: true, max_dimension: 1024 });
+  assert.deepEqual(paired.map((block) => block.type), ["text", "image"]);
+  const { observation } = JSON.parse(paired[0].text);
+  assert.ok(observation.raster_id);
+  assert.equal(observation.screenshot.raster_id, observation.raster_id);
+  assert.equal(paired[1].mimeType, "image/png");
+  assert.equal(paired[1].data, fs.readFileSync(observation.screenshot.file, "base64"));
+  assert.equal(calls("screenshot").at(-1).args.max_dimension, 1024);
+  assert.equal((await open(true)).length, 1);
+  assert.equal(calls("screenshot").length, before + 1);
+  setControl({ screenshot: { file: null } });
+  try {
+    const missing = await open({ include_screenshot: true });
+    assert.equal(missing.length, 1);
+    assert.equal(JSON.parse(missing[0].text).observation.screenshot.ok, false);
+  } finally { setControl(null); }
 });
 
 test("open_application observe refuses not_granted before launching when get_app_state is ungranted", async (t) => {

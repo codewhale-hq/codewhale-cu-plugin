@@ -249,6 +249,9 @@ test("preferred_window_id, window_index, openApplication reuse/switch/activate/r
         if (req.tool === "kill_app") {
           return { code: 0, stdout: JSON.stringify({ killed: req.args.name !== "UnsavedApp", pid: 501, name: req.args.name || "AppA" }), stderr: "" };
         }
+        if (req.tool === "select_text") {
+          return { code: 0, stdout: JSON.stringify({ action_sent: true, verified: true, text_range: req.args.text_range }), stderr: "" };
+        }
         return { code: 0, stdout: JSON.stringify({ found: true, action_sent: true, value: "ok", element: { role: "AXTextField", label: "x" } }), stderr: "" };
       },
     },
@@ -265,6 +268,8 @@ test("preferred_window_id, window_index, openApplication reuse/switch/activate/r
   assert.equal(nativeCalls.findLast((c) => c.tool === "focus_element").args.target.app_ref?.pid, 502);
   await backend.select_text({ target: { type: "element", windowIndex: 0, path: [0], role: "AXTextField", app_ref: { pid: 502 } }, text_range: [0, 1] });
   assert.equal(nativeCalls.findLast((c) => c.tool === "select_text").args.target.app_ref?.pid, 502);
+  assert.equal(nativeCalls.findLast((c) => c.tool === "select_text").args.input_app_ref?.pid, 502);
+  assert.equal(agentReqs.findLast((r) => r.cmd === "arm")?.payload?.target_pid, 502);
   await backend.perform_action({ target: { type: "element", windowIndex: 0, path: [0], role: "AXButton", app_ref: { pid: 502 } }, action: "AXPress" });
   assert.equal(nativeCalls.findLast((c) => c.tool === "perform_action").args.target.app_ref?.pid, 502);
 
@@ -302,6 +307,13 @@ test("preferred_window_id, window_index, openApplication reuse/switch/activate/r
   assert.equal(nativeCalls.findLast((c) => c.tool === "get_value").args.target.app_ref?.pid, 501);
   await backend.select_text({ target: { type: "element", windowIndex: 0, path: [0], role: "AXTextField" }, text_range: [0, 1] });
   assert.equal(nativeCalls.findLast((c) => c.tool === "select_text").args.target.app_ref?.pid, 501);
+  const callCount = nativeCalls.length;
+  const guardCount = agentReqs.length;
+  await assert.rejects(() => backend.select_text({
+    target: { type: "element", windowIndex: 0, path: [0], role: "AXTextField", app_ref: { pid: 502 } }, text_range: [0, 1],
+  }), /bound application/);
+  assert.equal(nativeCalls.length, callCount);
+  assert.equal(agentReqs.length, guardCount);
   await backend.perform_action({ target: { type: "element", windowIndex: 0, path: [0], role: "AXButton" }, action: "AXPress" });
   assert.equal(nativeCalls.findLast((c) => c.tool === "perform_action").args.target.app_ref?.pid, 501);
 

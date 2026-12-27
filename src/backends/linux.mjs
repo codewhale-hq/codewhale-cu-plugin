@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { run as nativeRun, startAgent as nativeStartAgent, ExecError, tryJson, have as nativeHave, withSignal, currentSignal, throwIfAborted, wait } from "../exec.mjs";
 import { pngSize } from "../png-size.mjs";
-import { createBrowser } from "../browser-cdp.mjs";
+import { browserMethods, createBrowser } from "../browser-cdp.mjs";
 import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
 import { createWayland } from "./linux-wayland.mjs";
 import { windowClientPid } from "../x11-res.mjs";
@@ -1401,18 +1401,7 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
     platform: "linux",
     releaseInput,
     liveFrame,
-    browser_start: browser.start,
-    browser_status: browser.status,
-    browser_navigate: browser.navigate,
-    browser_snapshot: browser.snapshot,
-    browser_click: browser.click,
-    browser_control: browser.control,
-    browser_type: browser.type,
-    browser_key: browser.key,
-    browser_scroll: browser.scroll,
-    browser_wait: browser.wait,
-    browser_screenshot: browser.screenshot,
-    browser_stop: browser.stop,
+    ...browserMethods(browser),
     closeSession: async () => {
       for (const id of recordings.keys()) noteRecordingActive(id, false);
       await Promise.all([...recordings.values()].map((entry) => stopRecording(entry, 3_000)));

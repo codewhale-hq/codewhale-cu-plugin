@@ -15,18 +15,10 @@ import { isStrict, unnamedAppCode } from "./approval-mode.mjs";
 import { effectiveContainerMode, effectiveUnbranded, effectiveDemoMode } from "./settings.mjs";
 import { liveMarker, visible, DECLINED_MESSAGE } from "./native-prompt.mjs";
 import { withStepPacing, pacingFromArgs } from "./step-pacing.mjs";
+import { REMOTE_TOOLS } from "./tools.mjs";
 
-export const ALLOWED = new Set([
-  "preview", "platform", "probe", "list_displays", "switch_display", "list_apps", "list_sessions", "list_windows",
-  "open_application", "kill_app", "set_window_frame", "get_app_state", "resolve_element", "screenshot", "zoom",
-  "browser_start", "browser_status", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_wait", "browser_screenshot", "browser_stop",
-  "left_click", "double_click", "triple_click", "right_click", "middle_click",
-  "mouse_move", "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll",
-  "type", "key", "hold_key", "set_value", "focus", "get_value", "select_text", "perform_action", "invoke_menu",
-  "read_clipboard", "write_clipboard", "cursor_position", "input_owner", "focused_control", "browser_control",
-  "recordingStart", "recordingStop", "recordingStatus", "recordingList",
-  "app_script",
-]);
+// The runner also answers the platform probe used during connection setup.
+export const ALLOWED = new Set(["platform", ...REMOTE_TOOLS]);
 
 /** app_script runs osascript where this handler executes. The remote agent is
  *  the exception that proves the transport rule: it must never become a shell,
@@ -1342,7 +1334,6 @@ export async function handle(req, { computerId = "local", sessionId = "direct", 
         session.targetRef = data.resolved;
         session.mode = data.shared_pointer || data.activate ? "foreground" : "background";
         if (computerId === "local") {
-          if (data.launched === true) consent.noteLaunched(computerId, data.resolved);
           const granted = consent.decisionFor(computerId, consent.appKeys(data.resolved));
           if (granted.state === "allowed" && granted.via !== "scope:host") consent.alias(computerId, consent.appKeys(data.resolved), { persisted: false, name: data.resolved.name ?? null });
         }

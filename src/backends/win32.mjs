@@ -1,14 +1,12 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { run, ExecError, tryJson, withSignal, currentSignal, throwIfAborted } from "../exec.mjs";
-import { createBrowser } from "../browser-cdp.mjs";
+import { browserMethods, createBrowser } from "../browser-cdp.mjs";
 import { pngSize } from "../png-size.mjs";
 import { recordingsDir, recordingsOutputPath, defaultMaxDimension } from "../recordings.mjs";
-import { stateDir } from "../registry.mjs";
 import { effectiveContainerMode, effectiveAgentCursor, effectiveReduceMotion, effectiveUnbranded, effectiveDemoMode } from "../settings.mjs";
 import { isStrict } from "../approval-mode.mjs";
 import { findWinCsc } from "../win32-compile.mjs";
@@ -694,18 +692,7 @@ Write-Output ('{"x": ' + $p.X + ', "y": ' + $p.Y + '}');`);
     unparkContainer,
     liveFrame,
     rollbackBinding: async () => { clearBinding(); },
-    browser_start: browser.start,
-    browser_status: browser.status,
-    browser_navigate: browser.navigate,
-    browser_snapshot: browser.snapshot,
-    browser_click: browser.click,
-    browser_control: browser.control,
-    browser_type: browser.type,
-    browser_key: browser.key,
-    browser_scroll: browser.scroll,
-    browser_wait: browser.wait,
-    browser_screenshot: browser.screenshot,
-    browser_stop: browser.stop,
+    ...browserMethods(browser),
     closeSession: async () => {
       clearBinding();
       await browser.close().catch(() => {});

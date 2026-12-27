@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { run, runOk, ExecError, tryJson, have, currentSignal, throwIfAborted } from "../exec.mjs";
+import { run, ExecError, have, currentSignal, throwIfAborted } from "../exec.mjs";
 import { recordingsDir, recordingsOutputPath } from "../recordings.mjs";
 
 const DEVICE_TMP = "/data/local/tmp/cu";
@@ -124,7 +124,6 @@ export function create({ exec }) {
     return el.bounds;
   }
 
-  let frameSeq = 0;
   let recording = null; // {id, dir, startedAt, intervalMs, timer, display}
   let displayPixels = null;
 
@@ -221,8 +220,9 @@ export function create({ exec }) {
       const file = outPath ?? path.join(dir, `shot-${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(3).toString("hex")}.jpeg`);
       await snapshot(file);
       const buf = fs.readFileSync(file);
-      displayPixels = jpegSize(buf) ?? displayPixels;
-      return { file, bytes: buf.length, pixels: jpegSize(buf), scale: 1, points: jpegSize(buf) };
+      const pixels = jpegSize(buf);
+      displayPixels = pixels ?? displayPixels;
+      return { file, bytes: buf.length, pixels, scale: 1, points: pixels };
     },
     zoom: async ({ region, path: outPath }) => {
       throw new ExecError("zoom is not supported on the harmony backend yet — screenshot + region on the host is the workaround");
@@ -248,10 +248,7 @@ export function create({ exec }) {
     },
     type: async ({ text }) => {
       if (!text) return { action_sent: false, note: "empty text" };
-      await uiInput(["inputText", "300", "300", escDeviceText(text)]).catch(async (e) => {
-        // Some builds require coordinates of the focused field; retry with a click-first pattern.
-        throw e;
-      });
+      await uiInput(["inputText", "300", "300", escDeviceText(text)]);
       return { action_sent: true, chars: text.length, note: "inputText at 300,300 — click the field first for focused input" };
     },
     key: ({ text }) => {
@@ -260,9 +257,8 @@ export function create({ exec }) {
       if (!/^[A-Za-z0-9_]+$/.test(k)) throw new ExecError(`unsupported key "${text}" on harmony backend`);
       return uiInput(["keyEvent", k]);
     },
-    hold_key: async ({ text, duration }) => {
+    hold_key: async ({ text }) => {
       if (String(text).toLowerCase() !== "click") throw new ExecError('hold_key on harmony supports only hold_key({"text":"click"}) = longClick');
-      const d = Math.max(1, Math.min(5, Number(duration) || 1));
       return uiInput(["longClick", "300", "300"]);
     },
     set_value: async ({ target, value }) => {
