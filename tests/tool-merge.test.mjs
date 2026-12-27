@@ -16,6 +16,28 @@ const ROOT = path.resolve(__dirname, "..");
 
 // ---------- unit: expansion rules ----------
 
+test("each advertised action has exactly its expected alias and grant", () => {
+  const input = { url: "https://example.test", id: "sample", text: "x", key: "tab", selector: "#ok", app: "Notes" };
+  const special = {
+    pointer: { move: "mouse_move", down: "left_mouse_down", up: "left_mouse_up" },
+    clipboard: { read: "read_clipboard", write: "write_clipboard" },
+  };
+  for (const name of ["pointer", "clipboard", "recording", "computer", "consent", "browser", "trajectory"]) {
+    const actions = TOOLS.find(t => t.name === name).inputSchema.properties.action.enum;
+    const expected = new Set();
+    for (const action of actions) {
+      const wire = special[name]?.[action] ?? `${name}_${action}`;
+      assert.equal(resolveTool(name, { ...input, action }).name, wire);
+      assert.equal(TOOLS.find(t => t.name === wire)?.hidden, true, wire);
+      expected.add(wire);
+    }
+    assert.deepEqual(parseGrant(name), expected);
+    for (const action of [undefined, ["start"], "constructor", "unknown"]) {
+      assert.throws(() => resolveTool(name, { action }), { code: "bad_args" });
+    }
+  }
+});
+
 test("click expands by button and clicks; unsupported shapes are bad_args", () => {
   const t = { type: "element", index: 3 };
   for (const args of [{ from: t, to: t }, { from_target: t, to_target: t }, { from: t, to_target: t }]) {

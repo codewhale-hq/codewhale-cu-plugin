@@ -191,6 +191,70 @@ test("type treats newlines and press_enter as Return rather than unicode", async
   assert.ok(keyCalls.filter(c => c.args.text === "return").length >= 2);
 });
 
+test("Return is pinned to the verified editor and the internal reference stays private", async (t) => {
+  t.after(() => setBackendState(null));
+  const editor = { kind: "excel-cell", window: 52, document: 52, origin: [10, 20], native_ref: "value-check" };
+  const type_result = { verified: true, editor, verification_scope: "editor-value" };
+  const key_result = { verified: true, editor_closed: true, verification_scope: "editor-closed" };
+  setBackendState({ type_result, key_result });
+  const result = await tool("type", { text: "40", press_enter: true });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  assert.equal(result.text_verified, true);
+  assert.equal(result.editor_closed, true);
+  assert.deepEqual(calls("key").at(-1).args.expected_editor, editor);
+  assert.equal(JSON.stringify(await tool("type", { text: "20" })).includes("value-check"), false);
+  setBackendState({ type_result });
+  const missing = await tool("type", { text: "45", press_enter: true });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.text_verified, true);
+  assert.equal(missing.action_sent, true);
+});
+
+test("an unverified editor stops the batch before any further input", async (t) => {
+  t.after(() => setBackendState(null));
+  const editor = { kind: "finder-rename", window: 88, document: 30 };
+  const type_result = { verified: false, verification_scope: "editor-value" };
+  for (const press_enter of [true, false]) {
+    setBackendState({ type_result });
+    const before = calls("key").length;
+    const failed = await tool("run_actions", { steps: [
+      { tool: "type", args: { text: "Manifest", press_enter } }, { tool: "key", args: { text: "return" } },
+    ] });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.stopped_at, 0);
+    assert.equal(calls("key").length, before);
+  }
+  for (const scope of ["editor-opened", "editor-closed"]) {
+    setBackendState({ type_result: { ...type_result, verified: true, editor }, key_result: { verified: false, verification_scope: scope, editor_closed: false } });
+    const before = calls("type").length;
+    const open = scope === "editor-opened";
+    const failed = await tool("run_actions", { steps: [
+      open ? { tool: "key", args: { text: "return" } } : { tool: "type", args: { text: "Manifest", press_enter: true } },
+      { tool: "type", args: { text: "next" } },
+    ] });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.stopped_at, 0);
+    assert.equal(calls("type").length, before + (open ? 0 : 1));
+  }
+});
+
+test("a transient editor accepts one entry without leaking a second line or a second Return", async (t) => {
+  t.after(() => setBackendState(null));
+  for (const kind of ["finder-rename", "excel-cell"]) {
+    setBackendState({
+      type_result: { verified: true, verification_scope: "editor-value", editor: { kind, window: 88 } },
+      key_result: { verified: true, editor_closed: true, verification_scope: "editor-closed" },
+    });
+    for (const [text, press_enter] of [["one\ntwo", false], ["one\n", true], ["one\n\n", false], ["one\n", false]]) {
+      const n = calls("type").length, k = calls("key").length;
+      const r = await tool("type", { text, press_enter });
+      assert.equal(r.ok, text === "one\n" && !press_enter);
+      assert.deepEqual(calls("type").slice(n).map(c => c.args.text), ["one"]);
+      assert.deepEqual(calls("key").slice(k).map(c => c.args.text), ["return"]);
+    }
+  }
+});
+
 test("since returns a small diff while preserving fresh targetable full records", async () => {
   const first = await tool("get_app_state", { detail: "compact" });
   const diff = await tool("get_app_state", { detail: "compact", since: first.state_id });

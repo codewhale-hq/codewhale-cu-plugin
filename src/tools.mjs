@@ -1,10 +1,7 @@
 // codewhale-cu tool schemas — single source of truth for tools/list.
 // Every action/observation tool accepts an optional `computer` id; supplying it
 // switches the active computer first (switch-by-use is the default model).
-const computerParam = {
-  type: "string",
-  description: "Computer id (sticky).",
-};
+const computerParam = { type: "string" };
 
 const strategyParam = {
   enum: ["auto", "a11y", "event", "app"],
@@ -50,8 +47,19 @@ const postActionWaitParam = {
   enum: ["default", "none"],
 };
 
+const appRefSchema = {
+  type: "object",
+  properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } },
+  additionalProperties: false,
+};
+const computerInput = { type: "object", properties: { computer: computerParam }, additionalProperties: false };
+const targetInput = { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false };
+const recordingIdInput = { type: "object", required: ["id"], properties: { id: { type: "string" }, computer: computerParam }, additionalProperties: false };
+
 const batchSelector = {
   type: "object",
+  anyOf: ["name", "query", "role"].map((key) => ({ required: [key] })),
+  not: { required: ["name", "query"] },
   properties: {
     query: { type: "string", minLength: 1 },
     name: { type: "string", minLength: 1 },
@@ -60,7 +68,7 @@ const batchSelector = {
     interactive: { type: "boolean" },
     nth: { type: "integer", minimum: 0 },
     timeout_ms: { type: "integer", minimum: 0, maximum: 10000 },
-    app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
+    app_ref: appRefSchema,
     window_id: { type: "integer", minimum: 0 },
     root_ref: { type: "string", pattern: ELEMENT_REF_PATTERN },
   },
@@ -90,8 +98,7 @@ const VIEWPORT_INLINE_META = {
   "ui/resourceUri": UI_VIEWPORT_URI,
 };
 const VIEWPORT_PANE_META = {
-  ui: { resourceUri: UI_VIEWPORT_URI },
-  "ui/resourceUri": UI_VIEWPORT_URI,
+  ...VIEWPORT_INLINE_META,
   "com.google.antigravity/ui": {
     entrypoints: [{ type: "aux_pane", title: "Computer Use" }],
   },
@@ -100,12 +107,95 @@ const APP_ONLY_META = {
   ui: { visibility: ["app"] },
 };
 
+// One action map drives discovery, dispatch and capability grants.
+const ACTION_WIRES = {
+  pointer: { move: "mouse_move", down: "left_mouse_down", up: "left_mouse_up" },
+  clipboard: { read: "read_clipboard", write: "write_clipboard" },
+  recording: { start: "recording_start", stop: "recording_stop", status: "recording_status", list: "recording_list" },
+  computer: {
+    list: "computer_list", switch: "computer_switch", register: "computer_register",
+    spawn: "computer_spawn", remove: "computer_remove",
+  },
+  consent: { status: "consent_status", allow: "consent_allow", deny: "consent_deny", revoke: "consent_revoke" },
+  browser: {
+    start: "browser_start", status: "browser_status", navigate: "browser_navigate",
+    snapshot: "browser_snapshot", click: "browser_click", type: "browser_type",
+    key: "browser_key", scroll: "browser_scroll", wait: "browser_wait",
+    screenshot: "browser_screenshot", stop: "browser_stop",
+  },
+  trajectory: { start: "trajectory_start", stop: "trajectory_stop", status: "trajectory_status", replay: "trajectory_replay" },
+};
+
+// Keep the action choice in sync with preflight. A check can accompany an
+// action, or stand alone. A sibling find can supply an otherwise missing target.
+const required = (key) => ({ required: [key] });
+const batchTarget = { type: ["string", "object"] };
+const textStep = { type: "object", properties: { text: { type: "string" } }, ...required("text") };
+const shorthands = {
+  click: { type: "object", properties: { target: batchTarget, name: { type: "string" }, role: { type: "string" }, query: { type: "string" } } },
+  type: textStep,
+  pointer: { type: "object", properties: { action: { enum: Object.keys(ACTION_WIRES.pointer) } }, ...required("action") },
+  key: textStep,
+};
+export const SHORTHAND_ACTIONS = Object.keys(shorthands);
+
+export function batchDescription(grant = null) {
+  const example = !grant || grant.has("key") ? ' such as {"tool":"key","args":{"text":"tab"}}' : ' with tool and args';
+  const checks = !grant || grant.has("get_app_state") ? " Supports find, wait_for, expect and final observe." : "";
+  return `Batch 1..64 steps${example}. Use one form per step.${checks} On failure check completed_steps and action_sent.`;
+}
+
+export function batchStepSchema(names) {
+  const canRead = names.includes("get_app_state");
+  const available = SHORTHAND_ACTIONS.filter((name) => names.includes(name));
+  // Some hosts turn a bare object into an empty list of fields. Show common
+  // arguments while leaving the individual tool's other fields available.
+  const args = { type: "object", properties: { target: batchTarget, text: { type: "string" }, action: { type: "string" } }, additionalProperties: true };
+  const rules = [];
+  for (const [field, tools] of Object.entries({ text: ["key", "type"], target: ["click"], action: ["pointer"] })) {
+    const enabled = tools.filter((tool) => names.includes(tool));
+    if (!enabled.length) continue;
+    const choices = ["args", "arguments"].map((key) => ({ ...required(key), properties: { [key]: required(field) } }));
+    if (field === "target" && canRead) choices.push(required("find"));
+    rules.push({
+      if: { ...required("tool"), properties: { tool: { enum: enabled } } },
+      then: { anyOf: choices },
+    });
+  }
+  if (canRead && available.includes("click")) {
+    rules.push({ anyOf: [required("find"), { properties: { click: { anyOf: ["target", "name", "role", "query", "find"].map(required) } } }] });
+  }
+  const actions = Object.fromEntries(available.map((name) => [name, shorthands[name]]));
+  if (!canRead && actions.click) actions.click = { type: "object", properties: { target: batchTarget }, ...required("target") };
+  const variants = ["tool", ...available].map(required);
+  if (canRead) variants.push({ minProperties: 1, properties: { wait_for: {}, expect: {} }, additionalProperties: false });
+  const checks = canRead ? {
+    find: { oneOf: [batchSelector, { type: "object", minProperties: 1, properties: { target: { type: "object" }, from_target: { type: "object" }, to: { type: "object" } }, additionalProperties: false }] },
+    wait_for: batchCheck,
+    expect: { oneOf: [{ type: "object" }, { type: "array", minItems: 1, maxItems: 4, items: { type: "object" } }] },
+  } : {};
+  return {
+    type: "object",
+    properties: {
+      tool: { type: "string", enum: names },
+      args, arguments: args,
+      ...checks,
+      ...actions,
+    },
+    oneOf: variants,
+    not: { required: ["args", "arguments"] },
+    dependentRequired: { args: ["tool"], arguments: ["tool"] },
+    ...(rules.length ? { allOf: rules } : {}),
+    additionalProperties: false,
+  };
+}
+
 export const TOOLS = [
   { name: "preview", description: "Show/hide the live Computer Use viewport (empty args opens the container pane; enabled toggles the macOS floating panel).", _meta: VIEWPORT_PANE_META, inputSchema: { type: "object", properties: { enabled: { type: "boolean" }, computer: computerParam }, additionalProperties: false } },
   // ---- computers (switching is a default) ----
   {
-    name: "computer", description: "Manage registered computers: list | switch | register (local|ssh|hdc) | spawn (disposable docker desktop) | remove. Prefer spawned for isolated tasks.",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["list", "switch", "register", "spawn", "remove"] }, id: { type: "string", description: "Short id (letters, digits, dot, dash)." }, transport: { enum: ["local", "ssh", "hdc", "docker"] }, label: { type: "string" }, image: { type: "string", description: "spawn/docker image (default: bundled Linux desktop)." }, host: { type: "string" }, port: { type: "integer" }, user: { type: "string" }, knownHosts: { type: "string", description: "ssh: path to trusted host-key file." }, target: { type: "string", description: "hdc: device key (omit if only one)." }, installAgent: { type: "boolean", description: "ssh: push agent on first use (default true)." } }, additionalProperties: false },
+    name: "computer", description: "List, switch, register (local/ssh/hdc), spawn (isolated Docker desktop) or remove. Supplying a computer id to any tool switches the active computer.",
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: Object.keys(ACTION_WIRES.computer) }, id: { type: "string", description: "Short id (letters, digits, dot, dash)." }, transport: { enum: ["local", "ssh", "hdc", "docker"] }, label: { type: "string" }, image: { type: "string", description: "spawn/docker image (default: bundled Linux desktop)." }, host: { type: "string" }, port: { type: "integer" }, user: { type: "string" }, knownHosts: { type: "string", description: "ssh: path to trusted host-key file." }, target: { type: "string", description: "hdc: device key (omit if only one)." }, installAgent: { type: "boolean", description: "ssh: push agent on first use (default true)." } }, additionalProperties: false },
   },
   {
     name: "computer_list",
@@ -164,7 +254,7 @@ export const TOOLS = [
       type: "object",
       required: ["action"],
       properties: {
-        action: { enum: ["status", "allow", "deny", "revoke"] },
+        action: { enum: Object.keys(ACTION_WIRES.consent) },
         app: { type: "string", description: "Name, bundle_id, or pid:<n>." },
         name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" },
         scope: { enum: ["app", "foreground"] },
@@ -178,7 +268,7 @@ export const TOOLS = [
   {
     name: "consent_status",
     description: "List recorded app-consent decisions for a computer (persisted and this session's) plus the foreground decision.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "consent_allow",
@@ -199,12 +289,12 @@ export const TOOLS = [
   {
     name: "request_access",
     description: "Probe permissions and capabilities of a computer.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "list_displays",
     description: "List displays/panels with geometry and pixel scale.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "switch_display",
@@ -222,13 +312,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        app_ref: {
-          type: "object",
-          properties: {
-            pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" },
-          },
-          additionalProperties: false,
-        },
+        app_ref: appRefSchema,
         query: { type: "string" },
         computer: computerParam,
       },
@@ -249,7 +333,7 @@ export const TOOLS = [
         timeout: { type: "number", minimum: 0.5, maximum: 60 },
         interval: { type: "integer", minimum: 100, maximum: 5000 },
         limit: { type: "integer", minimum: 1, maximum: 100 },
-        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
+        app_ref: appRefSchema,
         window_id: { type: "integer" },
         computer: computerParam,
       },
@@ -262,7 +346,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
+        app_ref: appRefSchema,
         window_id: { type: "integer" },
         detail: { enum: ["summary", "compact", "full"], default: "summary" },
         format: { enum: ["json", "markdown"], default: "json" },
@@ -291,7 +375,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        app_ref: { type: "object", properties: { name: { type: "string" }, bundle_id: { type: "string" }, pid: { type: "integer" } }, additionalProperties: false },
+        app_ref: appRefSchema,
         window_id: { type: "integer", minimum: 0, description: "Window index (0 = main standard window)." },
         display: { type: ["integer", "string"] },
         region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x,y,w,h] screen pts." },
@@ -320,12 +404,12 @@ export const TOOLS = [
   {
     name: "cursor_position",
     description: "Read the current pointer position in screen points.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "list_sessions",
     description: "List live computer sessions on this machine (bound targets, modes, held pointers/writers, owner PIDs; content-free).",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "kill_app",
@@ -338,7 +422,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object", required: ["action"],
       properties: {
-        action: { enum: ["start", "status", "navigate", "snapshot", "click", "type", "key", "scroll", "wait", "screenshot", "stop"] },
+        action: { enum: Object.keys(ACTION_WIRES.browser) },
         url: { type: "string" },
         tab: { type: "string" },
         selector: { type: "string" },
@@ -368,7 +452,7 @@ export const TOOLS = [
   {
     name: "browser_status",
     description: "Read the browser session: running, tabs, and active tab.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "browser_navigate",
@@ -413,27 +497,27 @@ export const TOOLS = [
   {
     name: "browser_stop",
     description: "Close this session's tab (or detach in attach mode).",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "trajectory",
     description: "Record tool calls to local owner-only JSONL (entered text redacted): start | stop | status | replay {id?, dry_run?}. Review dry_run before replay.",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["start", "stop", "status", "replay"] }, id: { type: "string" }, dry_run: { type: "boolean" }, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: Object.keys(ACTION_WIRES.trajectory) }, id: { type: "string" }, dry_run: { type: "boolean" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "trajectory_start",
     description: "Start recording this session's tool calls to a local JSONL.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "trajectory_stop",
     description: "Stop recording and report the file and turn count.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "trajectory_status",
     description: "Report whether a trajectory is recording, the file, and recent trajectories.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "trajectory_replay",
@@ -443,7 +527,7 @@ export const TOOLS = [
   {
     name: "set_window_frame",
     description: "Move or resize window `window_id` to {x,y,w,h} screen points; returns before/after readback and `verified`.",
-    inputSchema: { type: "object", required: ["window_id", "frame"], properties: { app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false }, window_id: { type: "integer", minimum: 0 }, frame: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, w: { type: "number" }, h: { type: "number" } }, required: ["x", "y", "w", "h"], additionalProperties: false }, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["window_id", "frame"], properties: { app_ref: appRefSchema, window_id: { type: "integer", minimum: 0 }, frame: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, w: { type: "number" }, h: { type: "number" } }, required: ["x", "y", "w", "h"], additionalProperties: false }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "open_application",
@@ -469,7 +553,7 @@ export const TOOLS = [
   },
   {
     name: "pointer", description: "Raw pointer primitives: move (hover), down, or up (target optional on up). Background window input by default; foreground HID requires activate:true.",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["move", "down", "up"] }, target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: Object.keys(ACTION_WIRES.pointer) }, target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "left_click", description: "Left-click a coordinate (pixels in the latest raster or screen points) or an element ref. Uses background accessibility/window clicks by default without taking over the user's cursor; foreground HID requires activate:true.",
@@ -477,23 +561,23 @@ export const TOOLS = [
   },
   {
     name: "double_click", description: "Double-click a target.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: targetInput,
   },
   {
     name: "triple_click", description: "Triple-click a target (e.g. select a paragraph).",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: targetInput,
   },
   {
     name: "right_click", description: "Right-click a target (context menu).",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: targetInput,
   },
   {
     name: "middle_click", description: "Middle-click a target.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: targetInput,
   },
   {
     name: "mouse_move", description: "Move the pointer without clicking (hover).",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: targetInput,
   },
   {
     name: "left_click_drag", description: "Drag from from_target to to (background-safe on macOS standard mode).",
@@ -501,7 +585,7 @@ export const TOOLS = [
   },
   {
     name: "left_mouse_down", description: "Press and hold the left button at a target. Release with left_mouse_up.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: targetInput,
   },
   {
     name: "left_mouse_up", description: "Release the left button pressed by left_mouse_down.",
@@ -530,7 +614,7 @@ export const TOOLS = [
   },
   {
     name: "focus", description: "Focus an observed element through accessibility.",
-    inputSchema: { type: "object", required: ["target"], properties: { target: targetSchema, post_action_wait: postActionWaitParam, computer: computerParam }, additionalProperties: false },
+    inputSchema: targetInput,
   },
   {
     name: "get_value", description: "Read the live accessibility value of an element.",
@@ -545,14 +629,14 @@ export const TOOLS = [
         role: { type: "string" },
         state_id: { type: "string", description: "Reuse a previous observation; omit to observe now." },
         limit: { type: "integer", minimum: 1, maximum: 100 },
-        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
+        app_ref: appRefSchema,
         computer: computerParam,
       },
       additionalProperties: false,
     },
   },
   {
-    name: "run_actions", description: "Batch 1..64 steps (tool or click/type/pointer/key/wait_for shorthand) with polling find, wait_for/expect checks, delay_ms, and optional observe. Stops on failure; inspect completed_steps/action_sent.",
+    name: "run_actions", description: batchDescription(),
     inputSchema: {
       type: "object",
       required: ["steps"],
@@ -561,25 +645,10 @@ export const TOOLS = [
           type: "array",
           minItems: 1,
           maxItems: 64,
-          items: {
-            type: "object",
-            properties: {
-              tool: { type: "string" },
-              arguments: { type: "object" },
-              args: { type: "object" },
-              find: { oneOf: [batchSelector, { type: "object", minProperties: 1, properties: { target: { type: "object" }, from_target: { type: "object" }, to: { type: "object" } }, additionalProperties: false }] },
-              wait_for: batchCheck,
-              expect: { oneOf: [{ type: "object" }, { type: "array", minItems: 1, maxItems: 4, items: { type: "object" } }] },
-              click: { type: "object" },
-              type: { type: "object" },
-              pointer: { type: "object" },
-              key: { type: "object" },
-            },
-            additionalProperties: false,
-          },
+          // Filled from the final visible tool list below.
         },
         delay_ms: { type: "integer", minimum: 0, maximum: 2000 },
-        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false },
+        app_ref: appRefSchema,
         window_id: { type: "integer", minimum: 0 },
         observe: { oneOf: [{ type: "boolean" }, { type: "object" }] },
         computer: computerParam,
@@ -623,11 +692,11 @@ export const TOOLS = [
   // ---- clipboard / runtime ----
   {
     name: "clipboard", description: "Read or write the system clipboard as UTF-8 text (user's real clipboard).",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["read", "write"] }, text: { type: "string" }, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: Object.keys(ACTION_WIRES.clipboard) }, text: { type: "string" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "read_clipboard", description: "Read the system clipboard as UTF-8 text.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   {
     name: "write_clipboard", description: "Write UTF-8 text to the system clipboard.",
@@ -636,7 +705,7 @@ export const TOOLS = [
   // ---- recording ----
   {
     name: "recording", description: "Screen recording: start|stop|status|list.",
-    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: ["start", "stop", "status", "list"] }, id: { type: "string" }, display: { type: "integer" }, fps: { type: "number" }, scale: { type: "number" }, region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4 }, app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false }, window_id: { type: "integer" }, durationSec: { type: "number" }, intervalMs: { type: "integer" }, computer: computerParam }, additionalProperties: false },
+    inputSchema: { type: "object", required: ["action"], properties: { action: { enum: Object.keys(ACTION_WIRES.recording) }, id: { type: "string" }, display: { type: "integer" }, fps: { type: "number" }, scale: { type: "number" }, region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4 }, app_ref: appRefSchema, window_id: { type: "integer" }, durationSec: { type: "number" }, intervalMs: { type: "integer" }, computer: computerParam }, additionalProperties: false },
   },
   {
     name: "recording_start",
@@ -648,7 +717,7 @@ export const TOOLS = [
         fps: { type: "integer", minimum: 1, maximum: 60, description: "Frames per second (1-60, default 30)" },
         scale: { type: "number", minimum: 1, maximum: 2, description: "macOS pixel scale (1 or 2; Demo Mode defaults to native Retina display scale)" },
         region: { type: "array", items: { type: "number" }, minItems: 4, maxItems: 4, description: "[x, y, w, h] in screen points" },
-        app_ref: { type: "object", properties: { pid: { type: "integer" }, name: { type: "string" }, bundle_id: { type: "string" } }, additionalProperties: false, description: "macOS only: record the rect this app's window occupies at start. Omission follows the app selected by open_application." },
+        app_ref: { ...appRefSchema, description: "macOS only: record the rect this app's window occupies at start. Omission follows the app selected by open_application." },
         window_id: { type: "integer", description: "macOS only: zero-based window index within the app; requires or implies app_ref." },
         durationSec: { type: "number", minimum: 1, maximum: 7200, description: "macOS only: auto-stop after N seconds" },
         intervalMs: { type: "integer", minimum: 150, maximum: 5000, description: "harmony snapshot-series frame interval" },
@@ -660,17 +729,17 @@ export const TOOLS = [
   {
     name: "recording_stop",
     description: "Stop a running recording and finalize the file.",
-    inputSchema: { type: "object", required: ["id"], properties: { id: { type: "string" }, computer: computerParam }, additionalProperties: false },
+    inputSchema: recordingIdInput,
   },
   {
     name: "recording_status",
     description: "Status of one recording (running, bytes so far).",
-    inputSchema: { type: "object", required: ["id"], properties: { id: { type: "string" }, computer: computerParam }, additionalProperties: false },
+    inputSchema: recordingIdInput,
   },
   {
     name: "recording_list",
     description: "List recordings and screenshots saved on a computer.",
-    inputSchema: { type: "object", properties: { computer: computerParam }, additionalProperties: false },
+    inputSchema: computerInput,
   },
   // ---- programmatic interface ----
   {
@@ -747,7 +816,7 @@ export const READ_ONLY_TOOLS = new Set([
   "consent_status", "ui_live_frame",
 ]);
 
-/** Tools dispatchable to a remote agent over ssh (allow-list must match agent.mjs). */
+/** Explicit runner allow-list, independent of the public tool catalog. */
 export const REMOTE_TOOLS = new Set([
   "preview", "probe", "list_displays", "switch_display", "list_apps", "list_sessions", "list_windows",
   "open_application", "kill_app", "set_window_frame", "get_app_state", "resolve_element", "screenshot", "zoom",
@@ -779,14 +848,8 @@ export const BACKEND_METHOD = Object.fromEntries(
 export const MERGED_EXPANSION = {
   click: ["left_click", "double_click", "triple_click", "right_click", "middle_click"],
   drag: ["left_click_drag"],
-  pointer: ["mouse_move", "left_mouse_down", "left_mouse_up"],
-  clipboard: ["read_clipboard", "write_clipboard"],
-  recording: ["recording_start", "recording_stop", "recording_status", "recording_list"],
-  computer: ["computer_list", "computer_switch", "computer_register", "computer_spawn", "computer_remove"],
-  consent: ["consent_status", "consent_allow", "consent_deny", "consent_revoke"],
   key: ["key", "hold_key"],
-  browser: ["browser_start", "browser_status", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_wait", "browser_screenshot", "browser_stop"],
-  trajectory: ["trajectory_start", "trajectory_stop", "trajectory_status", "trajectory_replay"],
+  ...Object.fromEntries(Object.entries(ACTION_WIRES).map(([name, actions]) => [name, Object.values(actions)])),
 };
 
 /**
@@ -822,7 +885,7 @@ const TOOL_ANNOTATIONS = {
   request_access: READ_ONLY_ANNOTATION, computer_list: READ_ONLY_ANNOTATION, list_displays: READ_ONLY_ANNOTATION,
   list_apps: READ_ONLY_ANNOTATION, list_windows: READ_ONLY_ANNOTATION, wait_for: READ_ONLY_ANNOTATION,
   list_sessions: READ_ONLY_ANNOTATION,
-  kill_app: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  kill_app: INPUT_ANNOTATION,
   set_window_frame: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   get_app_state: READ_ONLY_ANNOTATION, find_elements: READ_ONLY_ANNOTATION, get_value: READ_ONLY_ANNOTATION,
   screenshot: READ_ONLY_ANNOTATION, zoom: READ_ONLY_ANNOTATION, cursor_position: READ_ONLY_ANNOTATION,
@@ -855,7 +918,7 @@ const TOOL_ANNOTATIONS = {
   // Scripting — acts on apps through their own dictionaries, not through input.
   app_script: INPUT_ANNOTATION,
   mouse_move: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-  scroll: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  scroll: INPUT_ANNOTATION,
   set_value: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   focus: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   select_text: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
@@ -869,7 +932,7 @@ const TOOL_ANNOTATIONS = {
   trajectory_status: READ_ONLY_ANNOTATION,
   trajectory_start: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   trajectory_stop: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  trajectory_replay: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  trajectory_replay: INPUT_ANNOTATION,
   browser_status: READ_ONLY_ANNOTATION,
   browser_snapshot: READ_ONLY_ANNOTATION,
   browser_wait: READ_ONLY_ANNOTATION,
@@ -918,23 +981,15 @@ export const LEASE_GATED_TOOLS = new Set(TOOLS.filter((t) =>
  * existing tests keep working) but never appear in tools/list — the advertised
  * surface is what costs every session context.
  */
-const HIDDEN_FROM_LIST = new Set([
-  "left_click", "double_click", "triple_click", "right_click", "middle_click",
-  "left_click_drag", "find_elements",
-  "mouse_move", "left_mouse_down", "left_mouse_up",
-  "read_clipboard", "write_clipboard",
-  "recording_start", "recording_stop", "recording_status", "recording_list",
-  "computer_list", "computer_switch", "computer_register", "computer_spawn", "computer_remove",
-  "consent_status", "consent_allow", "consent_deny", "consent_revoke",
-  "hold_key",
-  "browser_start", "browser_status", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_key", "browser_scroll", "browser_wait", "browser_screenshot", "browser_stop",
-  "trajectory_start", "trajectory_stop", "trajectory_status", "trajectory_replay",
-]);
+// find_elements has its own cached lookup. key is both a parent and a wire.
+const HIDDEN_FROM_LIST = new Set(["find_elements", ...Object.values(MERGED_EXPANSION).flat()]);
+for (const parent of Object.keys(MERGED_EXPANSION)) HIDDEN_FROM_LIST.delete(parent);
 for (const tool of TOOLS) {
   if (HIDDEN_FROM_LIST.has(tool.name)) tool.hidden = true;
 }
-TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.items.properties.tool.enum = TOOLS
+const batchNames = TOOLS
   .filter(tool => !tool.hidden && !(Array.isArray(tool._meta?.ui?.visibility) && !tool._meta.ui.visibility.includes("model")) && !["run_actions", "run_script", "app_script", "consent"].includes(tool.name)).map(tool => tool.name);
+TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.items = batchStepSchema(batchNames);
 
 
 const DRAG_ENDS = { from: "from_target", to_target: "to" };
@@ -950,6 +1005,8 @@ function withDragEnds(args) {
   return out;
 }
 
+const badArgs = (message) => Object.assign(new Error(message), { code: "bad_args" });
+
 /**
  * Expand a merged, advertised tool into the wire tool it dispatches to.
  * Runs before every gate in the dispatcher (required args, kill switch,
@@ -960,7 +1017,6 @@ function withDragEnds(args) {
  */
 export function resolveTool(name, args = {}) {
   if (["drag", "left_click_drag"].includes(name) && args && typeof args === "object") args = withDragEnds(args);
-  const bad = (message) => Object.assign(new Error(message), { code: "bad_args" });
   switch (name) {
     case "drag": return { name: "left_click_drag", args };
     case "click": {
@@ -975,122 +1031,88 @@ export function resolveTool(name, args = {}) {
         : button === "right" && clicks === 1 ? "right_click"
         : button === "middle" && clicks === 1 ? "middle_click"
         : null;
-      if (!wire) throw bad(`click supports left with 1-3 clicks, right x1 or middle x1 (got ${JSON.stringify(button)} x${clicks})`);
+      if (!wire) throw badArgs(`click supports left with 1-3 clicks, right x1 or middle x1 (got ${JSON.stringify(button)} x${clicks})`);
       if (button !== "left") delete rest.strategy; // strategy is an a11y-left-click concept
-      return { name: wire, args: rest };
-    }
-    case "pointer": {
-      const rest = { ...args };
-      delete rest.action;
-      const wire = { move: "mouse_move", down: "left_mouse_down", up: "left_mouse_up" }[args.action];
-      if (!wire) throw bad(`pointer action must be "move", "down" or "up" (got ${JSON.stringify(args.action)})`);
-      return { name: wire, args: rest };
-    }
-    case "clipboard": {
-      const rest = { ...args };
-      delete rest.action;
-      if (args.action === "read") return { name: "read_clipboard", args: { computer: rest.computer } };
-      if (args.action === "write") {
-        if (typeof rest.text !== "string") throw bad("clipboard action \"write\" requires text");
-        return { name: "write_clipboard", args: { text: rest.text, computer: rest.computer } };
-      }
-      throw bad(`clipboard action must be "read" or "write" (got ${JSON.stringify(args.action)})`);
-    }
-    case "recording": {
-      const rest = { ...args };
-      delete rest.action;
-      const wire = { start: "recording_start", stop: "recording_stop", status: "recording_status", list: "recording_list" }[args.action];
-      if (!wire) throw bad(`recording action must be start, stop, status or list (got ${JSON.stringify(args.action)})`);
-      if ((args.action === "stop" || args.action === "status") && rest.id == null) throw bad(`recording action "${args.action}" requires id`);
-      return { name: wire, args: rest };
-    }
-    case "computer": {
-      const rest = { ...args };
-      delete rest.action;
-      const wire = { list: "computer_list", switch: "computer_switch", register: "computer_register", spawn: "computer_spawn", remove: "computer_remove" }[args.action];
-      if (!wire) throw bad(`computer action must be list, switch, register, spawn or remove (got ${JSON.stringify(args.action)})`);
-      if (args.action === "list") return { name: wire, args: {} };
-      if (rest.id == null) throw bad(`computer action "${args.action}" requires id`);
-      const id = rest.id;
-      delete rest.id;
-      return { name: wire, args: { ...rest, computer: id } };
-    }
-    case "consent": {
-      const rest = { ...args };
-      delete rest.action;
-      const wire = { status: "consent_status", allow: "consent_allow", deny: "consent_deny", revoke: "consent_revoke" }[args.action];
-      if (!wire) throw bad(`consent action must be status, allow, deny or revoke (got ${JSON.stringify(args.action)})`);
-      if (args.action === "status") return { name: wire, args: { computer: rest.computer } };
-      const foreground = rest.scope === "foreground";
-      const confirming = args.action === "allow" && typeof rest.confirm === "string";
-      if (!foreground && !confirming && rest.app == null && rest.name == null && rest.bundle_id == null && rest.pid == null) {
-        throw bad(`consent action "${args.action}" needs an app (name, bundle_id, pid or app string) — or scope:"foreground" for the shared-pointer decision`);
-      }
       return { name: wire, args: rest };
     }
     case "key": {
       if (args.duration == null) return { name, args };
       const { duration, repeat, target, ...rest } = args;
-      if (repeat != null || target != null) throw bad("key with duration holds the key — repeat and target cannot be combined with it");
-      if (!Number.isFinite(duration) || duration < 0.05 || duration > 30) throw bad("duration must be 0.05..30 seconds");
+      if (repeat != null || target != null) throw badArgs("key with duration holds the key — repeat and target cannot be combined with it");
+      if (!Number.isFinite(duration) || duration < 0.05 || duration > 30) throw badArgs("duration must be 0.05..30 seconds");
       return { name: "hold_key", args: { ...rest, duration } };
     }
-    case "browser": {
-      const rest = { ...args };
-      delete rest.action;
-      switch (args.action) {
-        case "start":
-          if (rest.url != null && typeof rest.url !== "string") throw bad("browser start url must be a string");
-          return { name: "browser_start", args: rest };
-        case "status": return { name: "browser_status", args: rest };
-        case "navigate":
-          if (typeof rest.url !== "string" || !rest.url.trim()) throw bad('browser action "navigate" requires url');
-          return { name: "browser_navigate", args: rest };
-        case "snapshot":
-          return { name: "browser_snapshot", args: rest };
-        case "click": {
-          const hasSelector = typeof rest.selector === "string" && rest.selector.trim();
-          const hasPoint = rest.point != null && Number.isFinite(rest.point?.x) && Number.isFinite(rest.point?.y);
-          if (hasSelector && hasPoint) throw bad('browser action "click" takes selector or point, not both — pick one target');
-          if (!hasSelector && !hasPoint) throw bad('browser action "click" needs selector (CSS) or point {x,y}');
-          if (!hasSelector) delete rest.selector;
-          if (!hasPoint) delete rest.point;
-          return { name: "browser_click", args: rest };
-        }
-        case "type":
-          if (typeof rest.text !== "string" || !rest.text.length) throw bad('browser action "type" requires text');
-          return { name: "browser_type", args: rest };
-        case "key":
-          if (typeof rest.key !== "string" || !rest.key.trim()) throw bad('browser action "key" requires key');
-          return { name: "browser_key", args: rest };
-        case "scroll":
-          if (rest.direction != null && !["up", "down", "left", "right"].includes(rest.direction)) throw bad('browser action "scroll" direction must be up, down, left or right');
-          return { name: "browser_scroll", args: rest };
-        case "wait": {
-          const hasSel = typeof rest.selector === "string" && rest.selector.trim();
-          const hasQ = typeof rest.query === "string" && rest.query.trim();
-          if (!hasSel && !hasQ) throw bad('browser action "wait" requires selector or query');
-          return { name: "browser_wait", args: rest };
-        }
-        case "screenshot": return { name: "browser_screenshot", args: rest };
-        case "stop": return { name: "browser_stop", args: rest };
-        default:
-          throw bad(`browser action must be start, status, navigate, snapshot, click, type, key, scroll, wait, screenshot or stop (got ${JSON.stringify(args.action)})`);
+  }
+  if (!Object.hasOwn(ACTION_WIRES, name)) return { name, args };
+  const { action, ...rest } = args;
+  const actions = ACTION_WIRES[name];
+  if (typeof action !== "string" || !Object.hasOwn(actions, action)) {
+    const choices = Object.keys(actions).map(a => name === "pointer" || name === "clipboard" ? JSON.stringify(a) : a);
+    const last = choices.pop();
+    throw badArgs(`${name} action must be ${choices.join(", ")} or ${last} (got ${JSON.stringify(action)})`);
+  }
+  const wire = actions[action];
+  switch (name) {
+    case "clipboard":
+      if (action === "read") return { name: wire, args: { computer: rest.computer } };
+      if (typeof rest.text !== "string") throw badArgs('clipboard action "write" requires text');
+      return { name: wire, args: { text: rest.text, computer: rest.computer } };
+    case "recording":
+      if ((action === "stop" || action === "status") && rest.id == null) throw badArgs(`recording action "${action}" requires id`);
+      break;
+    case "computer":
+      if (action === "list") return { name: wire, args: {} };
+      if (rest.id == null) throw badArgs(`computer action "${action}" requires id`);
+      rest.computer = rest.id;
+      delete rest.id;
+      break;
+    case "consent": {
+      if (action === "status") return { name: wire, args: { computer: rest.computer } };
+      const foreground = rest.scope === "foreground";
+      const confirming = action === "allow" && typeof rest.confirm === "string";
+      if (!foreground && !confirming && rest.app == null && rest.name == null && rest.bundle_id == null && rest.pid == null) {
+        throw badArgs(`consent action "${action}" needs an app (name, bundle_id, pid or app string) — or scope:"foreground" for the shared-pointer decision`);
       }
+      break;
     }
-    case "trajectory": {
-      const rest = { ...args };
-      delete rest.action;
-      switch (args.action) {
-        case "start": return { name: "trajectory_start", args: rest };
-        case "stop": return { name: "trajectory_stop", args: rest };
-        case "status": return { name: "trajectory_status", args: rest };
-        case "replay": return { name: "trajectory_replay", args: rest };
-        default:
-          throw bad(`trajectory action must be start, stop, status or replay (got ${JSON.stringify(args.action)})`);
-      }
+    case "browser":
+      validateBrowserAction(action, rest);
+      break;
+  }
+  return { name: wire, args: rest };
+}
+
+function validateBrowserAction(action, rest) {
+  switch (action) {
+    case "start":
+      if (rest.url != null && typeof rest.url !== "string") throw badArgs("browser start url must be a string");
+      break;
+    case "navigate":
+      if (typeof rest.url !== "string" || !rest.url.trim()) throw badArgs('browser action "navigate" requires url');
+      break;
+    case "click": {
+      const hasSelector = typeof rest.selector === "string" && rest.selector.trim();
+      const hasPoint = rest.point != null && Number.isFinite(rest.point?.x) && Number.isFinite(rest.point?.y);
+      if (hasSelector && hasPoint) throw badArgs('browser action "click" takes selector or point, not both — pick one target');
+      if (!hasSelector && !hasPoint) throw badArgs('browser action "click" needs selector (CSS) or point {x,y}');
+      if (!hasSelector) delete rest.selector;
+      if (!hasPoint) delete rest.point;
+      break;
     }
-    default:
-      return { name, args };
+    case "type":
+      if (typeof rest.text !== "string" || !rest.text.length) throw badArgs('browser action "type" requires text');
+      break;
+    case "key":
+      if (typeof rest.key !== "string" || !rest.key.trim()) throw badArgs('browser action "key" requires key');
+      break;
+    case "scroll":
+      if (rest.direction != null && !["up", "down", "left", "right"].includes(rest.direction)) throw badArgs('browser action "scroll" direction must be up, down, left or right');
+      break;
+    case "wait": {
+      const hasSel = typeof rest.selector === "string" && rest.selector.trim();
+      const hasQ = typeof rest.query === "string" && rest.query.trim();
+      if (!hasSel && !hasQ) throw badArgs('browser action "wait" requires selector or query');
+      break;
+    }
   }
 }

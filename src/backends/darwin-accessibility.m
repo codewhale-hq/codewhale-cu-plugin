@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <dlfcn.h>
 #import <objc/message.h>
 #include <unistd.h>
@@ -62,6 +63,8 @@ static pid_t cuAgentFrontPid(void);
 static BOOL cuScreenLocked(void);
 static NSNumber *cuWindowOnCurrentSpace(uint32_t wid);
 static BOOL cuIsSharingIndicatorWindow(NSDictionary *w);
+static BOOL cuHasSharingIndicatorShape(NSDictionary *w);
+static NSDictionary *cuWindowDictByID(uint32_t wid);
 static BOOL cuIsAXWindowSharingIndicator(AXUIElementRef win, CGRect f, uint32_t wid);
 static BOOL cuIsContainerDisplayID(CGDirectDisplayID did);
 static BOOL cuIsRetiredContainerDisplayID(CGDirectDisplayID did);
@@ -345,16 +348,20 @@ static void axPrepare(AXUIElementRef app);
  * The frame and owner pid of a CGWindow by number — no pid filter, because
  * the window an action is routed to may belong to a hosting service.
  */
-static BOOL cuWindowInfoForNumber(uint32_t winNum, CGRect *outFrame, pid_t *outPid) {
+static BOOL cuWindowRecord(uint32_t winNum, CGRect *outFrame, pid_t *outPid, BOOL visibleOnly) {
   if(!winNum) return NO;
   NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, winNum));
   for(NSDictionary *w in windows) {
     if([w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != winNum) continue;
+    if(visibleOnly && (![w[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] || [w[(__bridge NSString *)kCGWindowLayer] intValue]!=0)) return NO;
     if(outPid) *outPid = [w[(__bridge NSString *)kCGWindowOwnerPID] intValue];
     if(outFrame) CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], outFrame);
     return YES;
   }
   return NO;
+}
+static BOOL cuWindowInfoForNumber(uint32_t winNum, CGRect *outFrame, pid_t *outPid) {
+  return cuWindowRecord(winNum,outFrame,outPid,NO);
 }
 /**
  * Service-hosted UI (openAndSavePanelService panels and similar XPC surfaces)
@@ -638,6 +645,12 @@ static BOOL cuWindowNumberForFrame(pid_t pid, CGRect axFrame, uint32_t *outWin) 
 static id cuResolvePathTarget(pid_t pid, NSDictionary *t);
 static void cuValidateElementIdentity(AXUIElementRef el, NSDictionary *target);
 static BOOL cuElementWindow(id element, pid_t preferPid, uint32_t *outWin, pid_t *outOwner, NSString **outRole);
+static AXError cuAXWindowNumber(AXUIElementRef el, uint32_t *number) {
+  static AXError (*bridge)(AXUIElementRef,uint32_t *)=NULL;
+  static dispatch_once_t once;
+  dispatch_once(&once,^{ bridge=dlsym(RTLD_DEFAULT,"_AXUIElementGetWindow"); });
+  return bridge?bridge(el,number):kAXErrorAttributeUnsupported;
+}
 static BOOL cuElementMinimized(id element) {
   for(int depth=0; element && depth<64; depth++) {
     if([attr((__bridge AXUIElementRef)element,@"AXRole") isEqual:@"AXWindow"]) {
@@ -1578,9 +1591,25 @@ static BOOL cuWalkExpired(double deadline, NSUInteger visited) {
   double now=cuNow();
   return now>=deadline && (visited>=120 || now>=cuSlowAppDeadline);
 }
-static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger depth, NSInteger limit, NSInteger max, NSUInteger maxVisited, double deadline, BOOL depthIsTruncation, BOOL interactiveOnly, BOOL skipCollapsed, NSMutableArray *out, BOOL *truncated, NSMutableDictionary *refs, NSString *snapshotId, NSSet<NSNumber *> *skipChildIndices) {
+// On first accessibility access an embedded WebKit view can appear as an
+// anonymous window-sized group with no AXChildren value. Its remote subtree
+// arrives shortly afterwards. Re-read only this group's children, keeping the
+// original window, path and snapshot. An actual empty array is definitive.
+static NSArray *cuInitialGroupChildren(AXUIElementRef group, double deadline) {
+  double until=MIN(deadline,cuNow()+0.080);
+  for(int i=0;i<8 && cuNow()+0.008<until;i++) {
+    cuCheckCancelled();
+    usleep(8000);
+    cuCheckCancelled();
+    id kids=attr(group,@"AXChildren");
+    if(kids) return [kids isKindOfClass:NSArray.class]?kids:nil;
+  }
+  return nil;
+}
+static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger depth, NSInteger limit, NSInteger max, NSUInteger maxVisited, double deadline, BOOL depthIsTruncation, BOOL interactiveOnly, BOOL skipCollapsed, NSMutableArray *out, BOOL *truncated, NSMutableDictionary *refs, NSString *snapshotId, NSSet<NSNumber *> *skipChildIndices, BOOL firstLook) {
   // Breadth first keeps a long file listing from hiding its dialog buttons.
   NSMutableArray *queue=[NSMutableArray arrayWithObject:@{@"el":(__bridge id)el,@"path":path,@"depth":@(depth)}];
+  NSDictionary *windowSize=nil;
   NSUInteger visited = 0, reread = 0;
   for(NSUInteger cursor=0;cursor<queue.count;cursor++) {
     if(out.count>=(NSUInteger)max || visited>=maxVisited){ *truncated=YES; break; }
@@ -1611,6 +1640,14 @@ static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger dept
         kids=nil; skippedEarly=NO;
         row=cuInfoEx(current,(NSInteger)out.count,win,currentPath,interactiveOnly,skipCollapsed,&kids,&skippedEarly);
       }
+    }
+    if(firstLook && !currentPath.count && [row[@"role"] isEqual:@"AXWindow"]) windowSize=row[@"size"];
+    if(windowSize && currentPath.count==1 && !kids && [row[@"role"] isEqual:@"AXGroup"] &&
+       !row[@"subrole"] && !row[@"identifier"] && ![row[@"actions"] count] && cuIsPassiveWrapperMeta(row) &&
+       [row[@"size"][@"w"] doubleValue]>1 && [row[@"size"][@"w"] isEqual:windowSize[@"w"]] &&
+       [row[@"size"][@"h"] doubleValue]>=[windowSize[@"h"] doubleValue]*0.5) {
+      windowSize=nil;
+      kids=cuInitialGroupChildren(current,deadline);
     }
     BOOL skipEmit = skippedEarly || (interactiveOnly && cuIsPassiveWrapper(row, kids.count > 0)) || (skipCollapsed && cuIsCollapsedNode(row));
     NSMutableDictionary *holder=[row[@"role"] isEqual:@"AXRow"] && !skipEmit?row:item[@"holder"];
@@ -1648,6 +1685,41 @@ static void walk(AXUIElementRef el, NSInteger win, NSArray *path, NSInteger dept
     }
   }
 }
+static BOOL cuCaptureMatch(NSDictionary *w, pid_t pid, CGRect preferred, uint32_t exactWindow, CGRect *out) {
+  if(pid<=0 || ![w isKindOfClass:NSDictionary.class]) return NO;
+  uint32_t wid=[w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+  if(!wid || (exactWindow && wid!=exactWindow) || [w[(__bridge NSString *)kCGWindowOwnerPID] intValue]!=pid) return NO;
+  NSNumber *layer=w[(__bridge NSString *)kCGWindowLayer];
+  if(![layer isEqual:@0]) {
+    if(!exactWindow || ![layer isEqual:@(NSFloatingWindowLevel)]) return NO;
+    if([w[(__bridge NSString *)kCGWindowSharingState] isEqual:@(kCGWindowSharingNone)]) return NO;
+  }
+  NSDictionary *bounds=w[(__bridge NSString *)kCGWindowBounds];
+  CGRect b;
+  if(![bounds isKindOfClass:NSDictionary.class] || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds,&b)
+     || b.size.width<1 || b.size.height<1 || !cuRectsMatchTolerance(b,preferred,2) || cuHasSharingIndicatorShape(w)) return NO;
+  if(out) *out=b;
+  return YES;
+}
+
+static NSDictionary *cuListedWindowInfo(id window, uint32_t wid) {
+#ifdef CU_TEST
+  if([window isKindOfClass:NSDictionary.class]) return window[@"cg_info"];
+#endif
+  return cuWindowDictByID(wid);
+}
+
+static NSDictionary *cuLaunchWindow(NSDictionary *byWid, id selected, pid_t pid, uint32_t wid, CGRect frame) {
+  if(!selected || !wid) return nil;
+  NSDictionary *match = byWid[@(wid)];
+  if(!match || [match[@"pid"] intValue] != pid) return nil;
+  if([match[@"layer"] isEqual:@0]) return match;
+  if(![match[@"layer"] isEqual:@(NSFloatingWindowLevel)]) return nil;
+  NSDictionary *info = cuListedWindowInfo(selected,wid);
+  if(![info[(__bridge NSString *)kCGWindowLayer] isEqual:match[@"layer"]]) return nil;
+  return cuCaptureMatch(info,pid,frame,wid,NULL) ? match : nil;
+}
+
 static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *args, BOOL listWindows, BOOL *truncated) {
   NSMutableArray *out=[NSMutableArray array];
   NSMutableDictionary *refs=listWindows?nil:[NSMutableDictionary dictionary];
@@ -1705,11 +1777,11 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
     for(NSUInteger i=0;i<children.count;i++) {
       if(cuNow()>=deadline){ *truncated=YES; break; }
       NSString *role=attr((__bridge AXUIElementRef)children[i],@"AXRole");
-      if([role isEqual:@"AXMenu"]) walk((__bridge AXUIElementRef)children[i],-2,@[@(i)],0,limit,MAX(1,menuMax/2),MAX((NSUInteger)1,menuVisited/2),deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,nil);
+      if([role isEqual:@"AXMenu"]) walk((__bridge AXUIElementRef)children[i],-2,@[@(i)],0,limit,MAX(1,menuMax/2),MAX((NSUInteger)1,menuVisited/2),deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,nil,NO);
     }
     id menu=attr(app,@"AXMenuBar");
     double menuDeadline = MIN(deadline, cuNow() + timeoutSec * 0.3);
-    if(menu && cuNow()<deadline) walk((__bridge AXUIElementRef)menu,-1,@[],0,full?limit:1,menuMax,menuVisited,menuDeadline,full,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,nil);
+    if(menu && cuNow()<deadline) walk((__bridge AXUIElementRef)menu,-1,@[],0,full?limit:1,menuMax,menuVisited,menuDeadline,full,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,nil,NO);
   }
   if(!listWindows && ![args[@"timeout_ms"] isKindOfClass:NSNumber.class]) cuSlowAppDeadline = MAX(deadline, cuObservationDeadline>0 ? MIN(walkStarted + 6.0, cuObservationDeadline) : walkStarted + 6.0);
   NSUInteger menuRows=out.count;
@@ -1723,7 +1795,7 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
       if(![step isKindOfClass:NSNumber.class] || !rootEl) { rootEl=nil; break; }
       rootEl=cuChildAt(rootEl,[step unsignedIntegerValue]);
     }
-    if(rootEl) walk((__bridge AXUIElementRef)rootEl,rwi,rpath,0,limit,max,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,nil);
+    if(rootEl) walk((__bridge AXUIElementRef)rootEl,rwi,rpath,0,limit,max,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,nil,NO);
   } else if(listWindows) {
     for(NSUInteger i=0;i<ws.count;i++) {
       if(args[@"window_id"] && (NSInteger)i!=selectedWinIndex) continue;
@@ -1736,7 +1808,8 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
       BOOL hasFrame=cuFrame(winRef,&wf);
       id minVal=attr(winRef,@"AXMinimized");
       BOOL isMin=[minVal isKindOfClass:NSNumber.class] && [minVal boolValue];
-      BOOL isCap=!isMin && hasFrame && wf.size.width>=1 && wf.size.height>=1 && cgWid>0 && !cuIsAXWindowSharingIndicator(winRef,wf,cgWid);
+      BOOL isCap=!isMin && hasFrame && wf.size.width>=1 && wf.size.height>=1 && cgWid>0
+        && !cuIsAXWindowSharingIndicator(winRef,wf,0) && cuCaptureMatch(cuListedWindowInfo(ws[i],cgWid),obsPid,wf,cgWid,NULL);
       d[@"cg_window_id"]=@(cgWid);
       d[@"parked"]=@(isParked);
       d[@"capturable"]=@(isCap);
@@ -1811,13 +1884,13 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
             }
             NSArray *sheetPath=sheetChildIdx!=NSNotFound?@[@(sheetChildIdx)]:@[];
             if(sheetChildIdx!=NSNotFound) [primarySkipChildIndices addObject:@(sheetChildIdx)];
-            walk((__bridge AXUIElementRef)sheet,primaryIdx,sheetPath,sheetChildIdx!=NSNotFound?1:0,limit,overlayCap,overlayVisited,deadline,YES,interactiveOnly,skipCollapsed,overlayOut,&overlayTruncated,overlayRefs,snapshotId,nil);
+            walk((__bridge AXUIElementRef)sheet,primaryIdx,sheetPath,sheetChildIdx!=NSNotFound?1:0,limit,overlayCap,overlayVisited,deadline,YES,interactiveOnly,skipCollapsed,overlayOut,&overlayTruncated,overlayRefs,snapshotId,nil,NO);
           }
         }
         for(NSNumber *idxNum in overlayOrder) {
           if(cuWalkExpired(deadline,overlayOut.count)){ overlayTruncated=YES; break; }
           NSUInteger i=idxNum.unsignedIntegerValue;
-          walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,overlayCap,overlayVisited,deadline,YES,interactiveOnly,skipCollapsed,overlayOut,&overlayTruncated,overlayRefs,snapshotId,nil);
+          walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,overlayCap,overlayVisited,deadline,YES,interactiveOnly,skipCollapsed,overlayOut,&overlayTruncated,overlayRefs,snapshotId,nil,NO);
         }
       }
       NSMutableSet<NSNumber *> *added=[NSMutableSet set];
@@ -1838,12 +1911,19 @@ static NSArray *observeElements(AXUIElementRef app, NSArray *ws, NSDictionary *a
         if(![added containsObject:@(i)] && ![overlaySet containsObject:@(i)]) [order addObject:@(i)];
       }
     }
+    BOOL firstLook=NO;
+    if(!hasFilter && !args[@"timeout_ms"] && !overlayOut.count && limit>1) {
+      @synchronized(cuWebAsked()) {
+        NSArray<NSNumber *> *entry=cuWebAsked()[@(obsPid)];
+        firstLook=entry[1].intValue==1 && walkStarted-entry[0].doubleValue<0.5;
+      }
+    }
     NSInteger stdMax=overlayOut.count>0?MAX((NSInteger)out.count,max-(NSInteger)overlayOut.count):max;
     for(NSNumber *idxNum in order) {
       if(cuWalkExpired(deadline,out.count-menuRows)){ *truncated=YES; break; }
       NSUInteger i=idxNum.unsignedIntegerValue;
       NSSet<NSNumber *> *skipIdx=((NSInteger)i==primaryIdx && primarySkipChildIndices.count)?primarySkipChildIndices:nil;
-      walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,stdMax,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,skipIdx);
+      walk((__bridge AXUIElementRef)ws[i],(NSInteger)i,@[],0,limit,stdMax,maxVisited,deadline,YES,interactiveOnly,skipCollapsed,out,truncated,refs,snapshotId,skipIdx,firstLook && [idxNum isEqual:order.firstObject]);
     }
     if(overlayOut.count>0) {
       for(NSMutableDictionary *row in overlayOut) {
@@ -2023,10 +2103,7 @@ static BOOL cuElementWindow(id element, pid_t preferPid, uint32_t *outWin, pid_t
     if([cand isKindOfClass:NSDictionary.class]) nativeWindow=NO;
 #endif
     if(nativeWindow) {
-      static AXError (*bridge)(AXUIElementRef,uint32_t *)=NULL;
-      static dispatch_once_t once;
-      dispatch_once(&once,^{ bridge=dlsym(RTLD_DEFAULT,"_AXUIElementGetWindow"); });
-      AXError status=bridge?bridge((__bridge AXUIElementRef)cand,&w):kAXErrorAttributeUnsupported;
+      AXError status=cuAXWindowNumber((__bridge AXUIElementRef)cand,&w);
       if(status==kAXErrorSuccess) {
         CGRect actual;
         if(!w || !cuWindowInfoForNumber(w,&actual,&o) || o!=preferPid || fabs(actual.origin.x-f.origin.x)>2 || fabs(actual.origin.y-f.origin.y)>2 || fabs(actual.size.width-f.size.width)>2 || fabs(actual.size.height-f.size.height)>2) continue;
@@ -2050,13 +2127,11 @@ static BOOL cuElementWindow(id element, pid_t preferPid, uint32_t *outWin, pid_t
   return NO;
 }
 #import "darwin-container.h"
-static NSDictionary *capturableWindow(NSArray *windows, pid_t pid, NSString *name, CGRect preferred) {
+static NSDictionary *capturableWindow(NSArray *windows, pid_t pid, NSString *name, CGRect preferred, uint32_t exactWindow) {
   NSDictionary *matched=nil;
   for(NSDictionary *w in windows) {
-    if([w[(__bridge NSString *)kCGWindowOwnerPID] intValue]!=pid || [w[(__bridge NSString *)kCGWindowLayer] intValue]!=0) continue;
-    if(cuIsSharingIndicatorWindow(w)) continue;
-    CGRect b; if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds],&b) || b.size.width<1 || b.size.height<1) continue;
-    if(fabs(b.origin.x-preferred.origin.x)>2 || fabs(b.origin.y-preferred.origin.y)>2 || fabs(b.size.width-preferred.size.width)>2 || fabs(b.size.height-preferred.size.height)>2) continue;
+    CGRect b;
+    if(!cuCaptureMatch(w,pid,preferred,exactWindow,&b)) continue;
     if(matched) @throw [NSException exceptionWithName:@"window" reason:@"the selected window is ambiguous; observe the app windows again" userInfo:nil];
     matched=@{@"window_id":w[(__bridge NSString *)kCGWindowNumber],@"name":name?:@"App",@"points":@{@"x":@(b.origin.x),@"y":@(b.origin.y),@"w":@(b.size.width),@"h":@(b.size.height)}};
   }
@@ -2067,7 +2142,7 @@ static NSDictionary *cuMinimizedWindow(NSArray *windows, pid_t pid, NSString *na
   NSArray *hidden=[windows filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *w, NSDictionary *bindings) {
     return ![w[(__bridge NSString *)kCGWindowIsOnscreen] boolValue];
   }]];
-  return capturableWindow(hidden,pid,name,frame);
+  return capturableWindow(hidden,pid,name,frame,0);
 }
 static NSArray *cuActions(AXUIElementRef el) {
   CFArrayRef names=NULL;
@@ -2491,6 +2566,186 @@ static id cuFocusedElement(pid_t pid) {
   CFRelease(appEl);
   return focused;
 }
+static BOOL cuExcelCell(id element) {
+  id node=element;
+  for(int depth=0;depth<4 && node;depth++) {
+    AXUIElementRef item=(__bridge AXUIElementRef)node;
+    NSString *role=attr(item,@"AXRole");
+    if([role isEqual:@"AXCell"] && [attr(item,@"AXSelected") boolValue]) {
+      id row=attr(item,@"AXParent");
+      if(!row || ![attr((__bridge AXUIElementRef)row,@"AXRole") isEqual:@"AXRow"]) return NO;
+      id table=attr((__bridge AXUIElementRef)row,@"AXParent");
+      return table && [attr((__bridge AXUIElementRef)table,@"AXRole") isEqual:@"AXTable"];
+    }
+    if(![role isEqual:@"AXGroup"] && ![role isEqual:@"AXCell"] && !(depth==0 && [role isEqual:@"AXTextArea"])) return NO;
+    node=attr(item,@"AXParent");
+  }
+  return NO;
+}
+static BOOL cuExcelEditMirror(AXUIElementRef el) {
+  return [attr(el,@"AXRole") isEqual:@"AXTextArea"] && [attr(el,@"AXDescription") isEqual:@"Edit Cell"] &&
+    ![attr(el,@"AXIdentifier") isEqual:@"XLIncellEditor"];
+}
+static NSString *cuEditorKind(NSString *bundle, id element) {
+  if(!element) return nil;
+  AXUIElementRef el=(__bridge AXUIElementRef)element;
+  if([bundle isEqual:@"com.microsoft.Excel"] && ([attr(el,@"AXIdentifier") isEqual:@"XLIncellEditor"] || cuExcelEditMirror(el))) return @"excel-cell";
+  if([bundle isEqual:@"com.apple.finder"] && [attr(el,@"AXIdentifier") isEqual:@"ShrinkToFit Text Field"]) return @"finder-rename";
+  return nil;
+}
+static BOOL cuEditorGeometry(BOOL finder, CGRect field, CGRect window, CGRect parent) {
+  if(CGRectIsEmpty(field) || CGRectIsEmpty(window) || !CGRectContainsRect(parent,field) || !CGRectContainsRect(window,field)) return NO;
+  return !finder || (window.size.width-field.size.width<=12 && window.size.height-field.size.height<=12);
+}
+static id cuExcelBar(id document, uint32_t wid, BOOL editing) {
+  if(!document || !wid) return nil;
+  id bar=nil, enter=nil;
+  for(id child in attr((__bridge AXUIElementRef)document,@"AXChildren")) {
+    NSString *identifier=attr((__bridge AXUIElementRef)child,@"AXIdentifier");
+    if([identifier isEqual:@"XLFormulaEditor"]) bar=child;
+    if([identifier isEqual:@"EnterButton"]) enter=child;
+    if(bar && enter) break;
+  }
+  if(!bar || !enter) return nil;
+  AXUIElementRef field=(__bridge AXUIElementRef)bar, button=(__bridge AXUIElementRef)enter;
+  uint32_t number=0;
+  if(![attr(button,@"AXRole") isEqual:@"AXButton"] || ![attr(button,@"AXEnabled") isEqual:@(editing)] ||
+     ![attr(field,@"AXRole") isEqual:@"AXTextArea"] || [attr(field,@"AXSubrole") isEqual:@"AXSecureTextField"] ||
+     ![attr(field,@"AXEnabled") boolValue] || (editing && ![attr(field,@"AXFocused") boolValue]) ||
+     cuAXWindowNumber(field,&number)!=kAXErrorSuccess || number!=wid ||
+     cuAXWindowNumber(button,&number)!=kAXErrorSuccess || number!=wid) return nil;
+  return bar;
+}
+static NSString *cuExcelBarText(id bar) {
+  if(!bar) return nil;
+  AXUIElementRef field=(__bridge AXUIElementRef)bar;
+  NSNumber *length=attr(field,@"AXNumberOfCharacters");
+  if(![length isKindOfClass:NSNumber.class] || length.unsignedIntegerValue>65536) return nil;
+  CFRange all=CFRangeMake(0,length.integerValue);
+  AXValueRef range=AXValueCreate(kAXValueCFRangeType,&all);
+  if(!range) return nil;
+  CFTypeRef text=NULL;
+  AXError err=AXUIElementCopyParameterizedAttributeValue(field,kAXStringForRangeParameterizedAttribute,range,&text);
+  CFRelease(range);
+  id formula=CFBridgingRelease(text);
+  return err==kAXErrorSuccess && [formula isKindOfClass:NSString.class] && [formula length]==length.unsignedIntegerValue?formula:nil;
+}
+static id cuEditorControl(id element, id current, NSString *kind, id document, uint32_t wid) {
+  if(!element || ![element isEqual:current]) return nil;
+  AXUIElementRef el=(__bridge AXUIElementRef)element;
+  if([attr(el,@"AXSubrole") isEqual:@"AXSecureTextField"]) return nil;
+  BOOL finder=[kind isEqual:@"finder-rename"];
+  if(!finder && ![attr(el,@"AXIdentifier") isEqual:@"XLIncellEditor"])
+    return cuExcelCell(element)?cuExcelBar(document,wid,YES):nil;
+  if(finder && ![attr(el,@"AXIdentifier") isEqual:@"ShrinkToFit Text Field"]) return nil;
+  return [attr(el,@"AXRole") isEqual:finder?@"AXTextField":@"AXTextArea"] &&
+    [attr(el,@"AXEnabled") boolValue] && [attr(el,@"AXFocused") boolValue]?element:nil;
+}
+static NSDictionary *cuReadEditor(NSRunningApplication *app, id element, NSString *kind, CGRect *frame, id *control) {
+  if(!element || !kind || ![app.bundleIdentifier isEqual:[kind isEqual:@"finder-rename"]?@"com.apple.finder":@"com.microsoft.Excel"]) return nil;
+  AXUIElementRef el=(__bridge AXUIElementRef)element;
+  pid_t pid=app.processIdentifier, owner=0;
+  uint32_t wid=0, parentID=0;
+  CGRect field, window=CGRectZero, parent=CGRectZero;
+  if(pid<=0 || app.terminated || AXUIElementGetPid(el,&owner)!=kAXErrorSuccess || owner!=pid ||
+     cuAXWindowNumber(el,&wid)!=kAXErrorSuccess || !wid || !cuWindowRecord(wid,&window,&owner,YES) || owner!=pid ||
+     !cuFrame(el,&field)) return nil;
+  id application=CFBridgingRelease(AXUIElementCreateApplication(pid));
+  AXUIElementRef ax=(__bridge AXUIElementRef)application;
+  AXUIElementSetMessagingTimeout(ax,1.0);
+  BOOL finder=[kind isEqual:@"finder-rename"];
+  CFTypeRef rawWindow=NULL;
+  AXError status=AXUIElementCopyAttributeValue(ax,kAXFocusedWindowAttribute,&rawWindow);
+  id focusedWindow=CFBridgingRelease(rawWindow);
+  if(status!=kAXErrorSuccess && !(finder && status==kAXErrorNoValue)) return nil;
+  if(finder && ((focusedWindow && ![element isEqual:focusedWindow]) || ![attr(ax,@"AXWindows") containsObject:element])) return nil;
+  id document=finder?attr(ax,@"AXMainWindow"):focusedWindow;
+  if(!document || ![attr((__bridge AXUIElementRef)document,@"AXRole") isEqual:@"AXWindow"] ||
+     cuAXWindowNumber((__bridge AXUIElementRef)document,&parentID)!=kAXErrorSuccess || !parentID ||
+     (finder ? parentID==wid : parentID!=wid) || !cuWindowRecord(parentID,&parent,&owner,YES) || owner!=pid ||
+     !cuEditorGeometry(finder,field,window,parent)) return nil;
+  id recipient=cuEditorControl(element,attr(ax,@"AXFocusedUIElement"),kind,document,wid);
+  if(!recipient) return nil;
+  if(control) *control=recipient;
+  if(frame) *frame=window;
+  return @{@"kind":kind,@"pid":@(pid),@"window":@(wid),@"document":@(parentID),@"origin":finder?@[]:@[@(field.origin.x),@(field.origin.y)]};
+}
+static NSDictionary *cuLiveEditor(NSRunningApplication *app, id element, NSString *kind, CGRect *frame) {
+  return cuReadEditor(app,element,kind,frame,nil);
+}
+static BOOL cuSameEditor(NSDictionary *live, NSDictionary *initial, const cuBgLease *lease) {
+  uint32_t destination=lease?lease->postWin:[initial[@"window"] unsignedIntValue];
+  return destination && [live[@"window"] unsignedIntValue]==destination && (!initial || [live isEqual:initial]);
+}
+static NSString *cuEditorText(id element, id recipient) {
+  if(!recipient) return nil;
+  if(element!=recipient) return cuExcelBarText(recipient);
+  id value=attr((__bridge AXUIElementRef)recipient,@"AXValue");
+  return [value isKindOfClass:NSString.class]?value:nil;
+}
+static void cuRefuseEditor(void) {
+  @throw [NSException exceptionWithName:@"focus" reason:@"editor_focus_unconfirmed: the active editor or its exact window changed. Observe before continuing. No input was sent for this step." userInfo:nil];
+}
+static NSDictionary *cuBoundEditor(NSDictionary *editor, NSString *value) {
+  if(!editor || ![value isKindOfClass:NSString.class]) return nil;
+  NSData *bytes=[value dataUsingEncoding:NSUTF8StringEncoding];
+  if(!bytes || bytes.length>UINT32_MAX) return nil;
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(bytes.bytes,(CC_LONG)bytes.length,digest);
+  NSMutableDictionary *bound=[editor mutableCopy];
+  bound[@"native_ref"]=[[NSData dataWithBytes:digest length:sizeof digest] base64EncodedStringWithOptions:0];
+  return bound;
+}
+static NSDictionary *cuEditorLease(NSRunningApplication *app, id element, NSString *kind, NSDictionary *args, cuBgLease *lease) {
+  cuRequireLease(args);
+  cuCheckCancelled();
+  CGRect frame=CGRectZero;
+  id control=nil;
+  NSDictionary *editor=cuReadEditor(app,element,kind,&frame,&control);
+  if(!editor || !cuResolveBgPointer()) cuRefuseEditor();
+  if(args[@"expected_editor"] && ![cuBoundEditor(editor,cuEditorText(element,control)) isEqual:args[@"expected_editor"]]) cuRefuseEditor();
+  lease->postPid=lease->targetPid=app.processIdentifier;
+  lease->postWin=[editor[@"window"] unsignedIntValue];
+  lease->origin=frame.origin;
+  return editor;
+}
+static BOOL cuExcelGridElement(id element) {
+  if(!element) return NO;
+  AXUIElementRef el=(__bridge AXUIElementRef)element;
+  if([attr(el,@"AXRole") isEqual:@"AXLayoutArea"]) return YES;
+  if([attr(el,@"AXRole") isEqual:@"AXTextArea"] &&
+      (![attr(el,@"AXFocused") boolValue] || cuEditorKind(@"com.microsoft.Excel",element))) return NO;
+  return cuExcelCell(element);
+}
+static BOOL cuEditorClosed(NSRunningApplication *app, NSDictionary *editor) {
+  BOOL finder=[editor[@"kind"] isEqual:@"finder-rename"];
+  pid_t pid=app.processIdentifier;
+  uint32_t document=[editor[@"document"] unsignedIntValue];
+  for(int attempt=0;attempt<7;attempt++) {
+    if(attempt) usleep(20000);
+    cuCheckCancelled();
+    id current=cuFocusedElement(pid);
+    if(!current) continue;
+    AXUIElementRef el=(__bridge AXUIElementRef)current;
+    NSString *role=attr(el,@"AXRole");
+    uint32_t wid=0;
+    if((finder?[@[@"AXOutline",@"AXList",@"AXBrowser"] containsObject:role?:@""]:cuExcelGridElement(current)) &&
+       cuAXWindowNumber(el,&wid)==kAXErrorSuccess && wid==document && cuAppKeyWindowIs(pid,document) &&
+       (finder ? !cuWindowInfoForNumber([editor[@"window"] unsignedIntValue],nil,nil) :
+         ([role isEqual:@"AXLayoutArea"] || cuExcelBar(attr(el,@"AXWindow"),document,NO)!=nil))) return YES;
+  }
+  return NO;
+}
+static NSDictionary *cuOpenedRenameEditor(NSRunningApplication *app, uint32_t document) {
+  for(int attempt=0;attempt<6;attempt++) {
+    if(attempt) usleep(20000);
+    cuCheckCancelled();
+    id active=cuFocusedElement(app.processIdentifier);
+    NSDictionary *editor=cuLiveEditor(app,active,@"finder-rename",nil);
+    if([editor[@"document"] unsignedIntValue]==document) return editor;
+  }
+  return nil;
+}
 /**
  * Resolve a {windowIndex, path} element target inside the app's AX tree.
  * Returns nil when the window or any path step no longer exists — the same
@@ -2642,7 +2897,14 @@ static id cuResolvePathTarget(pid_t pid, NSDictionary *t) {
   CFRelease(appEl);
   return el;
 }
-static id cuFocusTextTarget(id element, NSDictionary *args) {
+static NSString *cuRequireSelectionControl(AXUIElementRef el) {
+  NSString *role=attr(el,@"AXRole");
+  id enabled=attr(el,@"AXEnabled");
+  if(!role || [role isEqual:@"AXSecureTextField"] || [attr(el,@"AXSubrole") isEqual:@"AXSecureTextField"] || (enabled && ![enabled boolValue]))
+    @throw [NSException exceptionWithName:@"selection" reason:@"select_text_failed: cannot select text in an unknown, secure or disabled control" userInfo:nil];
+  return role;
+}
+static id cuFocusTextTargetForAction(id element, NSDictionary *args, BOOL selecting) {
   id recipient=element;
   BOOL combo = [attr((__bridge AXUIElementRef)element,@"AXRole") isEqual:@"AXComboBox"];
   if(combo) {
@@ -2651,10 +2913,19 @@ static id cuFocusTextTarget(id element, NSDictionary *args) {
       NSString *role=attr((__bridge AXUIElementRef)child,@"AXRole");
       if([@[@"AXTextField",@"AXTextArea",@"AXSearchField",@"AXSecureTextField"] containsObject:role]) [fields addObject:child];
     }
-    if(fields.count==1) recipient=fields[0];
+    if(selecting && fields.count>1) @throw [NSException exceptionWithName:@"selection" reason:@"select_text_failed: the combo box has multiple editable children" userInfo:nil];
+    if(fields.count==1) {
+      recipient=fields[0];
+      if(selecting) cuRequireSelectionControl((__bridge AXUIElementRef)recipient);
+    }
   }
   if([args[@"focus_lease"] boolValue]) {
     NSRunningApplication *app=resolve(args[@"input_app_ref"]);
+    NSString *kind=cuEditorKind(app.bundleIdentifier,recipient);
+    if(kind) {
+      if(!cuLiveEditor(app,recipient,kind,nil)) cuRefuseEditor();
+      return recipient;
+    }
     uint32_t window=0;
     if(!app || !cuElementWindow(recipient,app.processIdentifier,&window,nil,nil))
       @throw [NSException exceptionWithName:@"focus" reason:@"text_focus_unconfirmed: the editable control's exact window did not resolve; observe again. No text or key was sent." userInfo:nil];
@@ -2674,7 +2945,7 @@ static id cuFocusTextTarget(id element, NSDictionary *args) {
     if([attr((__bridge AXUIElementRef)recipient,@"AXFocused") boolValue]) return recipient;
     id focused = pid > 0 ? cuFocusedElement(pid) : nil;
     if(focused && CFEqual((__bridge CFTypeRef)focused,(__bridge CFTypeRef)recipient)) return recipient;
-    if(combo && focused && cuTextRole(attr((__bridge AXUIElementRef)focused,@"AXRole"))) {
+    if(combo && !selecting && focused && cuTextRole(attr((__bridge AXUIElementRef)focused,@"AXRole"))) {
       id parent = focused;
       for(int depth = 0; parent && depth < 32; depth++) {
         if(CFEqual((__bridge CFTypeRef)parent,(__bridge CFTypeRef)element)) return focused;
@@ -2683,6 +2954,88 @@ static id cuFocusTextTarget(id element, NSDictionary *args) {
     }
   }
   return nil;
+}
+static id cuFocusTextTarget(id element, NSDictionary *args) {
+  return cuFocusTextTargetForAction(element,args,NO);
+}
+static BOOL cuHasSelection(AXUIElementRef field, CFRange requested, BOOL needsFocus) {
+  id value=attr(field,@"AXSelectedTextRange");
+  CFRange selected;
+  return value && CFGetTypeID((__bridge CFTypeRef)value)==AXValueGetTypeID() && AXValueGetValue((__bridge AXValueRef)value,kAXValueCFRangeType,&selected)
+    && selected.location==requested.location && selected.length==requested.length
+    && (!needsFocus || [attr(field,@"AXFocused") boolValue]);
+}
+static NSDictionary *cuSelectText(id element, NSDictionary *args, pid_t pid) {
+  NSArray *parts=args[@"text_range"];
+  if(![parts isKindOfClass:NSArray.class] || parts.count!=2)
+    @throw [NSException exceptionWithName:@"range" reason:@"text_range must be [start, length]" userInfo:nil];
+  for(NSNumber *part in parts) {
+    if(![part isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)part)==CFBooleanGetTypeID()
+       || part.doubleValue<0 || part.doubleValue>9007199254740991.0 || part.doubleValue!=part.integerValue)
+      @throw [NSException exceptionWithName:@"range" reason:@"text_range must contain two nonnegative safe integers" userInfo:nil];
+  }
+  CFRange requested=CFRangeMake([parts[0] integerValue],[parts[1] integerValue]);
+  if([args[@"focus_lease"] boolValue]) {
+    NSDictionary *input=args[@"input_app_ref"];
+    if(pid<=0 || ![input isKindOfClass:NSDictionary.class] || ![input[@"pid"] isEqual:@(pid)])
+      @throw [NSException exceptionWithName:@"focus" reason:@"text_focus_unconfirmed: the selection target does not match the bound input application. No selection was sent." userInfo:nil];
+  }
+  AXUIElementRef el=(__bridge AXUIElementRef)element;
+  NSString *role=cuRequireSelectionControl(el);
+  BOOL needsFocus=cuTextRole(role) && ![role isEqual:@"AXWebArea"];
+  id recipient=element;
+  if(needsFocus) {
+    cuCheckCancelled();
+    recipient=cuFocusTextTargetForAction(element,args,YES);
+    if(!recipient) @throw [NSException exceptionWithName:@"focus" reason:@"text_focus_unconfirmed: the target did not acquire focus. No selection was sent." userInfo:nil];
+    @try {
+      cuValidateElementIdentity(el,args[@"target"]);
+    } @catch(NSException *error) {
+      if(![error.name isEqual:@"stale"]) @throw;
+      @throw [NSException exceptionWithName:@"selection" reason:[NSString stringWithFormat:@"select_text_failed: the target changed during focus. No selection was sent. %@",error.reason] userInfo:nil];
+    }
+  }
+  AXUIElementRef field=(__bridge AXUIElementRef)recipient;
+  if(!cuSettable(field,@"AXSelectedTextRange"))
+    @throw [NSException exceptionWithName:@"selection" reason:@"select_text_failed: this control does not support text selection" userInfo:nil];
+  NSNumber *count=attr(field,@"AXNumberOfCharacters");
+  if([count isKindOfClass:NSNumber.class] && (requested.location>count.integerValue || requested.length>count.integerValue-requested.location))
+    @throw [NSException exceptionWithName:@"range" reason:@"select_text_failed: requested range exceeds the control's text length" userInfo:nil];
+  if(field!=el) cuRequireSelectionControl(el);
+  cuRequireSelectionControl(field);
+  cuCheckCancelled();
+  AXValueRef selection=AXValueCreate(kAXValueCFRangeType,&requested);
+  AXError error=AXUIElementSetAttributeValue(field,kAXSelectedTextRangeAttribute,selection);
+  CFRelease(selection);
+  if(error!=kAXErrorSuccess) @throw [NSException exceptionWithName:@"action" reason:[NSString stringWithFormat:@"accessibility selection failed: %d",error] userInfo:nil];
+  for(int attempt=0;attempt<5;attempt++) {
+    if(attempt) { usleep(20000); cuCheckCancelled(); }
+    if(cuHasSelection(field,requested,needsFocus))
+      return @{@"action_sent":@YES,@"strategy":@"a11y",@"verified":@YES,@"verification_scope":@"selected-text-range",@"text_range":parts};
+  }
+  return @{@"action_sent":@YES,@"strategy":@"a11y",@"verified":@NO,@"verification_scope":@"selected-text-range",@"verification_required":@"observation"};
+}
+static AXError cuReplaceTextArea(id element, NSDictionary *args, pid_t pid) {
+  AXUIElementRef field=(__bridge AXUIElementRef)element;
+  cuRequireSelectionControl(field);
+  NSString *before=attr(field,@"AXValue");
+  if(![before isKindOfClass:NSString.class]) @throw [NSException exceptionWithName:@"value" reason:@"the text area's current value is unavailable; observe before replacing it" userInfo:nil];
+  NSMutableDictionary *select=[args mutableCopy];
+  select[@"text_range"]=@[@0,@(before.length)];
+  NSDictionary *receipt=cuSelectText(element,select,pid);
+  if([receipt[@"verified"] boolValue]) {
+    @try {
+      cuValidateElementIdentity(field,args[@"target"]);
+      cuRequireSelectionControl(field);
+    } @catch(NSException *error) {
+      @throw [NSException exceptionWithName:@"selection" reason:@"selection_not_verified: the selected text area changed before replacement. No replacement was sent." userInfo:nil];
+    }
+    if([attr(field,@"AXValue") isEqual:before] && cuHasSelection(field,CFRangeMake(0,before.length),YES)) {
+      cuCheckCancelled();
+      return AXUIElementSetAttributeValue(field,kAXSelectedTextAttribute,(__bridge CFStringRef)args[@"value"]);
+    }
+  }
+  @throw [NSException exceptionWithName:@"selection" reason:@"selection_not_verified: the complete text-area selection could not be confirmed. No replacement was sent. Observe before editing again." userInfo:nil];
 }
 /**
  * Type into whatever holds focus in the bound app, then prove it landed.
@@ -2956,16 +3309,31 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
   NSString *text=args[@"text"];
   if(![text isKindOfClass:NSString.class]) @throw [NSException exceptionWithName:@"text" reason:@"text must be a string" userInfo:nil];
   NSString *role=focused?attr((__bridge AXUIElementRef)focused,@"AXRole"):nil;
+  BOOL background=!simulated && ![args[@"foreground_input"] boolValue];
+  NSString *kind=background?cuEditorKind(inputApp.bundleIdentifier,focused):nil;
+  // A newly opened workbook can show a selected cell while the window
+  // itself still has keyboard focus. A window lease cannot confirm typing.
+  BOOL excel=background && [inputApp.bundleIdentifier isEqual:@"com.microsoft.Excel"];
+  if(excel && (!focused || [role isEqual:@"AXWindow"]))
+    @throw [NSException exceptionWithName:@"focus" reason:@"editor_focus_unconfirmed: Excel has no focused control. Click the intended cell or field before typing. No input was sent." userInfo:nil];
+  BOOL grid=excel && cuExcelGridElement(focused);
+  NSDictionary *editor=nil;
+  id recipient=focused;
+  if(kind && !(editor=cuReadEditor(inputApp,focused,kind,nil,&recipient))) cuRefuseEditor();
+  if(grid && (editor=cuReadEditor(inputApp,focused,@"excel-cell",nil,&recipient))) {
+    kind=@"excel-cell";
+    grid=NO;
+  }
   BOOL secure=[role isEqual:@"AXSecureTextField"] || (focused && [attr((__bridge AXUIElementRef)focused,@"AXSubrole") isEqual:@"AXSecureTextField"]);
   NSString *before=nil;
   // A secure field's value is never read; it verifies as unverifiable.
-  if(focused && !secure) { id v=attr((__bridge AXUIElementRef)focused,@"AXValue"); if([v isKindOfClass:NSString.class]) before=v; }
+  if(focused && !secure) before=cuEditorText(focused,recipient);
   if(focused && !cuTextRole(role) && !before && ![args[@"focus_lease"] boolValue])
     @throw [NSException exceptionWithName:@"focus" reason:[NSString stringWithFormat:@"focused element is a %@, not a text control — click or focus a text field first",role?:@"unknown element"] userInfo:nil];
   NSString *expected=nil;
   BOOL noCaret=NO;
   if(before && focused) {
-    id range=attr((__bridge AXUIElementRef)focused,@"AXSelectedTextRange"); CFRange selected;
+    id range=attr((__bridge AXUIElementRef)recipient,@"AXSelectedTextRange"); CFRange selected;
     if(range && CFGetTypeID((__bridge CFTypeRef)range)==AXValueGetTypeID() && AXValueGetValue((__bridge AXValueRef)range,kAXValueCFRangeType,&selected)) {
       if(selected.location>=0 && selected.length>=0 && selected.location<=before.length && selected.length<=before.length-selected.location)
         expected=[before stringByReplacingCharactersInRange:NSMakeRange(selected.location,selected.length) withString:text];
@@ -2973,10 +3341,11 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
     }
   }
   BOOL demoMode=[args[@"demo_mode"] boolValue];
-  BOOL semantic=!simulated && !demoMode && !noCaret && focused && ![args[@"foreground_input"] boolValue] && ![args[@"delivery"] isEqual:@"events"] && cuSettable((__bridge AXUIElementRef)focused,@"AXSelectedText")
+  BOOL semantic=background && !grid && focused==recipient && !demoMode && !noCaret && focused && ![args[@"delivery"] isEqual:@"events"] && cuSettable((__bridge AXUIElementRef)focused,@"AXSelectedText")
     && !axHasWebAncestor((__bridge AXUIElementRef)focused);
   if(semantic) {
     cuCheckCancelled();
+    if(editor && ![editor isEqual:cuLiveEditor(inputApp,focused,kind,nil)]) cuRefuseEditor();
     AXError error=AXUIElementSetAttributeValue((__bridge AXUIElementRef)focused,kAXSelectedTextAttribute,(__bridge CFStringRef)text);
     if(error!=kAXErrorSuccess) @throw [NSException exceptionWithName:@"action" reason:[NSString stringWithFormat:@"accessibility text insertion failed: %d; observe before retrying; no keyboard fallback was sent",error] userInfo:nil];
   }
@@ -2987,7 +3356,10 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
   //
   cuBgLease lease = {0};
   BOOL leasing = NO;
-  if(!simulated && !semantic && ![args[@"foreground_input"] boolValue] && (focused || [args[@"focus_lease"] boolValue])) {
+  if(editor && !semantic) {
+    if(![editor isEqual:cuEditorLease(inputApp,focused,kind,args,&lease)]) cuRefuseEditor();
+    leasing=YES;
+  } else if(background && !semantic && (focused || [args[@"focus_lease"] boolValue])) {
     uint32_t typeWin = 0;
     CGRect typeFrame = CGRectZero;
     BOOL haveWin = NO;
@@ -3028,14 +3400,38 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
     cuDemoSleepMs(cuDemoRandRange(&demoRng, 55.0, 105.0));
   }
   NSString *prevChunk = nil;
+  if(editor && !semantic && ![editor isEqual:cuLiveEditor(inputApp,focused,kind,nil)]) cuRefuseEditor();
+  uint32_t gridWindow=0;
+  pid_t gridOwner=0;
+  if(grid && (!leasing || lease.postPid!=inputApp.processIdentifier || ![focused isEqual:cuFocusedElement(lease.postPid)] ||
+              cuAXWindowNumber((__bridge AXUIElementRef)focused,&gridWindow)!=kAXErrorSuccess || gridWindow!=lease.postWin ||
+              !cuWindowRecord(gridWindow,nil,&gridOwner,YES) || gridOwner!=lease.postPid ||
+              !cuAppKeyWindowIs(lease.postPid,lease.postWin))) cuRefuseEditor();
   NSUInteger demoIdx = 0;
   NSString *heldChunk = nil;
   BOOL heldFg = NO;
   BOOL heldLeasing = NO;
+  BOOL interrupted=NO;
+  NSUInteger sent=0;
   @try {
     for(NSUInteger i=0;!semantic && i<text.length && !cuCancelled;) {
       if([args[@"foreground_input"] boolValue]) cuRequireForeground(inputApp);
       cuCheckCancelled();
+      if(i && (kind || grid)) {
+        id active=cuFocusedElement(inputApp.processIdentifier);
+        NSDictionary *live=cuLiveEditor(inputApp,active,kind?:@"excel-cell",nil);
+        for(int waited=0;(grid || [kind isEqual:@"excel-cell"]) && !live && waited<120;waited+=10) {
+          cuCheckCancelled();
+          usleep(10000);
+          active=cuFocusedElement(inputApp.processIdentifier);
+          live=cuLiveEditor(inputApp,active,@"excel-cell",nil);
+        }
+        if(!cuSameEditor(live,editor,&lease)) {
+          interrupted=YES;
+          break;
+        }
+        editor=live;
+      }
       NSRange range=[text rangeOfComposedCharacterSequencesForRange:NSMakeRange(i,1)];
       NSString *chunk=[text substringWithRange:range];
       double dwellMs = 0.0, pauseMs = 0.0;
@@ -3058,6 +3454,7 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
       prevChunk = chunk;
       demoIdx += 1;
       i=NSMaxRange(range);
+      sent=i;
       if(demoMode && !simulated) cuDemoSleepMs(pauseMs);
       else if(!simulated && i<text.length) usleep(1500);
     }
@@ -3075,27 +3472,55 @@ static NSDictionary *cuType(NSDictionary *args, NSRunningApplication *inputApp, 
   if(cuCancelled) @throw [NSException exceptionWithName:@"cancelled" reason:@"computer request cancelled" userInfo:nil];
   NSString *after=nil;
   BOOL verified=NO;
-  if(focused && !secure) {
+  if(interrupted) {
+    verified=NO;
+  } else if((grid || [kind isEqual:@"excel-cell"]) && !secure) {
+    for(int attempt=0;attempt<9;attempt++) {
+      if(attempt) usleep(10000);
+      cuCheckCancelled();
+      id active=cuFocusedElement(inputApp.processIdentifier);
+      id control=nil;
+      NSDictionary *live=cuReadEditor(inputApp,active,@"excel-cell",nil,&control);
+      if(cuSameEditor(live,editor,leasing?&lease:NULL) &&
+         [cuEditorText(active,control) isEqual:grid?text:expected]) {
+        editor=live;
+        verified=YES;
+        role=@"AXTextArea";
+        break;
+      }
+    }
+  } else if(focused && !secure) {
 #ifdef CU_TEST
     if(simulated) { NSString *s=((NSMutableDictionary *)focused)[@"after"]; if(s) ((NSMutableDictionary *)focused)[@"AXValue"]=s; }
 #endif
-    id v=attr((__bridge AXUIElementRef)focused,@"AXValue");
-    if([v isKindOfClass:NSString.class]) after=v;
+    after=cuEditorText(focused,recipient);
     verified=expected?[after isEqual:expected]:cuTypeVerified(before,after,text);
     if(!verified && !semantic && !simulated && (expected || before)) {
       for(int waited=0; !verified && waited<80; waited+=10) {
         cuCheckCancelled();
         usleep(10000);
-        id rv=attr((__bridge AXUIElementRef)focused,@"AXValue");
-        after=[rv isKindOfClass:NSString.class]?rv:nil;
+        after=cuEditorText(focused,recipient);
         verified=expected?[after isEqual:expected]:cuTypeVerified(before,after,text);
       }
     }
+  }
+  if([kind isEqual:@"finder-rename"] && (!expected || ![editor isEqual:cuLiveEditor(inputApp,focused,kind,nil)])) verified=NO;
+  if(verified && (grid || kind)) {
+    editor=cuBoundEditor(editor,grid?text:expected);
+    verified=editor!=nil;
   }
   NSMutableDictionary *receipt=[@{@"action_sent":@YES,@"chars":@(text.length),@"strategy":semantic?@"a11y-selected-text":@"unicode-events",
                                   @"keyboard_delivery":semantic?@"accessibility":[args[@"foreground_input"] boolValue]?@"foreground-guarded":leasing?@"window-routed":@"process",
                                   @"verified":@(verified),@"focused_role":role?:[NSNull null]} mutableCopy];
   if(leasing) receipt[@"window_focused"]=@YES;
+  if(grid || kind) {
+    receipt[@"verification_scope"]=@"editor-value";
+    if(verified) receipt[@"editor"]=editor;
+    if(interrupted) {
+      receipt[@"interrupted"]=@YES;
+      receipt[@"chars"]=@(sent);
+    }
+  }
   if(demoMode) receipt[@"demo_mode"]=@YES;
   if(yieldMs>0) receipt[@"yield_ms"]=@(round(yieldMs));
   if(!verified) receipt[@"verification_required"]=@"screenshot";
@@ -3485,7 +3910,8 @@ static id execute(NSDictionary *p) {
   if([tool isEqual:@"inspect_window_match"]) {
     NSDictionary *b=args[@"bounds"];
     CGRect bounds=CGRectMake([b[@"x"] doubleValue],[b[@"y"] doubleValue],[b[@"w"] doubleValue],[b[@"h"] doubleValue]);
-    return ([args[@"minimized"] boolValue]?cuMinimizedWindow:capturableWindow)(args[@"windows"],[args[@"pid"] intValue],@"Fixture",bounds);
+    if([args[@"minimized"] boolValue]) return cuMinimizedWindow(args[@"windows"],[args[@"pid"] intValue],@"Fixture",bounds);
+    return capturableWindow(args[@"windows"],[args[@"pid"] intValue],@"Fixture",bounds,[args[@"exact_window"] unsignedIntValue]);
   }
   if([tool isEqual:@"inspect_scroll"]) { NSMutableDictionary *r=[NSMutableDictionary dictionary]; cuReportScroll(r,args[@"before"],args[@"after"],[args[@"forward"] boolValue]); return r; }
   if([tool isEqual:@"inspect_inner_label"]) return @{@"label":cuInnerLabel(args[@"element"])?:(id)NSNull.null};
@@ -3620,6 +4046,11 @@ static id execute(NSDictionary *p) {
     uint32_t selWid=0;
     CGRect selFrame=CGRectZero;
     id chosen=cuSelectPrimaryAXWindow((__bridge AXUIElementRef)args[@"app"],wins,pid,prefWid,&selIdx,&selWid,&selFrame);
+    if(args[@"launch_windows"]) {
+      NSMutableDictionary *byWid=[NSMutableDictionary dictionary];
+      for(NSDictionary *window in args[@"launch_windows"]) byWid[window[@"window_id"]]=window;
+      return @{@"window":cuLaunchWindow(byWid,chosen,pid,selWid,selFrame)?:NSNull.null};
+    }
     NSInteger resolvedArg=args[@"window_id"]?cuResolveWindowIndex(wins,pid,args[@"window_id"]):NSNotFound;
     return @{
       @"found":chosen ? @YES : @NO,
@@ -3857,12 +4288,9 @@ static id execute(NSDictionary *p) {
     }
     if(!valid && !args[@"window_id"] && minimized.count) return captureMinimized([minimized.allKeys sortedArrayUsingSelector:@selector(compare:)].firstObject);
     if(!valid) @throw [NSException exceptionWithName:@"window" reason:@"the selected app window has no accessibility geometry; call list_windows for a valid window index" userInfo:nil];
-    if(exactWindow>0) {
-      windows=[windows filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *window, NSDictionary *bindings) {
-        return [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]==exactWindow;
-      }]];
-    }
-    NSMutableDictionary *result = [capturableWindow(windows,a.processIdentifier,a.localizedName,preferred) mutableCopy];
+    if(index>=0 && (NSUInteger)index<axWindows.count && cuIsAXWindowSharingIndicator((__bridge AXUIElementRef)axWindows[index],preferred,0))
+      @throw [NSException exceptionWithName:@"window" reason:@"the selected app window is not capturable; observe the app windows again" userInfo:nil];
+    NSMutableDictionary *result = [capturableWindow(windows,a.processIdentifier,a.localizedName,preferred,exactWindow) mutableCopy];
     result[@"pid"] = @(a.processIdentifier);
     result[@"window_index"] = @(index);
     result[@"window_count"] = @(axWindows.count);
@@ -4161,27 +4589,33 @@ static id execute(NSDictionary *p) {
       if(!anchor) @throw [NSException exceptionWithName:@"stale" reason:@"element is no longer available; observe again" userInfo:nil];
       cuValidateElementIdentity((__bridge AXUIElementRef)anchor,t);
     } else anchor = cuFocusedElement(inputApp.processIdentifier);
+    NSString *kind=cuEditorKind(inputApp.bundleIdentifier,anchor);
+    if(!kind && [inputApp.bundleIdentifier isEqual:@"com.microsoft.Excel"] && cuExcelGridElement(anchor) &&
+       cuLiveEditor(inputApp,anchor,@"excel-cell",nil)) kind=@"excel-cell";
+    NSString *role=anchor?attr((__bridge AXUIElementRef)anchor,@"AXRole"):nil;
+    if(args[@"expected_editor"] && !kind) cuRefuseEditor();
     uint32_t keyWin = 0;
     CGRect keyFrame = CGRectZero;
     pid_t keyOwner = 0;
     NSString *winRole = nil;
-    if(anchor) {
+    if(!kind && anchor) {
       if(!(cuElementWindow(anchor, inputApp.processIdentifier, &keyWin, &keyOwner, &winRole)
            && cuWindowInfoForNumber(keyWin, &keyFrame, nil))) {
         keyWin = 0;
       }
     }
-    if(!keyWin && ![t isKindOfClass:NSDictionary.class]) {
+    if(!kind && !keyWin && ![t isKindOfClass:NSDictionary.class]) {
       cuFallbackInputWindowForPid(inputApp.processIdentifier, &keyWin, &keyFrame, &winRole);
     }
-    if(!keyWin) @throw [NSException exceptionWithName:@"focus" reason:@"no focused window for a window-routed key; focus a control first" userInfo:nil];
-    cuBgLease lease;
+    if(!kind && !keyWin) @throw [NSException exceptionWithName:@"focus" reason:@"no focused window for a window-routed key; focus a control first" userInfo:nil];
+    cuBgLease lease={0};
+    NSDictionary *editor=nil;
     NSString *why = nil;
-    if(!cuBgLeaseBegin(inputApp, keyWin, YES, args, &lease, &why))
+    if(kind) editor=cuEditorLease(inputApp,anchor,kind,args,&lease);
+    else if(!cuBgLeaseBegin(inputApp, keyWin, YES, args, &lease, &why))
       @throw [NSException exceptionWithName:@"bg_dispatch_unavailable" reason:why userInfo:nil];
     @try {
-      NSString *role = anchor ? attr((__bridge AXUIElementRef)anchor,@"AXRole") : nil;
-      if(cuTextRole(role) && ![role isEqual:@"AXWebArea"]) {
+      if(!kind && cuTextRole(role) && ![role isEqual:@"AXWebArea"]) {
         if(!cuFocusTextTarget(anchor,args)) @throw [NSException exceptionWithName:@"focus" reason:@"text_focus_unconfirmed: key target could not be focused; no key was sent" userInfo:nil];
       }
       if(t) cuValidateElementIdentity((__bridge AXUIElementRef)anchor,t);
@@ -4189,6 +4623,22 @@ static id execute(NSDictionary *p) {
     } @finally {}
     NSMutableDictionary *receipt = [@{@"action_sent":@YES, @"code":@([args[@"code"] unsignedShortValue]), @"strategy":@"pid-routed", @"keyboard_delivery":@"process", @"front_lease":@NO,@"window":@{@"id":@(lease.postWin)}} mutableCopy];
     if(winRole) receipt[@"window_role"] = winRole;
+    if(editor && [args[@"code"] unsignedShortValue]==36 && ![args[@"flags"] unsignedLongLongValue]) {
+      BOOL closed=cuEditorClosed(inputApp,editor);
+      receipt[@"verified"]=@(closed);
+      receipt[@"editor_closed"]=@(closed);
+      receipt[@"verification_scope"]=@"editor-closed";
+      receipt[@"editor"]=editor;
+      if(!closed) receipt[@"verification_required"]=@"observation";
+    } else if(!editor && [inputApp.bundleIdentifier isEqual:@"com.apple.finder"] &&
+              [args[@"code"] unsignedShortValue]==36 && ![args[@"flags"] unsignedLongLongValue] && anchor &&
+              [@[@"AXOutline",@"AXList",@"AXBrowser"] containsObject:role?:@""]) {
+      NSDictionary *opened=cuOpenedRenameEditor(inputApp,keyWin);
+      receipt[@"verified"]=opened?@YES:@NO;
+      receipt[@"verification_scope"]=@"editor-opened";
+      if(opened) receipt[@"editor"]=opened;
+      else receipt[@"verification_required"]=@"observation";
+    }
     if(lease.postPid != lease.targetPid) receipt[@"window_owner_pid"] = @(lease.postPid);
     return receipt;
   }
@@ -4494,16 +4944,7 @@ static id execute(NSDictionary *p) {
         }
       }
       if([role isEqual:@"AXTextArea"] && [value isKindOfClass:NSString.class] && cuSettable((__bridge AXUIElementRef)el,@"AXSelectedText") && cuSettable((__bridge AXUIElementRef)el,@"AXSelectedTextRange")) {
-        id before=attr((__bridge AXUIElementRef)el,@"AXValue");
-        if(![before isKindOfClass:NSString.class]) @throw [NSException exceptionWithName:@"value" reason:@"the text area's current value is unavailable; observe before replacing it" userInfo:nil];
-        AXValueRef range=AXValueCreate(kAXValueCFRangeType,&(CFRange){0,[before length]});
-        e=AXUIElementSetAttributeValue((__bridge AXUIElementRef)el,kAXSelectedTextRangeAttribute,range);
-        CFRelease(range);
-        if(e==kAXErrorSuccess) {
-          cuCheckCancelled();
-          cuValidateElementIdentity((__bridge AXUIElementRef)el,t);
-          e=AXUIElementSetAttributeValue((__bridge AXUIElementRef)el,kAXSelectedTextAttribute,(__bridge CFStringRef)value);
-        }
+        e=cuReplaceTextArea(el,args,a.processIdentifier);
       } else e=AXUIElementSetAttributeValue((__bridge AXUIElementRef)el,kAXValueAttribute,(__bridge CFTypeRef)value);
       if(e==kAXErrorSuccess) {
         usleep(60000);
@@ -4523,7 +4964,7 @@ static id execute(NSDictionary *p) {
         e=kAXErrorSuccess;
       } else e=AXUIElementSetAttributeValue((__bridge AXUIElementRef)el,kAXFocusedAttribute,kCFBooleanTrue);
     }
-    else if([tool isEqual:@"select_text"]){ NSArray *r=args[@"text_range"]?:@[@0,@0]; if(r.count!=2 || [r[0] longValue]<0 || [r[1] longValue]<0) @throw [NSException exceptionWithName:@"range" reason:@"text_range must be [start, length], both nonnegative" userInfo:nil]; CFRange range=CFRangeMake([r[0] longValue],[r[1] longValue]); AXValueRef v=AXValueCreate(kAXValueCFRangeType,&range); e=AXUIElementSetAttributeValue((__bridge AXUIElementRef)el,kAXSelectedTextRangeAttribute,v); CFRelease(v); }
+    else if([tool isEqual:@"select_text"]) return cuSelectText(el,args,a.processIdentifier);
     else if([tool isEqual:@"perform_action"]){ CFArrayRef actions=NULL; AXUIElementCopyActionNames((__bridge AXUIElementRef)el,&actions); NSArray *names=CFBridgingRelease(actions); NSString *action=cuActionNamed(names,args[@"action"]); if(!action) @throw [NSException exceptionWithName:@"action" reason:@"action is not advertised by this element" userInfo:nil]; cuCheckCancelled(); e=AXUIElementPerformAction((__bridge AXUIElementRef)el,(__bridge CFStringRef)action); }
     if(e!=kAXErrorSuccess) @throw [NSException exceptionWithName:@"action" reason:[NSString stringWithFormat:@"accessibility action failed: %d",e] userInfo:nil];
     NSMutableDictionary *done=[@{@"action_sent":@YES,@"strategy":@"a11y"} mutableCopy];
@@ -5025,18 +5466,20 @@ static void cuAgentWaitWindow(NSDictionary *req, void (^reply)(NSDictionary *)) 
       NSDictionary *largestCG = nil;
       double largestArea = -1;
       for(NSDictionary *w in cuAgentWindows()) {
-        if([w[@"pid"] intValue] != pid || [w[@"layer"] intValue] != 0) continue;
+        int layer = [w[@"layer"] intValue];
+        if([w[@"pid"] intValue] != pid || (layer != 0 && layer != NSFloatingWindowLevel)) continue;
         NSDictionary *b = w[@"bounds"];
         double ww = [b[@"w"] doubleValue], wh = [b[@"h"] doubleValue];
         if(ww < 40 || wh < 40) continue;
         byWid[w[@"window_id"]] = w;
-        if(ww * wh > largestArea) { largestCG = w; largestArea = ww * wh; }
+        if(layer == 0 && ww * wh > largestArea) { largestCG = w; largestArea = ww * wh; }
       }
-      if(byWid.count > 0) {
-        if(!AXIsProcessTrusted()) {
-          reply(@{ @"ok": @YES, @"window": largestCG ?: NSNull.null, @"front_pid": @(cuAgentFrontPid()) });
-          return;
-        }
+      BOOL trusted = byWid.count && AXIsProcessTrusted();
+      if(!trusted && largestCG) {
+        reply(@{ @"ok": @YES, @"window": largestCG, @"front_pid": @(cuAgentFrontPid()) });
+        return;
+      }
+      if(trusted) {
         AXUIElementRef appEl = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(appEl, 0.25);
         axPrepare(appEl);
@@ -5046,14 +5489,8 @@ static void cuAgentWaitWindow(NSDictionary *req, void (^reply)(NSDictionary *)) 
         id selWin = cuSelectPrimaryAXWindow(appEl, axWins, pid, 0, NULL, &selWid, &selFrame);
         BOOL isStd = selWin && [attr((__bridge AXUIElementRef)selWin, @"AXSubrole") isEqual:@"AXStandardWindow"];
         CFRelease(appEl);
-        if(selWin && selWid > 0) {
-          NSDictionary *matched = byWid[@(selWid)];
-          if(!matched) {
-            NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-            matched = @{ @"window_id": @(selWid), @"pid": @(pid), @"layer": @0,
-                         @"app": ra.localizedName ?: @"", @"title": @"",
-                         @"bounds": cuRectDict(selFrame) };
-          }
+        NSDictionary *matched = cuLaunchWindow(byWid,selWin,pid,selWid,selFrame);
+        if(matched) {
           if(isStd) {
             reply(@{ @"ok": @YES, @"window": matched, @"front_pid": @(cuAgentFrontPid()) });
             return;
@@ -5063,7 +5500,7 @@ static void cuAgentWaitWindow(NSDictionary *req, void (^reply)(NSDictionary *)) 
             reply(@{ @"ok": @YES, @"window": matched, @"front_pid": @(cuAgentFrontPid()) });
             return;
           }
-        }
+        } else firstNonStdAt = 0;
       }
       if(cuNow() >= deadline) { reply(@{ @"ok": @YES, @"window": NSNull.null, @"front_pid": @(cuAgentFrontPid()) }); return; }
       usleep(50000);

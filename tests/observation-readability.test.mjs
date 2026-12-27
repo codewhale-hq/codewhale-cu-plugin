@@ -38,6 +38,39 @@ test("a tree lists children under their parents and the menu bar last", () => {
   assert.deepEqual(order, [0, 1, 3, 5, 7, 4, 6, 8, 2, 9]);
 });
 
+test("a sheet and its controls fit on page one without changing refs or crossing windows", () => {
+  const list = [
+    { index: 0, role: "AXWindow", windowIndex: 1, path: [] },
+    { index: 1, role: "AXWindow", path: [], ...W },
+    { index: 2, role: "AXButton", label: "Behind", path: [0], ...W },
+    { index: 3, role: "AXSheet", path: [9], ...W },
+    { index: 4, role: "AXButton", label: "OK", path: [9, 1], ...W },
+    { index: 5, role: "AXTextField", focused: true, path: [9, 0], ...W },
+    { index: 6, role: "AXMenuBar", windowIndex: -1, path: [] },
+  ];
+  const sorted = readingOrder(list);
+  assert.deepEqual(sorted.map(el => el.index), [0, 1, 3, 5, 4, 2, 6]);
+  assert.equal(sorted[4], list[4]);
+  const compact = [2, 4, 5].map(index => ({ index }));
+  assert.deepEqual(readingOrder(compact, list).map(el => el.index), [5, 4, 2]);
+  const md = formatMarkdownTree(sorted.slice(0, 5), { rawElements: list, presorted: true }).markdown;
+  assert.match(md, /\[4\] Button "OK"/);
+  assert.doesNotMatch(md, /Behind/);
+});
+
+test("positional lookups and offscreen sheets keep the native order", () => {
+  const list = [
+    { index: 0, role: "AXButton", label: "First", path: [0], ...W },
+    { index: 1, role: "AXSheet", path: [1], ...W },
+    { index: 2, role: "AXButton", label: "Second", path: [1, 0], ...W },
+  ];
+  const matches = readingOrder([list[2], list[0]], list, { sheetsFirst: false });
+  const md = formatMarkdownTree(matches, { rawElements: list, presorted: true }).markdown;
+  assert.match(md, /First.*\n.*Second/);
+  const hidden = list.map(el => el.role === "AXSheet" ? { ...el, offscreen: true } : el);
+  assert.deepEqual(readingOrder(hidden), hidden);
+});
+
 test("a row's text leaves out numeric state and protected fields, and an unnamed checkbox takes its label", () => {
   const list = [
     { index: 0, role: "AXRow", path: [0], ...W },

@@ -99,7 +99,14 @@ test("native primary-window selector, list_windows metadata, get_app_state order
   assert.equal(nonZeroChoice.json.window_index, 1);
   assert.equal(nonZeroChoice.json.cg_window_id, 505);
 
-  const listed = runTool("inspect_observation", { app: { pid: 42 }, windows: electronWindows, list_windows: true });
+  const withCG = (win, layer = 0) => ({
+    ...win,
+    cg_info: {
+      kCGWindowOwnerPID: 42, kCGWindowNumber: win.cg_window_id, kCGWindowLayer: layer, kCGWindowName: win.AXTitle,
+      kCGWindowBounds: { X: win.AXPosition.x, Y: win.AXPosition.y, Width: win.AXSize.w, Height: win.AXSize.h },
+    },
+  });
+  const listed = runTool("inspect_observation", { app: { pid: 42 }, windows: electronWindows.map(win => withCG(win)), list_windows: true });
   assert.equal(listed.status, 0, listed.stderr);
   assert.equal(listed.json.elements.length, 4);
   assert.deepEqual(listed.json.elements.map((w) => w.windowIndex), [0, 1, 2, 3]);
@@ -109,6 +116,45 @@ test("native primary-window selector, list_windows metadata, get_app_state order
   assert.equal(listed.json.elements[2].cg_window_id, 13881);
   assert.equal(listed.json.elements[2].capturable, true);
   assert.equal(listed.json.elements[2].parked, false);
+
+  const floating = withCG(electronWindows[1], 3);
+  const panel = floating.cg_info;
+  const splash = { window_id: 904, pid: 42, layer: 0 };
+  const visible = { window_id: 902, pid: 42, layer: 3 };
+  const launch = (launch_windows, selected = floating) => {
+    const reply = runTool("inspect_primary_window", { app: { pid: 42 }, pid: 42, windows: [selected], launch_windows });
+    assert.equal(reply.status, 0, reply.stderr);
+    return reply.json.window;
+  };
+  assert.equal(launch([splash]), null);
+  assert.deepEqual(launch([splash, visible]), visible);
+  assert.equal(launch([{ ...visible, pid: 43 }]), null);
+  assert.equal(launch([{ ...visible, layer: 8 }]), null);
+  assert.equal(launch([splash, visible], { ...floating, cg_info: { ...panel, kCGWindowSharingState: 0 } }), null);
+  const panelBounds = { x: 200, y: 120, w: 320, h: 180 };
+  const match = (windows, exact_window) => runTool("inspect_window_match", { pid: 42, bounds: panelBounds, windows, exact_window });
+  const sameFrame = { ...panel, kCGWindowNumber: 903, kCGWindowLayer: 0 };
+  const panelShot = match([sameFrame, panel], 902);
+  assert.equal(panelShot.status, 0, panelShot.stderr);
+  assert.equal(panelShot.json.window_id, 902);
+  assert.equal(match([panel]).status, 1);
+  assert.equal(match([sameFrame], 902).status, 1);
+  const rejected = [
+    { ...panel, kCGWindowOwnerPID: 43 },
+    { ...panel, kCGWindowSharingState: 0 },
+    { ...panel, kCGWindowBounds: null },
+    { ...panel, kCGWindowBounds: undefined },
+    { ...panel, kCGWindowNumber: 903 },
+    { ...panel, kCGWindowBounds: { ...panel.kCGWindowBounds, X: 205 } },
+    ...[-1, 8, 24, 101, 1000].map(kCGWindowLayer => ({ ...panel, kCGWindowLayer })),
+  ];
+  for (const other of rejected) assert.equal(match([other], 902).status, 1);
+  const panels = runTool("inspect_observation", {
+    app: { pid: 42 }, list_windows: true,
+    windows: [floating, ...rejected.map(cg_info => ({ ...floating, cg_info })), withCG(electronWindows[0], 3), { ...floating, AXMinimized: true }],
+  });
+  assert.equal(panels.status, 0, panels.stderr);
+  assert.deepEqual(panels.json.elements.map(w => w.capturable), [true, ...rejected.map(() => false), false, false]);
 
   const walked = runTool("inspect_observation", { app: { pid: 42 }, windows: electronWindows });
   assert.equal(walked.status, 0, walked.stderr);
@@ -303,7 +349,7 @@ test("live accessibility agent in window mode reports window_index, batched info
   compileAx(bin);
 
   const perms = JSON.parse(spawnSync(bin, [JSON.stringify({ tool: "permissions", args: {} })], { encoding: "utf8" }).stdout);
-  if (!perms.trusted) return;
+  if (!perms.trusted) return t.skip("Accessibility permission unavailable");
 
   const pracBuild = spawnSync("clang", ["-fobjc-arc", "-Os", "-framework", "Cocoa", "-framework", "CoreGraphics", path.join(ROOT, "app", "macos", "practice.m"), "-o", pracBin], { encoding: "utf8" });
   assert.equal(pracBuild.status, 0, pracBuild.stderr);
@@ -338,8 +384,8 @@ test("live accessibility agent in window mode reports window_index, batched info
     agentProc.stdin.write(JSON.stringify({ id, cmd, ...payload }) + "\n");
   });
 
-  const startPractice = async () => {
-    const p = spawn(pracBin, [], { stdio: ["ignore", "pipe", "pipe"], env: isolatedEnv });
+  const startPractice = async (executable = pracBin) => {
+    const p = spawn(executable, [], { stdio: ["ignore", "pipe", "pipe"], env: isolatedEnv });
     children.push(p);
     let ready = false;
     p.stdout.on("data", (d) => { if (d.toString().includes('"ready"')) ready = true; });
@@ -352,6 +398,22 @@ test("live accessibility agent in window mode reports window_index, batched info
   const waited = await sendAgent("wait_window", { pid: prac1.pid, timeout_ms: 3000 });
   assert.equal(waited.ok, true);
   assert.ok(waited.window && waited.window.window_id > 0 && waited.window.layer === 0);
+
+  const panelBin = path.join(dir, "floating-practice");
+  const panelSource = fs.readFileSync(path.join(ROOT, "app", "macos", "practice.m"), "utf8")
+    .replace("[self.window orderBack:nil]", "self.window.level = NSFloatingWindowLevel; [self.window orderBack:nil]");
+  const panelBuild = spawnSync("clang", ["-x", "objective-c", "-fobjc-arc", "-Os", "-framework", "Cocoa", "-framework", "CoreGraphics", "-", "-o", panelBin], { input: panelSource, encoding: "utf8" });
+  assert.equal(panelBuild.status, 0, panelBuild.stderr);
+  const panel = await startPractice(panelBin);
+  const launch = await sendAgent("wait_window", { pid: panel.pid, timeout_ms: 3000 });
+  assert.equal(launch.window?.layer, 3, JSON.stringify(launch));
+  const panelArgs = { app_ref: { pid: panel.pid } };
+  const panelList = await sendAgent("execute", { tool: "list_windows", args: panelArgs });
+  assert.equal(panelList.data.windows[0].capturable, true);
+  assert.equal(panelList.data.windows[0].cg_window_id, launch.window.window_id);
+  const panelInfo = await sendAgent("execute", { tool: "window_info", args: { ...panelArgs, window_id: 0 } });
+  assert.equal(panelInfo.data.window_id, launch.window.window_id);
+  panel.kill("SIGTERM");
 
   const attachedWin = await sendAgent("container_park", { pid: prac1.pid, virtual_display: false, owner_id: "o1" });
   assert.equal(attachedWin.ok, true, JSON.stringify(attachedWin));

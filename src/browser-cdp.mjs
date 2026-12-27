@@ -394,6 +394,24 @@ export function makeChannel(ws) {
   };
 }
 
+// Desktop backends share this mapping. Only their session teardown calls close().
+export function browserMethods(browser) {
+  return {
+    browser_start: browser.start,
+    browser_status: browser.status,
+    browser_navigate: browser.navigate,
+    browser_snapshot: browser.snapshot,
+    browser_click: browser.click,
+    browser_control: browser.control,
+    browser_type: browser.type,
+    browser_key: browser.key,
+    browser_scroll: browser.scroll,
+    browser_wait: browser.wait,
+    browser_screenshot: browser.screenshot,
+    browser_stop: browser.stop,
+  };
+}
+
 /**
  * The browser bridge. One instance per backend (per computer session).
  * Exposes browser_start / browser_status / browser_navigate / browser_click /

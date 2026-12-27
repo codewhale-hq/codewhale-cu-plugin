@@ -48,6 +48,10 @@ export function recoveryHint(code, context = {}) {
 
   let entry = null;
   switch (code) {
+    case "bad_args":
+      if (context.tool !== "run_actions" || context.plan_valid !== false || unsafeToSuggest
+          || context.attempted_steps !== 0 || context.action_sent !== false || context.outcome_unknown !== false) return null;
+      return { hint: "No step ran. Use tool with args or a single shorthand. A click needs a target or find. Key and type need text. If the error repeats, use individual granted tools and verify the result." };
     case "element_stale":
       entry = {
         hint: "Re-observe the app to mint fresh element refs before acting again.",
@@ -130,6 +134,12 @@ export function recoveryHint(code, context = {}) {
     case "background_scroll_unavailable":
       entry = {
         hint: "Background accessibility action is unavailable here; re-observe with include_screenshot:true to pick a clickable control or coordinate.",
+        next_call: observeCall(appRef, { include_screenshot: true }),
+      };
+      break;
+    case "editor_focus_unconfirmed":
+      entry = {
+        hint: "Check the current editor and its contents before continuing. Do not repeat text that already arrived.",
         next_call: observeCall(appRef, { include_screenshot: true }),
       };
       break;

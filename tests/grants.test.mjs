@@ -9,14 +9,24 @@ import os from "node:os";
 import path from "node:path";
 import url from "node:url";
 import { spawn } from "node:child_process";
+import { recoveryHint } from "../src/recovery-hints.mjs";
 
 const ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), "..");
 
-async function boot(t, grant) {
+async function boot(t, grant, { fake = false, disableScript = false } = {}) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-grant-"));
   const recDir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-grant-rec-"));
   const child = spawn("node", [path.join(ROOT, "mcp", "server.mjs")], {
-    env: { ...process.env, CODEWHALE_CU_STATE_DIR: stateDir, CODEWHALE_CU_RECORDINGS_DIR: recDir, CODEWHALE_CU_APP: "off", CODEWHALE_CU_GRANT: grant },
+    env: {
+      ...process.env, CODEWHALE_CU_STATE_DIR: stateDir, CODEWHALE_CU_RECORDINGS_DIR: recDir,
+      CODEWHALE_CU_APP: "off", CODEWHALE_CU_GRANT: grant,
+      ...(fake ? {
+        CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "fake-backend.mjs"),
+        CODEWHALE_CU_DISABLE_RUN_SCRIPT: disableScript ? "1" : "0",
+        FAKE_BACKEND_CALLS: path.join(stateDir, "calls.jsonl"),
+        FAKE_BACKEND_STATE: path.join(stateDir, "state.json"),
+      } : {}),
+    },
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stdin.write(hostKeysLine());
@@ -88,3 +98,77 @@ test("named batch lookup cannot widen a launch-time observation grant", async (t
   assert.equal(result.completed_steps, 0);
   assert.equal(result.action_sent, false);
 });
+
+test("batch discovery narrows the shorthand choices, examples and explicit tool enum together", async (t) => {
+  const server = await boot(t, "run_actions,type,click,get_app_state");
+  const list = (await server.rpc("tools/list", {})).result.tools;
+  const batch = list.find((tool) => tool.name === "run_actions");
+  const item = batch.inputSchema.properties.steps.items;
+  const actions = item.oneOf.flatMap((choice) => choice.required ?? []);
+  assert.deepEqual(actions.sort(), ["click", "tool", "type"]);
+  assert.deepEqual(item.properties.type.required, ["text"]);
+  assert.equal(item.properties.key, undefined);
+  assert.equal(item.properties.pointer, undefined);
+  assert.ok(!item.properties.tool.enum.includes("key"));
+  assert.doesNotMatch(batch.description, /"key"/);
+  assert.deepEqual(item.not.required, ["args", "arguments"]);
+  assert.ok(item.allOf.some((rule) => rule.anyOf?.some((choice) => choice.required?.includes("find"))));
+});
+
+test("a final observation outside the grant is refused before the first key", async (t) => {
+  const server = await boot(t, "open_application,key,run_actions", { fake: true });
+  const list = (await server.rpc("tools/list", {})).result.tools;
+  const batch = list.find((tool) => tool.name === "run_actions");
+  assert.doesNotMatch(batch.description, /find|wait_for|expect|observe/);
+  assert.deepEqual(batch.inputSchema.properties.observe, { const: false });
+  assert.equal(batch.inputSchema.properties.steps.items.properties.find, undefined);
+  assert.equal((await server.tool("open_application", { name: "FakeApp" })).ok, true);
+  const steps = [{ key: { text: "tab" } }];
+  for (const observe of [true, { limit: 4 }]) {
+    const result = await server.tool("run_actions", { steps, observe });
+    assert.equal(result.error.code, "not_granted");
+    assert.equal(result.attempted_steps, 0);
+    assert.equal(result.action_sent, false);
+    assert.equal(result.hint, undefined);
+  }
+  assert.equal((await server.tool("run_actions", { steps, observe: false })).action_sent, true);
+});
+
+test("bad batch advice is limited to rejected plans with no attempted input", async (t) => {
+  const server = await boot(t, "run_actions,key,type,click,get_app_state", { fake: true });
+  for (const step of [{ tool: "key", type: {} }, { click: {} }, { key: {} }, { type: {} },
+    { tool: "key", args: {}, arguments: {} }, { tool: "click", arguments: {} }]) {
+    const result = await server.tool("run_actions", { steps: [{ key: { text: "tab" } }, step] });
+    assert.equal(result.error.code, "bad_args");
+    assert.equal(result.attempted_steps, 0);
+    assert.equal(result.action_sent, false);
+    assert.match(result.hint, /No step ran/);
+    assert.equal(result.next_call, undefined);
+    for (const change of [{ tool: "key" }, { plan_valid: true }, { attempted_steps: 1 }, { action_sent: true },
+      { action_sent: null }, { request_dispatched: true }, { outcome_unknown: true }]) {
+      assert.equal(recoveryHint("bad_args", { ...result, ...change }), null);
+    }
+  }
+});
+
+for (const [grant, disableScript, suggestions] of [
+  ["", false, ["run_actions", "run_script", "observe"]],
+  ["run_actions,get_app_state", false, ["run_actions", "observe"]],
+  ["run_actions,run_script", true, ["run_actions"]],
+  ["run_script", false, ["run_script"]],
+  ["key", false, []],
+]) {
+  test(`advice after single actions follows the grant (${grant || "full"}, scripts disabled=${disableScript})`, async (t) => {
+    const server = await boot(t, grant ? "open_application,key," + grant : "", { fake: true, disableScript });
+    assert.equal((await server.tool("open_application", { name: "FakeApp" })).ok, true);
+    const first = await server.tool("key", { text: "tab" });
+    const second = await server.tool("key", { text: "tab" });
+    assert.equal(first.action_sent, true);
+    assert.equal(second.action_sent, true);
+    assert.doesNotMatch(first.hint ?? "", /run_actions|run_script/);
+    assert.match(second.hint, /Stop when the goal is verified/);
+    for (const tool of ["run_actions", "run_script", "observe"]) {
+      assert.equal(second.hint.includes(tool), suggestions.includes(tool), second.hint);
+    }
+  });
+}

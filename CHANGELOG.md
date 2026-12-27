@@ -1,5 +1,18 @@
 # Release notes
 
+## 0.17.8 — candidate
+
+- On Mac, the first look at an embedded web page briefly waits for its controls if the window is still publishing them.
+- The batch schema now catches missing click targets, missing key or typing text and mixed step formats. Failed validation explains how to correct the request when no input was sent.
+- After repeated single actions the tool suggests a focused check and only recommends batching or scripting when the session allows it. A batch requesting a final observation without permission now stops before sending input.
+- On Mac, an open sheet and its controls appear before the content it blocks, even in a short observation.
+- When Excel opens a workbook with only the window focused, background typing now stops before sending text or Return and asks for a click on the intended cell.
+- A batch that names an app now checks which app will receive untargeted text and keystrokes. If the app is not bound, the step stops with `app_not_bound`. Open that app first or target an observed element.
+- On Mac, Computer Use can type and press Return in Excel’s in-cell editor and Finder’s rename field. The result reports whether the text matched and whether the editor closed. A failed check stops the next batch step.
+- On Mac, Computer Use recognizes floating panels such as WhaleDive’s practice report at launch and in screenshots. It checks the panel’s window ID, owner and frame before capture.
+- On Mac, selecting text focuses the requested field and checks the exact range. If the app ignores or changes the selection, Computer Use stops before typing over the wrong text.
+- On Mac, checking Screen Recording access no longer takes a screenshot. If macOS does not answer in time, Computer Use reports the permission as unknown.
+
 ## 0.17.7 — 2026-12-22
 
 Windows, checked in Calculator, Notepad, File Explorer, Settings, Paint, Chrome, Edge, VS Code and WinForms and Tk test apps on Windows 11 (one display at 100% scaling):

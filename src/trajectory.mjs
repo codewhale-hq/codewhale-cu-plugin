@@ -68,7 +68,6 @@ function privateDir(dir) {
 
 export function createRecorder() {
   let file = null;
-  const turns = () => (file && fs.existsSync(file)) ? fs.readFileSync(file, "utf8").split("\n").filter((line) => line.includes('"call"')).length : 0;
   return {
     get active() { return file; },
     start() {

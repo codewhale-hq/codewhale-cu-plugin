@@ -21,6 +21,7 @@ stop; never change targets or routes to bypass it.
 | `state_wrong_computer` | `state_id` came from a different computer | observe on the computer you are acting on |
 | `unknown_element` | index outside the cached tree | observe again; use `query`/`role` filters |
 | `handle_not_bound` | `run_script`: this `cu.app(...)` handle belongs to an app that is no longer the open one; nothing was sent | call `cu.app(...)` for that app again, then continue with the new handle |
+| `app_not_bound` | `run_actions`: the batch names an app, but a `type`, `key` or `hold_key` step without a target would reach another one; nothing was sent for that step | `open_application` for the named app first, or pass an element as `target` |
 | `raster_wrong_app` | macOS: the coordinates come from a picture of another app than the one that receives input; nothing was sent | `open_application` for the app in the picture, or capture the app you are working in |
 | `computer_observation_required` | the session was idle for over an hour, or the connection to the computer was renewed, so its app is no longer bound; nothing was sent | `open_application` for that app, then observe and continue |
 | `element_no_geometry` | element has no known screen position (e.g. inside a GTK 4 popup) | `perform_action` on it, or a coordinate target from a fresh raster |

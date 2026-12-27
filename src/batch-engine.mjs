@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { throwIfAborted, wait } from "./exec.mjs";
-import { elementRefTarget } from "./tools.mjs";
+import { elementRefTarget, SHORTHAND_ACTIONS } from "./tools.mjs";
 import { roleMatches } from "./observation-format.mjs";
 
 export const MAX_BATCH_STEPS = 64;
@@ -11,7 +11,6 @@ export const MAX_FIND_TIMEOUT_MS = 10_000;
 export const STALE_RECOVERY_TIMEOUT_MS = 1_500;
 export const MAX_EXPECT_CHECKS = 4;
 
-const SHORTHAND_ACTIONS = ["click", "type", "pointer", "key"];
 const FIND_KEYS = new Set(["query", "name", "role", "exact", "interactive", "app_ref", "window_id", "root_ref", "timeout_ms", "nth"]);
 const EDITABLE_FIND_ROLES = new Set([
   "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField",
@@ -620,6 +619,36 @@ function compactStepReceipt(body) {
   return out;
 }
 
+export function sameApp(ref, bound) {
+  if (Number.isInteger(ref.pid) && Number.isInteger(bound.pid)) return ref.pid === bound.pid;
+  for (const field of ["bundle_id", "name"]) {
+    if (ref[field] && bound[field]) return String(ref[field]).trim().toLowerCase() === String(bound[field]).trim().toLowerCase();
+  }
+  return false;
+}
+
+const KEYBOARD_TOOLS = new Set(["type", "key", "hold_key"]);
+
+/**
+ * Keys without a target go to the open application, or to whatever window is
+ * in front when none is open. A batch that names an app must not type into
+ * another one, so say why nothing can be sent, or return null when it can.
+ */
+async function misdirectedKeys(computer, scope, { boundApp, resolveAppIdentity }) {
+  const bound = boundApp(computer.id);
+  const { app_ref: ref } = scope;
+  const label = (app) => app.name ?? app.bundle_id ?? `pid ${app.pid}`;
+  if (bound && (!ref || sameApp(ref, bound))) return null;
+  // Resolve aliases only when the request doesn't contradict a known ID.
+  // A lookup by name must never override a different explicit process.
+  if (bound && !(ref.pid != null && bound.pid != null) && !(ref.bundle_id && bound.bundle_id)) {
+    const named = await resolveAppIdentity(computer, ref);
+    if (named && sameApp(named, bound)) return null;
+  }
+  const where = bound ? `keys now go to ${label(bound)}` : "no application is open for input, so keys would go to whatever window is in front";
+  return `this batch names ${ref ? label(ref) : `window ${scope.window_id}`}, but ${where}; nothing was sent for this step. Call open_application for that app first, or pass an element as target.`;
+}
+
 export async function executeBatch(computer, args, switched, ctx) {
   const {
     callTool, filterElements, appStates, parseObserveOption, prepareArgs,
@@ -629,7 +658,7 @@ export async function executeBatch(computer, args, switched, ctx) {
   try {
     plan = validateBatchPlan(args, { ...ctx, computer });
     if (args.observe !== undefined && args.observe !== false) {
-      observe = parseObserveOption(computer, args.observe, { defaultSince: true });
+      observe = parseObserveOption(computer, args.observe, { defaultSince: true, checkGrant: true });
       if (plan.defaultScope) {
         if (observe.app_ref === undefined && plan.defaultScope.app_ref !== undefined) observe.app_ref = plan.defaultScope.app_ref;
         if (observe.window_id === undefined && plan.defaultScope.window_id !== undefined) observe.window_id = plan.defaultScope.window_id;
@@ -727,6 +756,14 @@ export async function executeBatch(computer, args, switched, ctx) {
           isError = true;
         } else {
           Object.assign(input, found.resolvedTargets);
+        }
+      }
+
+      if (!body && plan.defaultScope && KEYBOARD_TOOLS.has(step.resolvedName) && input.target == null) {
+        const refusal = await misdirectedKeys(computer, plan.defaultScope, ctx);
+        if (refusal) {
+          body = fail(computer, "app_not_bound", refusal, { phase: "action", action_sent: false });
+          isError = true;
         }
       }
 

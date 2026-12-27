@@ -29,6 +29,7 @@ Read references via `resources/read` when needed.
 ## Execute fast
 
 - **`run_actions` (up to 64 steps):** Top-level `app_ref`/`window_id` inheritance, polling `find`, `wait_for`/`expect`, shorthand `click`/`type`/`pointer`/`key`, and `observe: { since: "latest", format: "markdown" }`.
+- Use one action per step, e.g. `{"tool":"key","args":{"text":"tab"}}` or `{"key":{"text":"tab"}}`. Give clicks a target or `find`. After repeated preflight errors with no input sent, use individual granted tools. Verify the expected change once and stop when the task is complete.
 - **`run_script` (branches/loops):** Sandboxed async JS with `cu.app(...)` bound handles, `cu.screenshot`, `cu.getValue`, auto-stale-ref recovery, and per-call timing `trace` (`kill_app` forbidden).
 - **No blind sleeps:** Use `post_action_wait: "none"` + `wait_for`/`expect`; verify checkpoints via fresh observation or `get_value`.
 

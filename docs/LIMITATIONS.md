@@ -12,6 +12,31 @@ write. Verify saved files or application outcomes independently, and observe
 new windows or dialogs before continuing. A process may exit after its last
 document closes; reopen it by application identity and observe its new PID.
 
+On macOS in standard mode, Excel's in-cell editor and Finder's inline
+rename field can receive keyboard input when the focused control and its
+window agree. A detached editor without a matching live window is refused.
+Excel can keep showing the old cell value during an edit. In that case
+Computer Use checks the active formula bar in the same workbook and
+whether its Enter button is enabled. Directly targeting the formula bar,
+custom file browsers and other Office editors are outside this check.
+In Finder, first confirm that the intended copy is selected.
+Return from a file list can report `editor-opened`. Check the selected
+range if the file extension matters.
+
+For one entry, use `type` with `press_enter: true`. A successful
+`text_verified` checks the editor contents. The `editor-closed` scope
+checks that focus returned to the same document or file list. Neither
+proves a formula calculated or a rename persisted. Use separate actions
+for subsequent entries and check the final cells or filenames. If a check
+fails, inspect the current state before continuing. Part of the text may
+already have arrived.
+
+Run the focused checks on a Mac with Xcode Command Line Tools installed.
+
+```sh
+node --import ./tests/isolate.mjs --test tests/darwin-editor.test.mjs tests/server-targets.test.mjs tests/simplified-defaults.test.mjs
+```
+
 ## Approval modes (since 0.13.0)
 
 On macOS the default is **standard** approval, in the spirit of cua-driver's
@@ -827,6 +852,11 @@ recording-file listing remain available on every platform.
   role + label + geometry.** Revalidation compares role, label (when both are
   non-empty), and geometry; a DOM swap that preserves all three is
   indistinguishable.
+- **macOS floating panels** require an exact window ID from Accessibility,
+  a matching owner and a matching frame. Computer Use does not guess a floating
+  panel from its position. The screen-sharing indicator stays excluded.
+- **macOS text selection** verifies the selected range before reporting success.
+  If an app does not confirm the range, observe the field again before editing.
 - **macOS zoom** has single-Retina live receipts; nested zoom and mixed-display
   child rasters remain untested.
 - **macOS has an optional agent preview** with a drawn cursor. It stays hidden
@@ -842,8 +872,15 @@ recording-file listing remain available on every platform.
   the background when it opens. Until it finishes, `include_ocr:true` can take up
   to 12 seconds and return `unavailable` with that reason. The accessibility data
   is still returned; other requests wait for that call to finish.
-- **`request_access` cannot read macOS Screen Recording TCC state** — the probe
-  can attempt a capture but cannot query the TCC database directly.
+- **macOS `request_access`** uses the helper's noninteractive Accessibility and
+  Screen Recording preflight checks. A missing or timed-out result is `unknown`.
+  The checks take no screenshot. A grant does not guarantee that a specific
+  window can be captured.
+- **Mac regression checks.** Run `node --import ./tests/isolate.mjs --test tests/darwin-permissions.test.mjs tests/darwin-selection.test.mjs tests/v0171-native-macos.test.mjs tests/v0171-js-hardening.test.mjs tests/demo-mode.test.mjs` on macOS with Xcode Command Line Tools.
+  These checks use controlled window metadata, accessibility fields and permission
+  replies. To check a live panel, compare its `list_windows` entry with the
+  `observed_window` ID and frame returned by `screenshot` and by
+  `get_app_state` with `include_screenshot: true`.
 - **`request_access` / `probe` now fail closed on Linux**: `no_session` when no
   X11/Wayland session is visible, `permissions_denied` when the input or
   screen-capture probe fails — this is intentional, but means headless Linux
