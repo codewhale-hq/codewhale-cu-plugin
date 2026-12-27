@@ -642,3 +642,153 @@ test("linux-chromium handles Chromium SetProcessTitleFromCommandLine space-joine
   assert.ok(snapCount >= 3);
   await backend.closeSession();
 });
+
+test("X11 binds the observed foreground window only with independent tree and window evidence", async (t) => {
+  x11Env(t);
+  const window = { id: "0x00000042", pid: 28, name: "editor", viewable: true, frame: { x: 5, y: 5, w: 300, h: 200 }, transient_for: null };
+  const other = { ...window, id: "0x00000043", pid: 30, name: "other" };
+  const windows = [window, other];
+  let treePid = window.pid, active = window, stealFocus = false, keys = 0;
+  const agent = makeFakeAgent((cmd) => {
+    if (cmd === "ping") return { ok: true, x11: true, xtest: true, pyatspi: true, atspi_ready: true };
+    if (cmd === "x11_snapshot") return { ok: true, has_ewmh: true, active: active?.id, windows };
+    if (cmd === "atspi_apps") return { ok: true, apps: [{ pid: 1, name: "shell" }, { pid: 28, name: "editor" }] };
+    if (cmd === "atspi_walk") return { ok: true, found: true, name: "editor", elements: [], tree_pid: treePid };
+    if (cmd === "atspi_popup") {
+      if (stealFocus) active = other;
+      return { ok: true, found: true, popup: null };
+    }
+    if (cmd === "x11_key") { keys++; return { ok: true }; }
+    throw new Error(cmd);
+  });
+  const backend = create({ exec: {
+    have: async (cmd) => cmd === "python3" || cmd === "xmodmap",
+    run: async () => ({ code: 0, stdout: "", stderr: "" }),
+    startAgent: () => agent.link,
+  } });
+  t.after(() => backend.closeSession());
+  const state = await backend.get_app_state();
+  const expected = state.auto_bound;
+  assert.deepEqual(expected, { name: "editor", pid: 28, x11_window: window.id });
+  assert.equal(state.tree_pid, undefined);
+  assert.equal(agent.requests.find(r => r.cmd === "atspi_walk").body.app_name, "editor");
+  await backend.key({ text: "Tab", expected });
+  await assert.rejects(backend.type({ text: "√", expected }), /xdotool.*Unicode/);
+  stealFocus = true;
+  await assert.rejects(backend.key({ text: "Tab", expected }), { code: "window_not_active" });
+  await assert.rejects(backend.type({ text: "wrong", expected }), { code: "window_not_active" });
+  active = window;
+  other.pid = 28;
+  assert.equal((await backend.get_app_state()).auto_bound, undefined);
+  other.pid = 30;
+  treePid = 30;
+  assert.equal((await backend.get_app_state()).auto_bound, undefined);
+  other.name = "editor";
+  await assert.rejects(backend.get_app_state(), { code: "input_owner_unknown" });
+  active = null;
+  await assert.rejects(backend.get_app_state(), { code: "input_owner_unknown" });
+  assert.equal(keys, 1);
+});
+
+test("the helper displays the latest X11 observation without making it an input grant", async t => {
+  const { handle, closeSession, controlStatus } = await import("../src/app-handler.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cu-observe-x11-"));
+  const sessionId = "observed-x11";
+  const settings = {
+    CODEWHALE_CU_TEST_BACKEND: path.join(ROOT, "tests", "fixtures", "fake-backend.mjs"),
+    CODEWHALE_CU_CONSENT: "standard",
+    FAKE_BACKEND_CONTROL: path.join(dir, "control.json"),
+    FAKE_BACKEND_CALLS: path.join(dir, "calls.jsonl"),
+    FAKE_BACKEND_OWNER: "unknown",
+  };
+  const saved = Object.fromEntries(Object.keys(settings).map(k => [k, process.env[k]]));
+  Object.assign(process.env, settings);
+  t.after(async () => {
+    await closeSession(sessionId, "local");
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  for (const pid of [4242, 5050]) {
+    const name = "Fixture" + pid;
+    const observation = { name, auto_bound: { pid, name, x11_window: String(pid) }, elements: [] };
+    fs.writeFileSync(settings.FAKE_BACKEND_CONTROL, JSON.stringify({ observation }));
+    const r = await handle({ tool: "get_app_state", args: { app_ref: { name } } }, { sessionId });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const session = controlStatus().sessions.find(s => s.sessionId === sessionId);
+    assert.equal(session.target.pid, pid);
+    assert.equal(session.target.observedOnly, true);
+  }
+  const key = await handle({ tool: "key", args: { text: "return" } }, { sessionId });
+  assert.equal(key.error?.code, "input_owner_unknown", JSON.stringify(key));
+});
+
+test("pinned Escape rechecks focus after dialog inspection and repeats stop without replay", async (t) => {
+  x11Env(t);
+  const editor = { id: "0x00000010", pid: 5, viewable: true, frame: { x: 5, y: 5, w: 50, h: 50 }, name: "edit", transient_for: null };
+  const other = { ...editor, id: "0x00000011", pid: 6, name: "other" };
+  const expected = { x11_window: editor.id, pid: editor.pid };
+  let active = editor, probes = 0, sent = 0, fallback = false;
+  const agent = makeFakeAgent((cmd, body) => {
+    if (cmd === "ping") return { ok: true, x11: true, xtest: true, pyatspi: true, atspi_ready: true };
+    if (cmd === "x11_snapshot") {
+      if (++probes === 2) active = other;
+      return { ok: true, has_ewmh: true, active: active.id, windows: [editor, other] };
+    }
+    if (cmd === "atspi_popup") return { ok: true, popup: null };
+    if (cmd === "x11_key") {
+      assert.deepEqual(body.expected, expected);
+      assert.equal(body.repeat, 3);
+      return fallback ? { ok: false, fallback: true } : { ok: false, code: "window_not_active", completed_repeats: 1 };
+    }
+    throw new Error(cmd);
+  });
+  const backend = create({ exec: {
+    have: async (cmd) => ["python3", "xdotool"].includes(cmd),
+    startAgent: () => agent.link,
+    run: async (cmd, args) => {
+      if (cmd === "xdotool") {
+        assert.deepEqual(args.slice(0, 3), ["key", "--repeat", "1"]);
+        sent++;
+        active = other;
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  } });
+  t.after(() => backend.closeSession());
+  await assert.rejects(backend.key({ text: "Escape", expected }), { code: "window_not_active" });
+  assert.equal(agent.requests.filter(r => r.cmd === "x11_key").length, 0);
+  active = editor;
+  for (fallback of [false, true]) {
+    await assert.rejects(backend.key({ text: "ctrl+q", repeat: 3, expected }), {
+      code: "window_not_active", requestDispatched: true, extra: { action_sent: true, completed_repeats: 1 },
+    });
+    assert.equal(sent, Number(fallback));
+  }
+});
+
+test("XTest checks the pinned window and PID between repetitions", { skip: spawnSync("python3", ["--version"]).status !== 0 }, () => {
+  const result = spawnSync("python3", ["-B", "-c", `
+import runpy, sys
+from types import SimpleNamespace
+client = runpy.run_path(sys.argv[1])["X11Client"]
+x = object.__new__(client)
+events = []
+x.display = x.root = 1
+x.ready = lambda: True
+x._ensure_keymap = lambda: None
+x.keymap = {97: (38, False)}
+x.xlib = SimpleNamespace(XStringToKeysym=lambda s: 97, XFlush=lambda *_: None, XSync=lambda *_: None)
+x.xtst = SimpleNamespace(XTestFakeKeyEvent=lambda d,k,v,t: events.append(v))
+x._window_geometry = lambda wid: {"viewable": True}
+for new_id, new_pid in ((17, 5), (16, 6)):
+    events.clear()
+    def prop(wid, name, length):
+        if name == "_NET_ACTIVE_WINDOW": return [new_id if events else 16], 32
+        return [new_pid if events else 5], 32
+    x._get_prop = prop
+    reply = x.send_key("a", repeat=3, delay_ms=0, expected={"x11_window": "0x00000010", "pid": 5})
+    assert reply == {"ok": False, "code": "window_not_active", "completed_repeats": 1}, reply
+    assert events == [1, 0], events
+`, LINUX_AGENT], { encoding: "utf8", timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr);
+});

@@ -726,7 +726,19 @@ class X11Client:
         shift_sym = self.xlib.XStringToKeysym(b"Shift_L")
         self.shift_kc = int(self.xlib.XKeysymToKeycode(self.display, shift_sym)) if shift_sym else 0
 
-    def send_key(self, text, repeat=1, delay_ms=25, down_only=False, up_only=False):
+    def _key_window_active(self, expected):
+        # Check after pacing, immediately before XTest. The backend also
+        # verifies the PID via XRes for clients without _NET_WM_PID.
+        active, fmt = self._get_prop(self.root, "_NET_ACTIVE_WINDOW", 4)
+        if fmt != 32 or not active or norm_win_id(active[0]) != expected["x11_window"]:
+            return False
+        pid, fmt = self._get_prop(active[0], "_NET_WM_PID", 4)
+        if fmt == 32 and pid and pid[0] and pid[0] != expected["pid"]:
+            return False
+        geom = self._window_geometry(active[0])
+        return bool(geom and geom["viewable"])
+
+    def send_key(self, text, repeat=1, delay_ms=25, down_only=False, up_only=False, expected=None):
         if not self.ready() or not self.xtst:
             return {"ok": False, "fallback": True}
         self._ensure_keymap()
@@ -766,6 +778,8 @@ class X11Client:
         for i in range(n):
             if i > 0 and delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
+            if expected and not self._key_window_active(expected):
+                return {"ok": False, "code": "window_not_active", "completed_repeats": i}
             for kc in keycodes:
                 self.xtst.XTestFakeKeyEvent(self.display, kc, 1, 0)
             self.xlib.XFlush(self.display)
@@ -1113,6 +1127,127 @@ def fallback_label(node, role):
     return None
 
 
+def visible_cells(node, count, query):
+    """Read the viewport of a virtual table in narrow strips, keeping native indices."""
+    table = node.queryTable()
+    cols = table.nColumns
+    if cols <= 0:
+        raise ValueError("table has no column stride")
+    try:
+        component = node.queryComponent()
+        bounds = component.getExtents(pyatspi.DESKTOP_COORDS)
+    except Exception:
+        bounds = None
+
+    def hit_cell(x, y):
+        if not bounds or not (bounds.x <= x < bounds.x + bounds.width and bounds.y <= y < bounds.y + bounds.height):
+            return None
+        try:
+            hit = component.getAccessibleAtPoint(x, y, pyatspi.DESKTOP_COORDS)
+            if hit is not None and hit.parent == node and hit.getRoleName() == "table cell":
+                index = hit.getIndexInParent()
+                if 0 <= index < count and hit.getState().contains(pyatspi.STATE_SHOWING):
+                    return index
+        except Exception:
+            pass
+        return None
+
+    # The exact corner can belong to a border, row header or scrollbar.
+    # Only trust hits owned by this table. Keep the number of AT-SPI calls
+    # fixed even if this toolkit never implements hit testing.
+    origin = 0
+    if bounds:
+        for dx, dy in ((0, 0), (1, 1), (4, 4), (16, 8), (48, 8), (8, 24),
+                       (48, 24), (80, 36), (bounds.width // 2, bounds.height // 2)):
+            found = hit_cell(bounds.x + dx, bounds.y + dy)
+            if found is not None:
+                origin = found
+                break
+
+    def beyond(previous, across):
+        # Hidden rows/columns occupy no screen space. The next visible
+        # cell can therefore have a very distant native index.
+        if previous is None or bounds is None:
+            return None
+        rect = extents(previous, "DESKTOP_COORDS")
+        if rect is None or rect.width <= 0 or rect.height <= 0:
+            return None
+        index = hit_cell(rect.x + (rect.width if across else rect.width // 2),
+                         rect.y + (rect.height // 2 if across else rect.height))
+        if index is not None:
+            return index % cols if across else index // cols
+        return None
+
+    # An explicit address may be far down the viewport. Probe it first, but
+    # only publish it if the native cell reports that it is actually showing.
+    import re
+    address = re.fullmatch(r"([A-Z]{1,4})([1-9][0-9]{0,7})", (query or "").strip().upper())
+    preferred = None
+    if address:
+        col = 0
+        for letter in address[1]:
+            col = col * 26 + ord(letter) - ord("A") + 1
+        if col <= cols:
+            preferred = (int(address[2]) - 1) * cols + col - 1
+
+    def cell(index):
+        try:
+            child = node.getChildAtIndex(index)
+            state = child.getState()
+            if state.contains(pyatspi.STATE_SHOWING):
+                return child, index, state
+        except Exception:
+            pass
+        return None, index, None
+
+    def visible():
+        first_row, first_col = divmod(origin, cols)
+        if preferred is not None and preferred < count:
+            requested = cell(preferred)
+            yield requested
+        # Read narrow strips so a wide table does not consume the whole
+        # budget on its first row. A merged header can hide cells on one
+        # row without hiding their entire column, so sample the full strip.
+        left = first_col
+        right_edge = bottom_edge = None
+        missing_strips = 0
+        while left < cols and missing_strips < 2:
+            rightmost = -1
+            row = first_row
+            missing_rows = 0
+            while row * cols + left < count and missing_rows < 8:
+                visible_row = False
+                for col in range(left, min(left + 8, cols, count - row * cols)):
+                    i = row * cols + col
+                    if i == preferred:
+                        current = requested
+                    else:
+                        current = cell(i)
+                        yield current
+                    if current[0] is not None:
+                        visible_row = True
+                        bottom_edge = current[0]
+                        if col > rightmost:
+                            rightmost, right_edge = col, current[0]
+                missing_rows = 0 if visible_row else missing_rows + 1
+                jump = beyond(bottom_edge, False) if missing_rows == 1 and rightmost >= 0 else None
+                row = jump if jump is not None and jump > row else row + 1
+            missing_strips = 0 if rightmost >= 0 else missing_strips + 1
+            jump = beyond(right_edge, True) if missing_strips == 1 else None
+            left = jump if jump is not None and jump >= left + 8 else left + 8
+
+    return visible()
+
+
+def child_nodes(node, count):
+    for i in range(count):
+        try:
+            child = node.getChildAtIndex(i)
+        except Exception:
+            child = None
+        yield child, i, None
+
+
 def atspi_walk(req):
     if not HAS_ATSPI:
         return {"ok": False, "code": "no_atspi"}
@@ -1153,20 +1288,35 @@ def atspi_walk(req):
     visited = 0
     surfaces = {}
     facts = app_facts(root)
-    queue = collections.deque([(start, base_path, 0, facts["gtk4"] is not False and path_in_popup(root, base_path))])
+    requested_role = (req.get("role") or "").casefold()
+
+    # Queue iterators, never entire child lists. Even a failing call to
+    # getChildAtIndex must consume a visit and respect the walk deadline.
+    def children(nodes, path, depth, popup):
+        for child, index, state in nodes:
+            yield child, path + [index], depth + 1, popup, state
+
+    initial = (start, base_path, 0, facts["gtk4"] is not False and path_in_popup(root, base_path), None)
+    queue = collections.deque([iter([initial])])
+    deferred = collections.deque()
     has_focused_const = hasattr(pyatspi, "STATE_FOCUSED")
     has_enabled_const = hasattr(pyatspi, "STATE_ENABLED")
     has_sensitive_const = hasattr(pyatspi, "STATE_SENSITIVE")
 
-    while queue:
-        if len(els) >= max_el or visited >= max_visited:
+    while queue or deferred:
+        if len(els) >= max_el or visited >= max_visited or time.monotonic() >= deadline:
             truncated = True
             break
-        if (visited & 15) == 0 and time.monotonic() >= deadline:
-            truncated = True
-            break
-        node, npath, depth, popup = queue.popleft()
+        pending = queue if queue else deferred
+        item = next(pending[0], None)
+        if item is None:
+            pending.popleft()
+            continue
+        node, npath, depth, popup, state = item
         visited += 1
+        if node is None:
+            truncated = True
+            continue
         if npath and npath[0] not in surfaces:
             surfaces[npath[0]] = unplaced_surface(root, facts, npath[0])
         unplaced = bool(npath) and surfaces[npath[0]] is not None
@@ -1183,7 +1333,7 @@ def atspi_walk(req):
         focused = False
         enabled = True
         try:
-            st = node.getState()
+            st = state if state is not None else node.getState()
             if has_focused_const:
                 focused = bool(st.contains(pyatspi.STATE_FOCUSED))
             if has_enabled_const or has_sensitive_const:
@@ -1252,13 +1402,25 @@ def atspi_walk(req):
                 })
 
         if depth < max_depth and child_count > 0:
-            for i in range(child_count):
+            cells = None
+            if role == "table" and child_count > max_visited:
+                truncated = True
                 try:
-                    c = node.getChildAtIndex(i)
+                    cells = visible_cells(node, child_count, req.get("query"))
                 except Exception:
-                    continue
-                if c is not None:
-                    queue.append((c, npath + [i], depth + 1, popup))
+                    pass
+            descend = children(cells if cells is not None else child_nodes(node, child_count), npath, depth, popup)
+            # Some applications expose thousands of menu items even when
+            # their menus are closed. Read the document body first.
+            if role in ("menu bar", "tool bar", "status bar") and not focused and "menu" not in requested_role:
+                deferred.append(descend)
+            elif cells is not None:
+                if requested_role and "cell" not in requested_role:
+                    deferred.append(descend)
+                else:
+                    queue.appendleft(descend)
+            else:
+                queue.append(descend)
         elif child_count > 0:
             truncated = True
 
@@ -1266,6 +1428,7 @@ def atspi_walk(req):
         "ok": True,
         "found": True,
         "name": root.name,
+        "tree_pid": facts["pid"],
         "elements": els,
         "truncated": truncated,
         "visited": visited,
@@ -1335,7 +1498,10 @@ def atspi_popup(req):
             count = node.childCount
         except Exception:
             continue
-        for i in range(count):
+        # A virtual grid may expose a billion children. Never enumerate them here.
+        if count > 1000 and node.getRoleName() == "table":
+            continue
+        for i in range(min(count, 1000 - seen)):
             try:
                 child = node.getChildAtIndex(i)
             except Exception:
@@ -1378,7 +1544,10 @@ def atspi_focused(req):
             count = node.childCount
         except Exception:
             continue
-        for i in range(count):
+        # A virtual grid may expose a billion children. Never enumerate them here.
+        if count > 2000 and node.getRoleName() == "table":
+            continue
+        for i in range(min(count, 2000 - seen)):
             try:
                 child = node.getChildAtIndex(i)
                 state = child.getState()
@@ -1565,6 +1734,7 @@ def main():
                     delay_ms=req.get("delay_ms", 25),
                     down_only=bool(req.get("down_only")),
                     up_only=bool(req.get("up_only")),
+                    expected=req.get("expected"),
                 )
             elif cmd == "x11_type_ascii":
                 reply = x11.type_ascii(

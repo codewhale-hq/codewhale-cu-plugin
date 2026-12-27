@@ -187,6 +187,7 @@ export function create({ exec } = {}) {
     const res = await link.request(cmd, body, timeoutMs, { signal: currentSignal() });
     throwIfAborted();
     if (res === null) {
+      try { link.close(); } catch {}
       agentLink = null;
       agentCaps = { x11: false, xtest: false, pyatspi: false, atspi_ready: false };
     }
@@ -258,7 +259,12 @@ export function create({ exec } = {}) {
   }
 
   async function probeSession() {
-    if (probed) return session;
+    if (probed) {
+      // A timed-out read drops its agent. Reconnect on the next request so
+      // the built-in XTest path is still available without xdotool.
+      if (allowAgent && !agentLink?.alive && tools.python3) await ensureAgent();
+      return session;
+    }
     throwIfAborted();
     // A Wayland session usually also exports DISPLAY for XWayland, whose X11
     // tools see only XWayland windows. Wayland wins whenever the session says
@@ -480,12 +486,38 @@ export function create({ exec } = {}) {
       }
       const windows = await x11Windows({ requireMetadata: true });
       if (!windows) return { snap: null, windows: null, win: null };
-      const active = normWindowId((await softRun("xdotool", ["getactivewindow"])).trim());
+      const active = tools.xdotool
+        ? normWindowId((await softRun("xdotool", ["getactivewindow"])).trim())
+        : normWindowId(/_NET_ACTIVE_WINDOW\(WINDOW\):\s*window id #\s*(0x[0-9a-f]+)/i.exec(await softRun("xprop", ["-root", "_NET_ACTIVE_WINDOW"]))?.[1]);
       const win = active ? windows.find((w) => w.id === active) : null;
       if (win || Date.now() - lastClickAt >= 250 || attempt === 5) return { snap: null, windows, win };
       await wait(25);
     }
     return { snap: null, windows: null, win: null };
+  }
+
+  // Resolve unnamed reads before the consent check. The first application
+  // on the AT-SPI bus is often the shell, independent of desktop focus.
+  async function focusedAppRef({ allowUnmanaged = false } = {}) {
+    await probeSession();
+    if (session !== "x11") return null;
+    const { windows, win } = await activeX11Window();
+    // Preserve raw AT-SPI inspection without a window manager. This
+    // compatibility path never establishes keyboard ownership.
+    if (!windows && allowUnmanaged) return null;
+    if (!win?.viewable || !win.frame || !(win.pid > 0) || !win.name) {
+      throw ownerUnknown("No focused X11 application can be identified. Pass app_ref.name from list_apps.");
+    }
+    const apps = await atspiApps();
+    const sameProcess = apps?.filter((a) => a.pid === win.pid);
+    if (sameProcess?.length === 1 && sameProcess[0].name) {
+      for (const name of [win.name, sameProcess[0].name]) {
+        if (apps.some((a) => a.pid !== win.pid && sameName(a.name, name))) continue;
+        if (windows.some((w) => w.pid !== win.pid && (sameName(w.name, name) || sameName(w.comm, name)))) continue;
+        return { name };
+      }
+    }
+    throw ownerUnknown("The focused window has no unique accessibility identity. Pass app_ref.name from list_apps.");
   }
 
   /** The app whose window has keyboard focus. Fails closed: never guesses. */
@@ -575,14 +607,31 @@ export function create({ exec } = {}) {
     return tryJson(r.stdout.trim().split("\n").pop() ?? "", null)?.pid === owner.pid;
   }
 
+  function focusLost(completed = 0) {
+    const message = completed
+      ? `Stopped after sending ${completed} key presses. Check the application before sending any more input.`
+      : "Nothing was sent. Read the focused application again.";
+    return Object.assign(new ExecError(`The observed X11 window no longer has keyboard focus. ${message}`), {
+      code: "window_not_active",
+      ...(completed ? { requestDispatched: true, extra: { action_sent: true, completed_repeats: completed } } : {}),
+    });
+  }
+
+  function checkBinding(win, expected, completed = 0) {
+    if (expected && (win?.id !== expected.x11_window || win.pid !== expected.pid || !win.viewable || !win.frame)) {
+      throw focusLost(completed);
+    }
+  }
+
   /** Refuse keystrokes when an open menu would take them, or when the element's window is not the active one. */
-  async function assertKeyboardReady({ target, allowEscape = false } = {}) {
+  async function assertKeyboardReady({ target, allowEscape = false, expected } = {}) {
     let activeWin = null;
     let owner = null;
     if (session === "x11") {
       const { windows, win } = await activeX11Window();
       if (!windows) throw ownerUnknown("the window manager's stacking order or window metadata could not be read; observe the desktop and retry");
       if (!win?.frame || !win.viewable) throw ownerUnknown("no readable, visible managed application window has keyboard focus; click the target app's window first, then retry");
+      checkBinding(win, expected);
       await assertNoRelatedDialog(win, windows);
       activeWin = win;
       owner = identityOf(win, windows);
@@ -593,11 +642,17 @@ export function create({ exec } = {}) {
         throw Object.assign(new ExecError(`the keystrokes would go to "${owner.name}", not "${target.app_ref.name}" — the element is focused but its window is not the active one. Bring the app forward (open_application activate:true needs foreground consent) or ask the user to focus it, then retry.`), { code: "window_not_active" });
       }
     }
-    if (allowEscape || !tools.pyatspi) return { owner, activeWin };
-    // Without an owner the server already refused this keystroke, so there
-    // is no menu to probe for.
-    owner = owner ?? await keyboardOwner().catch(() => null);
-    if (!owner) return { owner: null, activeWin };
+    if (!allowEscape && tools.pyatspi) {
+      owner = owner ?? await keyboardOwner().catch(() => null);
+      if (owner) await assertNoPopup(owner);
+    }
+    // Both the dialog and menu probes can outlive the original focus.
+    const pin = expected ?? (target?.app_ref?.name && activeWin ? { pid: activeWin.pid, x11_window: activeWin.id } : null);
+    if (pin) checkBinding((await activeX11Window()).win, pin);
+    return { owner, activeWin, pin };
+  }
+
+  async function assertNoPopup(owner) {
     let out = null;
     if (agentCaps.pyatspi) {
       const res = await agentCall("atspi_popup", { app_name: owner.name, pid: owner.pid > 0 ? owner.pid : 0 }, 10_000);
@@ -614,7 +669,6 @@ export function create({ exec } = {}) {
     if (out.popup) {
       throw Object.assign(new ExecError(`a ${out.popup.role}${out.popup.label ? ` "${out.popup.label}"` : ""} is open in ${owner.name}, and keystrokes would go into it. Send key Escape (allowed while a menu is open), observe the app, then retry.`), { code: "popup_open" });
     }
-    return { owner, activeWin };
   }
 
   async function shotTool() {
@@ -810,7 +864,10 @@ while queue and popup is None and seen < 1000:
         count = node.childCount
     except Exception:
         continue
-    for i in range(count):
+    # A virtual grid may expose a billion children. Never enumerate them here.
+    if count > 1000 and node.getRoleName() == "table":
+        continue
+    for i in range(min(count, 1000 - seen)):
         try:
             child = node.getChildAtIndex(i)
         except Exception:
@@ -861,7 +918,10 @@ while queue and control is None and seen < 2000:
         count = node.childCount
     except Exception:
         continue
-    for i in range(count):
+    # A virtual grid may expose a billion children. Never enumerate them here.
+    if count > 2000 and node.getRoleName() == "table":
+        continue
+    for i in range(min(count, 2000 - seen)):
         try:
             child = node.getChildAtIndex(i)
             state = child.getState()
@@ -876,146 +936,11 @@ while queue and control is None and seen < 2000:
         queue.append((child, depth + 1))
 print(json.dumps({"found": True, "control": control, "visited": seen}))`;
 
-  const PYATSPI_WALK = `import collections, json, sys, time, pyatspi
-${PYATSPI_APP}
-PASSIVE = {"panel","filler","section","grouping","scroll pane","viewport","document frame","document web","layered pane","split pane","page tab list","unknown","redundant object","paragraph","static","internal frame","glass pane","root pane","frame"}
-FALLBACK = {"push button","check box","radio button","toggle button","text","entry","password text","combo box","slider","spin button","menu item","page tab","link","switch"}
-app_name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
-opts = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].startswith("{") else {}
-desktop = pyatspi.Registry.getDesktop(0)
-target_pid = int(opts.get("pid") or 0)
-root = resolve_app(desktop, app_name, target_pid)
-if root is None:
-    print(json.dumps({"found": False}))
-    sys.exit(0)
-base_path = [int(k) for k in opts.get("root_path", [])] if isinstance(opts.get("root_path"), list) else []
-start = root
-start_popup = False
-for k in base_path:
-    nxt = None
-    try:
-        if 0 <= k < start.childCount:
-            nxt = start.getChildAtIndex(k)
-    except Exception:
-        nxt = None
-    if nxt is None:
-        print(json.dumps({"found": False, "code": "element_stale"}))
-        sys.exit(0)
-    start = nxt
-    start_popup = start_popup or in_popup(start)
-detail = opts.get("detail") or "summary"
-interactive = bool(opts.get("interactive"))
-include_hidden = bool(opts.get("include_hidden"))
-has_filter = bool(opts.get("query") or opts.get("role"))
-if detail == "full":
-    max_el, max_visited, depth_max, timeout_s = 1500, 3000, 36, 3.0
-elif has_filter:
-    max_el, max_visited, depth_max, timeout_s = 1200, 3200, 32, 2.5
-elif interactive:
-    max_el, max_visited, depth_max, timeout_s = 500, 2400, 28, 2.0
-else:
-    max_el, max_visited, depth_max, timeout_s = 300, 1800, 16, 1.5
-if isinstance(opts.get("max_elements"), int):
-    max_el = max(1, min(2000, opts["max_elements"]))
-if isinstance(opts.get("max_depth"), int):
-    depth_max = max(1, min(40, opts["max_depth"]))
-if isinstance(opts.get("timeout_ms"), (int, float)):
-    timeout_s = max(0.2, min(10.0, float(opts["timeout_ms"]) / 1000.0))
-deadline = time.monotonic() + timeout_s
-els = []
-truncated = False
-visited = 0
-surfaces = {}
-facts = app_facts(root)
-queue = collections.deque([(start, base_path, 0, start_popup)])
-def fb_label(node, role):
-    if role not in FALLBACK:
-        return None
-    try:
-        d = (getattr(node, "description", None) or "").strip()
-        if d:
-            return d
-    except Exception:
-        pass
-    try:
-        rt = getattr(pyatspi, "RELATION_LABELLED_BY", None)
-        if rt is not None and hasattr(node, "getRelationSet"):
-            for rel in node.getRelationSet():
-                if rel.getRelationType() == rt:
-                    for i in range(rel.getNTargets()):
-                        t = rel.getTarget(i)
-                        tn = (getattr(t, "name", None) or "").strip() if t else ""
-                        if tn:
-                            return tn
-    except Exception:
-        pass
-    return None
-while queue:
-    if len(els) >= max_el or visited >= max_visited:
-        truncated = True
-        break
-    if (visited & 15) == 0 and time.monotonic() >= deadline:
-        truncated = True
-        break
-    e, npath, d, popup = queue.popleft()
-    if npath and npath[0] not in surfaces:
-        surfaces[npath[0]] = unplaced_surface(root, facts, npath[0])
-    unplaced = bool(npath) and surfaces[npath[0]] is not None
-    if unplaced and not popup:
-        popup = in_popup(e)
-    visited += 1
-    try: role = e.getRoleName() or ""
-    except Exception: role = ""
-    try: name = (e.name or "").strip()
-    except Exception: name = ""
-    focused = False
-    enabled = True
-    try:
-        st = e.getState()
-        if hasattr(pyatspi, "STATE_FOCUSED"):
-            focused = bool(st.contains(pyatspi.STATE_FOCUSED))
-        if hasattr(pyatspi, "STATE_ENABLED") or hasattr(pyatspi, "STATE_SENSITIVE"):
-            enabled = bool((hasattr(pyatspi, "STATE_ENABLED") and st.contains(pyatspi.STATE_ENABLED)) or (hasattr(pyatspi, "STATE_SENSITIVE") and st.contains(pyatspi.STATE_SENSITIVE)))
-    except Exception: pass
-    try: cc = e.childCount
-    except Exception: cc = 0
-    skip_passive = interactive and detail != "full" and not focused and not name and cc > 0 and role in PASSIVE and not (getattr(e, "description", None) or "").strip()
-    if not skip_passive:
-        ext = None
-        try: ext = e.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-        except Exception: pass
-        collapsed = interactive and detail != "full" and not focused and not include_hidden and ext is not None and (ext.width <= 1 or ext.height <= 1)
-        if not collapsed:
-            txt = None
-            try:
-                q = e.queryText()
-                n = min(160, q.characterCount)
-                if n > 0: txt = q.getText(0, n)
-            except Exception: pass
-            acts = []
-            try:
-                a = e.queryAction()
-                acts = [a.getName(i) for i in range(a.nActions)]
-            except Exception: pass
-            els.append({"index": len(els), "path": npath, "role": role or None,
-                        "label": (name or fb_label(e, role)) or None, "value": txt,
-                        "focused": focused, "enabled": enabled,
-                        "position": {"x": ext.x, "y": ext.y} if ext else None,
-                        "size": {"w": ext.width, "h": ext.height} if ext else None,
-                        "actions": acts,
-                        **({"window_position": window_position(e, popup)} if unplaced else {})})
-    if d < depth_max and cc > 0:
-        for i in range(cc):
-            try: c = e.getChildAtIndex(i)
-            except Exception: continue
-            if c is not None: queue.append((c, npath + [i], d + 1, popup))
-    elif cc > 0:
-        truncated = True
-out = {"found": True, "name": root.name, "elements": els, "truncated": truncated, "visited": visited}
-if base_path: out["root_path"] = base_path
-unplaced = {str(k): v for k, v in surfaces.items() if v is not None}
-if unplaced: out["surfaces"] = {**facts, "windows": unplaced}
-print(json.dumps(out))`;
+  // Run the same reader once without opening X11 or starting an agent.
+  // The remote runtime ships linux-agent.py alongside this backend too.
+  const PYATSPI_WALK = `import json, runpy, sys, pyatspi
+walk = runpy.run_path(${JSON.stringify(LINUX_AGENT_SCRIPT)})["atspi_walk"]
+print(json.dumps(walk(dict(json.loads(sys.argv[2]), app_name=sys.argv[1]))))`;
 
   async function atspiApps() {
     if (agentCaps.pyatspi) {
@@ -1537,6 +1462,7 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       if (!names.length) return null;
       return { name: names[0], pid: pids.size === 1 ? [...pids][0] : null, aliases: names.slice(1), titles: names };
     },
+    focused_app_ref: focusedAppRef,
     list_apps: async () => {
       await probeSession();
       if (session === "x11" && (agentCaps.x11 || tools.wmctrl)) {
@@ -1682,11 +1608,11 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       return { launched: true, name: target, url: urlArg ?? null, activate: activate === true, ...(activate === true ? {} : { focus_restored: focusRestored }) };
     },
     get_app_state: async ({ app_ref, window_id, detail, compact, interactive, query, role, root_path, root_window_index, max_elements, max_depth, timeout_ms, include_hidden } = {}) => {
-      const name = appName(app_ref);
       if (window_id !== undefined) throw Object.assign(new ExecError("Linux app-state window_id selection is unavailable"), { code: "unsupported_selector" });
       if (root_window_index !== undefined && root_window_index !== 0) {
         throw Object.assign(new ExecError("Linux accessibility paths start at the app root; window selectors are unavailable"), { code: "unsupported_selector" });
       }
+      const name = appName(app_ref === undefined ? await focusedAppRef({ allowUnmanaged: true }) ?? undefined : app_ref);
       const walkOpts = {
         ...(detail ? { detail } : {}),
         ...(compact === true ? { compact: true } : {}),
@@ -1717,9 +1643,19 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
         return t.found && pid ? { ...t, name, accessibility_name: t.name } : t;
       };
       if (name) await probeSession().catch(() => {});
-      const { surfaces, ...t } = await byAppName(name, walk, (out) => !out.found);
+      const { surfaces, tree_pid, ...t } = await byAppName(name, walk, (out) => !out.found);
       if (!t.found) throw await appNotFound();
       await placeOnScreen(surfaces, t.elements);
+      // An observation can stand in for opening an already focused app only
+      // when this tree and a single visible X11 window identify the same PID.
+      // Keep the internal PID out of app_ref (Linux refs are name-only).
+      if (name && session === "x11" && Number.isInteger(tree_pid) && tree_pid > 0) {
+        const { windows, win } = await activeX11Window();
+        if (win?.pid === tree_pid && win.id && win.frame && win.viewable &&
+            !windows.some((w) => w !== win && (w.pid === tree_pid ? w.viewable : sameName(w.name, name) || sameName(w.comm, name)))) {
+          t.auto_bound = { name, pid: tree_pid, x11_window: win.id };
+        }
+      }
       return t;
     },
     screenshot: async (args = {}) => {
@@ -1955,10 +1891,10 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       }
       return wl.scroll({ direction, amount });
     },
-    type: async ({ text, target }) => {
+    type: async ({ text, target, expected }) => {
       if (!text) return { action_sent: false, note: "empty text" };
       await probeSession();
-      const { owner, activeWin } = await assertKeyboardReady({ target });
+      const { owner, activeWin } = await assertKeyboardReady({ target, expected });
       if (activeWin) {
         const cdpRes = await tryLinuxChromiumType(activeWin, text);
         if (cdpRes) {
@@ -1970,6 +1906,7 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
         if (/[^\x00-\x7f]/u.test(text)) {
           need("python3", "Unicode input on X11");
           need("xmodmap", "Unicode input on X11");
+          need("xdotool", "Unicode input on X11");
           const kbOwner = owner ?? await keyboardOwner();
           const helper = fileURLToPath(new URL("./x11-unicode.py", import.meta.url));
           if (!fs.existsSync(helper)) throw Object.assign(new ExecError("Update Computer Use to send Unicode on X11."), { code: "app_upgrade_required" });
@@ -2006,44 +1943,55 @@ print(json.dumps({"found": True, "reason": None, **({"surfaces": {**facts, "wind
       await wl.type(text);
       return { action_sent: true, chars: text.length };
     },
-    key: async ({ text, repeat = 1, target }) => {
+    key: async ({ text, repeat = 1, target, expected }) => {
       await probeSession();
       const k = xdotoolKey(text);
-      const n = Math.max(1, Math.min(100, Number(repeat) || 1));
-      await assertKeyboardReady({ target, allowEscape: k === "Escape" });
+      const n = Math.max(1, Math.min(100, Math.trunc(Number(repeat)) || 1));
+      // Check the receiving window after GTK has had time to open a popup.
+      if (session === "x11" && /^(Return|KP_Enter)$/.test(k)) await settleAfterTyping();
+      const { pin } = await assertKeyboardReady({ target, allowEscape: k === "Escape", expected });
       if (session === "x11") {
-        // Return right after typing races GTK's async completion popups (the
-        // file-chooser location bar swallows the first Return to accept a
-        // completion), so give the app a moment to settle first.
-        if (/^(Return|KP_Enter)$/.test(k)) await settleAfterTyping();
         throwIfAborted();
         if (agentCaps.xtest) {
           const fast = currentStepPacing().batched && !isDemoPacing();
           heldKeys.set(k, "agent");
           try {
-            const res = await agentCall("x11_key", { text: k, repeat: n, delay_ms: fast ? 12 : 35 }, 10_000 + n * 100);
-            if (res?.ok) {
-              heldKeys.delete(k);
-              return { action_sent: true, key: k };
-            }
+            const res = await agentCall("x11_key", { text: k, repeat: n, delay_ms: fast ? 12 : 35, ...(pin ? { expected: pin } : {}) }, 10_000 + n * 100);
             heldKeys.delete(k);
+            if (res?.ok) return { action_sent: true, key: k };
+            if (res?.code === "window_not_active") throw focusLost(res.completed_repeats);
+            // Fallback is safe only when key mapping failed before dispatch.
+            if (!res?.fallback) throw Object.assign(new ExecError("Key input was not confirmed. Check the application before retrying."), {
+              code: "input_outcome_unknown", requestDispatched: true,
+            });
           } catch (err) {
             await releaseKey(k);
             throw err;
           }
         }
-        heldKeys.set(k, "xdotool");
-        try {
-          await xdotool(["key", "--repeat", String(n), "--delay", currentStepPacing().batched && !isDemoPacing() ? "20" : "60", k]);
-          heldKeys.delete(k);
-        } finally { await releaseKey(k); }
+        // xdotool --repeat cannot check whether the previous key closed the
+        // pinned window. Send one at a time when an identity is required.
+        const delay = currentStepPacing().batched && !isDemoPacing() ? 20 : 60;
+        for (let i = 0; i < (pin ? n : 1); i++) {
+          try {
+            if (i) await wait(delay);
+            if (pin) checkBinding((await activeX11Window()).win, pin, i);
+            heldKeys.set(k, "xdotool");
+            await xdotool(["key", "--repeat", String(pin ? 1 : n), "--delay", String(delay), k]);
+            heldKeys.delete(k);
+          } catch (err) {
+            if (i) err.requestDispatched = true;
+            await releaseKey(k);
+            throw err;
+          }
+        }
       } else await wl.key(text, { repeat: n });
       return { action_sent: true, key: k };
     },
-    hold_key: async ({ text, duration }) => {
+    hold_key: async ({ text, duration, expected }) => {
       requireInputOwner();
       await probeSession();
-      await assertKeyboardReady({});
+      await assertKeyboardReady({ expected });
       const k = xdotoolKey(text);
       const d = Math.max(0.05, Math.min(30, Number(duration) || 1));
       if (session === "x11") {

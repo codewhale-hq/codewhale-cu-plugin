@@ -10,6 +10,7 @@ import path from "node:path";
 import url from "node:url";
 import { spawn } from "node:child_process";
 import { recoveryHint } from "../src/recovery-hints.mjs";
+import { listedTools, parseGrant, TOOLS } from "../src/tools.mjs";
 
 const ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), "..");
 
@@ -56,6 +57,69 @@ async function boot(t, grant, { fake = false, disableScript = false } = {}) {
   const tool = async (name, args = {}) => JSON.parse((await rpc("tools/call", { name, arguments: args })).result.content[0].text);
   return { rpc, tool };
 }
+
+test("text-only discovery restricts inline observations and explicit state steps", async (t) => {
+  const server = await boot(t, "get_app_state,run_actions,open_application,key", { fake: true });
+  const list = (await server.rpc("tools/list", {})).result.tools;
+  const props = name => list.find(tool => tool.name === name).inputSchema.properties;
+  const state = props("get_app_state");
+  assert.equal(state.include_screenshot, undefined);
+  assert.equal(state.max_dimension, undefined);
+  for (const name of ["run_actions", "open_application"]) {
+    assert.deepEqual(props(name).observe.oneOf[1].propertyNames.enum, Object.keys(state));
+  }
+  const item = props("run_actions").steps.items;
+  const rule = item.allOf.find(rule => rule.if?.properties.tool.const === "get_app_state");
+  const [[fields, spec]] = Object.entries(rule.then.patternProperties);
+  for (const field of ["args", "arguments"]) assert.match(field, new RegExp(fields));
+  assert.deepEqual(spec.propertyNames.enum, Object.keys(state));
+  const denied = await server.tool("run_actions", {
+    steps: [{ key: { text: "tab" } }], observe: { include_screenshot: true },
+  });
+  assert.equal(denied.error.code, "not_granted");
+  assert.equal(denied.attempted_steps, 0);
+});
+
+test("Linux-only discovery scopes observations by name and keeps real window controls", () => {
+  const grant = parseGrant("get_app_state,run_actions,click,key,screenshot,wait_for,set_window_frame,list_windows,open_application");
+  const tools = listedTools({ grant, platform: "linux", hasRemotes: false });
+  const props = name => tools.find(tool => tool.name === name).inputSchema.properties;
+  const batch = props("run_actions");
+  const state = props("get_app_state");
+  const find = batch.steps.items.properties.find.oneOf[0].properties;
+  for (const scope of [state, batch, find, props("screenshot"), props("wait_for")]) {
+    assert.equal(scope.window_id, undefined);
+    assert.deepEqual(Object.keys(scope.app_ref.properties), ["name"]);
+    assert.deepEqual(scope.app_ref.required, ["name"]);
+    assert.equal(scope.app_ref.additionalProperties, false);
+    assert.doesNotMatch(" ", new RegExp(scope.app_ref.properties.name.pattern));
+  }
+  assert.deepEqual(batch.observe.oneOf[1].properties.app_ref, state.app_ref);
+  assert.deepEqual(props("open_application").observe.oneOf[1].properties.app_ref, state.app_ref);
+  assert.deepEqual(props("click").strategy.enum, ["auto", "event"]);
+  assert.equal(props("set_window_frame").window_id.type, "integer");
+  assert.equal(state.include_screenshot.type, "boolean");
+  assert.equal(state.include_ocr, undefined);
+  assert.equal(props("open_application").pid, undefined);
+});
+
+test("discovery preserves remote selectors and never mutates the wire catalog", () => {
+  const original = JSON.stringify(TOOLS);
+  const names = "get_app_state,click,run_actions";
+  listedTools({ grant: parseGrant(names), platform: "linux", hasRemotes: false });
+  for (const [platform, hasRemotes, grant] of [
+    ["linux", true, names], ["linux", false, names + ",computer_register"],
+    ["darwin", false, names], ["win32", false, names], ["linux", false, null],
+  ]) {
+    const tools = listedTools({ grant: parseGrant(grant), platform, hasRemotes });
+    const props = name => tools.find(tool => tool.name === name).inputSchema.properties;
+    assert.equal(props("get_app_state").app_ref.properties.pid.type, "integer");
+    assert.equal(props("get_app_state").window_id.type, "integer");
+    assert.ok(props("click").strategy.enum.includes("a11y"));
+    assert.equal(!!props("get_app_state").include_screenshot, !grant);
+  }
+  assert.equal(JSON.stringify(TOOLS), original);
+});
 
 test("open_application refuses a paired image outside the screenshot grant", async (t) => {
   const server = await boot(t, "open_application,get_app_state", { fake: true });
@@ -138,6 +202,9 @@ test("a final observation outside the grant is refused before the first key", as
   const batch = list.find((tool) => tool.name === "run_actions");
   assert.doesNotMatch(batch.description, /find|wait_for|expect|observe/);
   assert.deepEqual(batch.inputSchema.properties.observe, { const: false });
+  const open = list.find((tool) => tool.name === "open_application");
+  assert.deepEqual(open.inputSchema.properties.observe, { const: false });
+  assert.doesNotMatch(open.description, /observe/);
   assert.equal(batch.inputSchema.properties.steps.items.properties.find, undefined);
   assert.equal((await server.tool("open_application", { name: "FakeApp" })).ok, true);
   const steps = [{ key: { text: "tab" } }];

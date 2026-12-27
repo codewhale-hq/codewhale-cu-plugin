@@ -155,13 +155,19 @@ export function batchDescription(grant = null) {
   return `Batch 1..64 steps${example}. Use one form per step.${checks} On failure check completed_steps and action_sent.`;
 }
 
-export function batchStepSchema(names) {
+export function batchStepSchema(names, { selector = batchSelector, observation } = {}) {
   const canRead = names.includes("get_app_state");
   const available = SHORTHAND_ACTIONS.filter((name) => names.includes(name));
   // Some hosts turn a bare object into an empty list of fields. Show common
   // arguments while leaving the individual tool's other fields available.
   const args = { type: "object", properties: { target: batchTarget, text: { type: "string" }, action: { type: "string" } }, additionalProperties: true };
   const rules = [];
+  if (canRead && observation) {
+    rules.push({
+      if: { ...required("tool"), properties: { tool: { const: "get_app_state" } } },
+      then: { patternProperties: { "^(args|arguments)$": observation } },
+    });
+  }
   for (const [field, tools] of Object.entries({ text: ["key", "type"], target: ["click"], action: ["pointer"] })) {
     const enabled = tools.filter((tool) => names.includes(tool));
     if (!enabled.length) continue;
@@ -188,7 +194,7 @@ export function batchStepSchema(names) {
   const variants = ["tool", ...available].map(required);
   if (canRead) variants.push({ minProperties: 1, properties: { wait_for: {}, expect: {} }, additionalProperties: false });
   const checks = canRead ? {
-    find: { oneOf: [batchSelector, { type: "object", minProperties: 1, properties: { target: { type: "object" }, from_target: { type: "object" }, to: { type: "object" } }, additionalProperties: false }] },
+    find: { oneOf: [selector, { type: "object", minProperties: 1, properties: { target: { type: "object" }, from_target: { type: "object" }, to: { type: "object" } }, additionalProperties: false }] },
     wait_for: batchCheck,
     expect: { oneOf: [{ type: "object" }, { type: "array", minItems: 1, maxItems: 4, items: { type: "object" } }] },
   } : {};
@@ -1009,6 +1015,75 @@ const batchNames = TOOLS
   .filter(tool => !tool.hidden && !(Array.isArray(tool._meta?.ui?.visibility) && !tool._meta.ui.visibility.includes("model")) && !["run_actions", "run_script", "app_script", "consent"].includes(tool.name)).map(tool => tool.name);
 TOOLS.find(tool => tool.name === "run_actions").inputSchema.properties.steps.items = batchStepSchema(batchNames);
 
+
+const linuxAppRef = {
+  type: "object", required: ["name"], properties: { name: { type: "string", pattern: "\\S" } }, additionalProperties: false,
+};
+
+// Discovery is a projection. Keep TOOLS intact for server-side validation and
+// wire aliases, including calls from a host with a cached list.
+export function listedTools({ grant, scriptsDisabled, platform, hasRemotes }) {
+  const visible = TOOLS.filter(t => !t.hidden && !(t.name === "run_script" && scriptsDisabled));
+  if (!grant) return visible;
+  const tools = structuredClone(visible.filter(t =>
+    ["stop_computer_control", "ui_control"].includes(t.name) ||
+    (t.name === "ui_live_frame" && ["screenshot", "zoom", "open_application", "preview"].some(g => grant.has(g))) ||
+    grant.has(t.name) || MERGED_EXPANSION[t.name]?.some(wire => grant.has(wire))));
+  const byName = new Map(tools.map(tool => [tool.name, tool]));
+  // Any tool can switch to a registered computer. A host may also register
+  // one later without requesting a fresh list, so keep the union in that case.
+  const linuxOnly = platform === "linux" && !hasRemotes && !grant.has("computer_register") && !grant.has("computer_spawn");
+  const state = byName.get("get_app_state");
+  if (state && !grant.has("screenshot")) {
+    delete state.inputSchema.properties.include_screenshot;
+    delete state.inputSchema.properties.max_dimension;
+    state.description += " Accessibility text only.";
+  }
+  let selector = batchSelector;
+  if (linuxOnly) {
+    selector = structuredClone(batchSelector);
+    selector.properties.app_ref = linuxAppRef;
+    delete selector.properties.window_id;
+    for (const { name, inputSchema: { properties } } of tools) {
+      if (properties.app_ref) properties.app_ref = linuxAppRef;
+      if (properties.app_ref && name !== "set_window_frame") delete properties.window_id;
+      if (name === "get_app_state") {
+        delete properties.include_ocr;
+        delete properties.ocr_region;
+      }
+      if (name === "click") properties.strategy = { enum: ["auto", "event"] };
+      if (name === "type") delete properties.delivery;
+      if (name === "open_application") delete properties.pid;
+    }
+    if (state) state.description += " Use app_ref.name for a specific Linux app. Omit interactive to read static text.";
+    const key = byName.get("key");
+    if (key) key.description = "Press a Linux key or chord such as ctrl+c. Prefer shortcuts when pointer input is unavailable.";
+  }
+  // Keep the same field list for nested reads without repeating the entire
+  // get_app_state schema in both observations and the explicit step syntax.
+  const observation = state && (linuxOnly || !grant.has("screenshot")) ? {
+    type: "object",
+    propertyNames: { enum: Object.keys(state.inputSchema.properties) },
+    ...(linuxOnly ? { properties: { app_ref: linuxAppRef } } : {}),
+  } : null;
+  const batch = byName.get("run_actions");
+  if (batch) {
+    const steps = batch.inputSchema.properties.steps;
+    steps.items = batchStepSchema(batchNames.filter(name => byName.has(name)), { selector, observation });
+    batch.description = batchDescription(grant);
+  }
+  for (const tool of [batch, byName.get("open_application")]) {
+    if (!tool) continue;
+    const props = tool.inputSchema.properties;
+    if (!state) {
+      props.observe = { const: false };
+      if (tool.name === "open_application") tool.description = "Bind an app, launching it if needed. Never shell-launch GUI apps.";
+    } else if (observation) {
+      props.observe.oneOf = [{ type: "boolean" }, observation];
+    }
+  }
+  return tools;
+}
 
 const DRAG_ENDS = { from: "from_target", to_target: "to" };
 

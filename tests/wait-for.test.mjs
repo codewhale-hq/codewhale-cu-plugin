@@ -58,6 +58,7 @@ before(async () => {
       CODEWHALE_CU_STATE_DIR: stateDir,
       CODEWHALE_CU_RECORDINGS_DIR: recDir,
       CODEWHALE_CU_TEST_BACKEND: FAKE,
+      FAKE_BACKEND_PLATFORM: "linux",
       FAKE_BACKEND_CALLS: callsFile,
       FAKE_BACKEND_CONTROL: controlFile,
     },
@@ -333,4 +334,57 @@ test("channelRequest correlates replies and survives out-of-order completion", a
   assert.equal(r2.error.code, "tool_not_allowed");
   ch.proc.kill("SIGKILL");
   await assert.rejects(channelRequest(ch, { tool: "platform" }, 500), (e) => e.code === "remote_session_lost");
+});
+
+test("a failed ephemeral wait cannot rebind X11, and both explicit and synthetic Return keep the window pin", async t => {
+  t.after(() => setControl(null));
+  const observe = (pid) => setControl({ observation: {
+    auto_bound: { pid, name: "FakeApp", x11_window: String(pid) }, elements: [],
+  } });
+  observe(4242);
+  const st = await tool("get_app_state", { app_ref: { name: "FakeApp" } });
+  assert.ok(st.state_id, JSON.stringify(st));
+  observe(5050);
+  const result = await tool("wait_for", { query: "never-present", timeout: 0.5, interval: 100 });
+  assert.equal(result.timed_out, true, JSON.stringify(result));
+  const before = calls("key").length;
+  const typed = await tool("type", { text: "first\nlast", press_enter: true });
+  assert.equal(typed.ok, true, JSON.stringify(typed));
+  const expected = { pid: 4242, x11_window: "4242" };
+  assert.deepEqual(calls("key").slice(before).map(c => c.args.expected), [expected, expected]);
+  assert.deepEqual(calls("type").slice(-2).map(c => c.args.expected), [expected, expected]);
+  assert.ok((await tool("get_app_state", { app_ref: { name: "FakeApp" } })).state_id);
+  assert.equal((await tool("key", { text: "return" })).ok, true);
+  assert.deepEqual(calls("key").at(-1).args.expected, { pid: 5050, x11_window: "5050" });
+});
+
+test("Linux element typing pins each part and Return to the referenced observation", async t => {
+  t.after(() => setControl(null));
+  const app_ref = { name: "FakeApp" };
+  const element = { role: "AXTextField", path: [0, 2], index: 0 };
+  const observe = async (x11_window) => {
+    const auto_bound = x11_window ? { ...app_ref, pid: 4242, x11_window } : undefined;
+    setControl({ found: true, element, observation: { elements: [element], auto_bound } });
+    const st = await tool("get_app_state", { app_ref });
+    assert.ok(st.state_id, JSON.stringify(st));
+    return { type: "element", state_id: st.state_id, index: 0 };
+  };
+  const unpinned = await observe();
+  const pinned = await observe("0x84");
+  await observe("0x85"); // Same app, another active window.
+  for (const target of [pinned, unpinned]) {
+    const beforeKeys = calls("key").length;
+    const beforeTypes = calls("type").length;
+    const typed = await tool("type", { target, text: "first\nlast", press_enter: true });
+    assert.equal(typed.ok, true, JSON.stringify(typed));
+    const keys = calls("key").slice(beforeKeys);
+    const types = calls("type").slice(beforeTypes);
+    assert.deepEqual(keys.map(c => c.args.text), ["return", "return"]);
+    assert.deepEqual(types.map(c => c.args.text), ["first", "last"]);
+    for (const { args } of [...types, ...keys]) {
+      assert.deepEqual(args.target.app_ref, app_ref);
+      assert.deepEqual(args.target.path, element.path);
+      assert.deepEqual(args.expected, target === pinned ? { pid: 4242, x11_window: "0x84" } : undefined);
+    }
+  }
 });
