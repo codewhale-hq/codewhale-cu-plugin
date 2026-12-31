@@ -1,5 +1,10 @@
 # Release notes
 
+## Unreleased
+
+- Browser snapshots match full labels, values and links after password redaction. Each element lists shortened previews in `truncated_fields`. The top-level `truncated` flag still refers to omitted rows (#65).
+- When a script logs messages, success and error results include `logs_total`, `logs_omitted`, `logs_clipped` (shortened entries among those returned) and `logs_truncated`. The first 100 messages retain up to 500 UTF-16 units each without splitting a surrogate pair (#66).
+
 ## 0.17.11 — candidate
 
 - On Linux, short observations surface a verified active dialog and return reusable X11 window IDs. Keyboard input stays pinned to its original target. Incomplete foreground checks report why they stopped and how much they inspected.

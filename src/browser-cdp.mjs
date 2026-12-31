@@ -945,9 +945,15 @@ export function createBrowser({
       if (!Number.isInteger(cap) || cap < 1 || cap > 100) throw badArgs("browser snapshot limit must be an integer 1..100");
       const wantText = include_text !== false && !query;
       const expr = `((q, cap, wantText) => {
-        const clean = (s, max) => {
-          const t = String(s ?? "").replace(/\\s+/g, " ").trim();
-          return max && t.length > max ? t.slice(0, max) : t;
+        const clean = (s) => String(s ?? "").replace(/\\s+/g, " ").trim();
+        const preview = (item, field, text, limit) => {
+          if (!text) return;
+          if (text.length > limit) {
+            (item.truncated_fields ??= []).push(field);
+            const last = text.charCodeAt(limit - 1);
+            if (last >= 0xd800 && last <= 0xdbff) limit--;
+          }
+          item[field] = text.slice(0, limit);
         };
         const attrEsc = (v) => String(v).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"');
         const unique = (sel) => { try { return document.querySelectorAll(sel).length === 1; } catch { return false; } };
@@ -1003,11 +1009,13 @@ export function createBrowser({
             if (assoc) lbl = assoc.innerText;
           }
           if (!lbl) lbl = el.getAttribute("placeholder") || el.getAttribute("title") || el.innerText || el.getAttribute("alt") || "";
-          return clean(lbl, 80);
+          return clean(lbl);
         };
         const selectorList = 'a[href], button, input, textarea, select, summary, [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="switch"], [contenteditable="true"]';
         const seen = new Set();
-        const rows = [];
+        const needle = q ? q.toLowerCase() : "";
+        const elements = [];
+        let matched = 0;
         for (const el of document.querySelectorAll(selectorList)) {
           if (seen.has(el) || !isVisible(el)) continue;
           seen.add(el);
@@ -1016,23 +1024,24 @@ export function createBrowser({
           const label = labelFor(el);
           let value = "";
           if (tag === "input" || tag === "textarea" || tag === "select") {
-            value = (tag === "input" && el.type === "password") ? "[redacted]" : String(el.value ?? "").slice(0, 120);
+            value = (tag === "input" && el.type === "password") ? "[redacted]" : String(el.value ?? "");
           }
-          const href = tag === "a" ? String(el.getAttribute("href") || el.href || "").slice(0, 200) : "";
+          const href = tag === "a" ? String(el.getAttribute("href") || el.href || "") : "";
           const selector = cssFor(el);
+          // Match after redaction, before shortening the returned previews.
+          if (needle && ![label, value, href, role, tag, selector].some(v => v.toLowerCase().includes(needle))) continue;
+          matched++;
+          if (elements.length >= cap) continue;
           const item = { selector, tag };
           if (role) item.role = role;
-          if (label) item.label = label;
-          if (value) item.value = value;
-          if (href) item.href = href;
+          preview(item, "label", label, 80);
+          preview(item, "value", value, 120);
+          preview(item, "href", href, 200);
           if (el.disabled === true || el.getAttribute("aria-disabled") === "true") item.disabled = true;
           if (el.checked === true || el.getAttribute("aria-checked") === "true") item.checked = true;
           if (el === document.activeElement) item.focused = true;
-          rows.push(item);
+          elements.push(item);
         }
-        const needle = q ? q.toLowerCase() : "";
-        const filtered = needle ? rows.filter((r) => [r.label, r.value, r.href, r.role, r.tag, r.selector].some((v) => String(v ?? "").toLowerCase().includes(needle))) : rows;
-        const elements = filtered.slice(0, cap);
         const out = {
           url: location.href,
           title: document.title || "",
@@ -1043,9 +1052,9 @@ export function createBrowser({
             scrollH: document.documentElement?.scrollHeight ?? window.innerHeight,
           },
           elements,
-          matched: filtered.length,
+          matched,
           returned: elements.length,
-          truncated: filtered.length > elements.length,
+          truncated: matched > elements.length,
         };
         if (wantText) {
           const rawText = clean(document.body?.innerText ?? "");
