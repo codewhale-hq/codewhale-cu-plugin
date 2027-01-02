@@ -17,6 +17,7 @@ export const MAX_SCRIPT_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_CALLS = 100;
 export const MAX_SCRIPT_CALLS = 500;
 const MAX_LOG_LINES = 100;
+const MAX_LOG_UNITS = 500;
 const MAX_TRACE_ENTRIES = 50;
 const CALL_SETTLE_MS = 2_000;
 const HANDLE_INPUT_TOOLS = new Set(["type", "key", "click", "pointer", "scroll"]);
@@ -119,6 +120,8 @@ export async function executeRunScript(computer, args, switched, ctx) {
   const { port1, port2 } = new MessageChannel();
 
   const logs = [];
+  let logTotal = 0;
+  let clippedLines = 0;
   const trace = [];
   let traceSeq = 0;
   let traceTruncated = false;
@@ -174,7 +177,7 @@ export async function executeRunScript(computer, args, switched, ctx) {
       signal?.addEventListener("abort", onAbort, { once: true });
 
       worker = new Worker(WORKER_URL, {
-        workerData: { code, port: port2 },
+        workerData: { code, port: port2, maxLogUnits: MAX_LOG_UNITS },
         transferList: [port2],
         resourceLimits: {
           maxOldGenerationSizeMb: 32,
@@ -210,7 +213,16 @@ export async function executeRunScript(computer, args, switched, ctx) {
 
       const answer = async (msg) => {
         if (msg.op === "log") {
-          if (logs.length < MAX_LOG_LINES) logs.push(String(msg.text ?? "").slice(0, 500));
+          logTotal++;
+          if (logs.length >= MAX_LOG_LINES) return;
+          const text = String(msg.text ?? "");
+          let end = MAX_LOG_UNITS;
+          if (text.length > end) {
+            clippedLines++;
+            const last = text.charCodeAt(end - 1);
+            if (last >= 0xd800 && last <= 0xdbff) end--;
+          }
+          logs.push(text.slice(0, end));
           return;
         }
 
@@ -421,6 +433,13 @@ export async function executeRunScript(computer, args, switched, ctx) {
     if (signal?.aborted && outcome.ok) outcome = { ok: false, error: { code: cancelledCode(), message: "run_script cancelled" } };
 
     const elapsedMs = Date.now() - startedAt;
+    const logFields = logTotal ? {
+      logs,
+      logs_total: logTotal,
+      logs_omitted: logTotal - logs.length,
+      logs_clipped: clippedLines,
+      logs_truncated: logTotal > logs.length || clippedLines > 0,
+    } : {};
     if (outcome.ok) {
       return {
         content: [{
@@ -436,7 +455,7 @@ export async function executeRunScript(computer, args, switched, ctx) {
             outcome_unknown: outcomeUnknown,
             trace,
             ...(traceTruncated ? { trace_truncated: true } : {}),
-            ...(logs.length ? { logs } : {}),
+            ...logFields,
           })),
         }],
       };
@@ -453,7 +472,7 @@ export async function executeRunScript(computer, args, switched, ctx) {
           outcome_unknown: outcomeUnknown,
           trace,
           ...(traceTruncated ? { trace_truncated: true } : {}),
-          ...(logs.length ? { logs } : {}),
+          ...logFields,
         })),
       }],
       isError: true,

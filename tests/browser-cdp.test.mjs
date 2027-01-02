@@ -1,6 +1,7 @@
 // Browser control over CDP, driven by a scripted fake WebSocket: the command
 // sequence, receipts, refusals and file output are all verified without a real
 // browser. The live path gets its own smoke on a real Chrome.
+import { runInNewContext } from "node:vm";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -288,6 +289,54 @@ test("an unanswered CDP command times out as outcome-unknown and stop still fini
   assert.equal(stopped.closed, true);
   assert.equal(sockets[0].ws.sentOf("Target.closeTarget").length, 1);
   assert.equal((await browser.status()).running, false);
+});
+
+test("snapshot matches full eligible fields before clipping previews and counting rows", async (t) => {
+  const element = (tagName, id, attrs, value = "", type = "") => ({
+    tagName, id, type, value,
+    getAttribute: (name) => attrs[name] ?? null,
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+  });
+  const nodes = [
+    element("INPUT", "field", {}, "a".repeat(119) + "🐋suffix", "text"),
+    element("A", "docs", { href: "/" + "b".repeat(199) + "suffix" }),
+    element("BUTTON", "go", { "aria-label": "c".repeat(80) + "suffix" }),
+    element("INPUT", "pw", {}, "private-suffix", "password"),
+    element("TEXTAREA", "short", {}, "prefix" + "d".repeat(114)),
+  ];
+  // Evaluate the actual CDP expression against a small synthetic DOM.
+  const script = {
+    ...defaultScript(pageState()),
+    "Runtime.evaluate": ({ expression }) => {
+      const value = runInNewContext(expression, {
+        document: {
+          querySelectorAll: (s) => s.startsWith("#") ? nodes.filter(n => "#" + n.id === s) : nodes,
+          querySelector: () => null,
+        },
+        CSS: { escape: (id) => id }, getComputedStyle: () => ({}),
+        location: { href: "https://example.com" }, window: { innerWidth: 800, innerHeight: 600 },
+      });
+      return { result: { value } };
+    },
+  };
+  const { browser } = harness(t, { script });
+  await browser.start({});
+  const hits = await browser.snapshot({ query: "SUFFIX" });
+  assert.equal(hits.matched, 3);
+  assert.equal(hits.truncated, false);
+  assert.deepEqual(hits.elements.map(e => e.truncated_fields), [["value"], ["href"], ["label"]]);
+  assert.equal(hits.elements[0].value, "a".repeat(119));
+  assert.equal(hits.elements[1].href.length, 200);
+  assert.equal(hits.elements[2].label.length, 80);
+  const capped = await browser.snapshot({ query: "suffix", limit: 1 });
+  assert.equal(capped.matched, 3);
+  assert.equal(capped.returned, 1);
+  assert.equal(capped.truncated, true);
+  assert.equal((await browser.snapshot({ query: "private" })).matched, 0);
+  assert.equal((await browser.snapshot({ query: "password" })).elements[0].value, "[redacted]");
+  const exact = await browser.snapshot({ query: "prefix" });
+  assert.equal(exact.elements[0].value.length, 120);
+  assert.equal(exact.elements[0].truncated_fields, undefined);
 });
 
 test("browser snapshot reads elements, redacts passwords, honors query/limit/include_text", async (t) => {

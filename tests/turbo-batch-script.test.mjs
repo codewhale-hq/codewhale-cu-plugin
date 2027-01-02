@@ -451,6 +451,27 @@ test("MCP run_script executes cu.* workflows, guarantees cu.record cleanup, enfo
   });
   await rpc("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "test", version: "1" } });
 
+  await t.test("log metadata distinguishes omitted entries from shortened lines on success and error", async () => {
+    for (const [count, width, fail] of [[100, 500, false], [101, 500, false], [100, 501, false], [101, 501, true]]) {
+      const response = await tool("run_script", {
+        code: `for (let i = 0; i < ${count}; i++) cu.log("x".repeat(${width}));
+          ${fail ? 'throw new Error("after logs");' : 'return true;'}`,
+      });
+      assert.equal(response.ok, !fail);
+      assert.equal(response.logs.length, 100);
+      assert.ok(response.logs.every(line => line === "x".repeat(500)));
+      assert.equal(response.logs_total, count);
+      assert.equal(response.logs_omitted, count - 100);
+      assert.equal(response.logs_clipped, width > 500 ? 100 : 0);
+      assert.equal(response.logs_truncated, count > 100 || width > 500);
+      assert.equal(response.trace_truncated, undefined);
+    }
+    const unicode = await tool("run_script", { code: 'cu.log("a".repeat(499) + "🐋");' });
+    assert.deepEqual(unicode.logs, ["a".repeat(499)]);
+    assert.equal(unicode.logs_clipped, 1);
+    assert.equal(unicode.logs_omitted, 0);
+  });
+
   const flow = await tool("run_script", {
     code: `
       await cu.open("ScriptApp");

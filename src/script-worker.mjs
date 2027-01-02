@@ -1,7 +1,7 @@
 import vm from "node:vm";
 import { workerData } from "node:worker_threads";
 
-const { code, port } = workerData;
+const { code, port, maxLogUnits } = workerData;
 
 const context = vm.createContext(Object.create(null), {
   codeGeneration: { strings: false, wasm: false },
@@ -299,7 +299,8 @@ const bootstrapSource = `(function(sendHost, onHost) {
     },
     log(...items) {
       const parts = items.map((item) => typeof item === "string" ? item : safeJson(item));
-      sendHost(jsonStringify({ op: "log", text: parts.join(" ").slice(0, 500) }));
+      // One extra unit lets the runner distinguish an exact fit from a clipped line.
+      sendHost(jsonStringify({ op: "log", text: parts.join(" ").slice(0, ${maxLogUnits + 1}) }));
     },
     async record(fn, opts) {
       if (typeof fn !== "function") throw new TypeError("cu.record requires a function");
