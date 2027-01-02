@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.17.12 — candidate
+
 - Browser snapshots match full labels, values and links after password redaction. Each element lists shortened previews in `truncated_fields`. The top-level `truncated` flag still refers to omitted rows (#65).
 - When a script logs messages, success and error results include `logs_total`, `logs_omitted`, `logs_clipped` (shortened entries among those returned) and `logs_truncated`. The first 100 messages retain up to 500 UTF-16 units each without splitting a surrogate pair (#66).
 
